@@ -81,7 +81,7 @@ See [Project boundaries](doc/PROJECTS.md) and [Architecture](doc/ARCHITECTURE.md
 
 ## Local development
 
-Each dependency follows its `dev` branch (`ref = "branch/dev"`) until the mach 7 releases of the family are tagged, and the resolved commit is committed as a gitlink under `dep/`.
+Each dependency is pinned to a release version in `mach.toml`, and the resolved commit is committed as a gitlink under `dep/`.
 
 ```sh
 mach dep pull .
