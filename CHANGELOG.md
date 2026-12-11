@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0] - 2026-12-11
+
+### Changed
+
+- **Breaking:** `mach-quic` moves from `^0.28.0` to `^0.29.0` and `mach-tls` from `^0.18.0` to `^0.19.2`, each a breaking minor on its side. std moves to `^10.9.0`, crypto to `^0.30.3`, http to `^0.26.2`, acme to `^0.15.1`, pki to `^0.5.2` and toml to `^0.1.2`.
+- The compiler range is `^8`, and dependencies are pinned in `mach.toml`. Gitlinks and `.gitmodules` are removed and `/dep/` is ignored. The nested `test/acme` and `test/fuzz` projects are pinned the same way (briar-systems/mach#5311).
+
 ## [0.19.1] - 2026-11-24
 
 ### Fixed
