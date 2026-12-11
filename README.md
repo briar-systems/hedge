@@ -81,7 +81,7 @@ See [Project boundaries](doc/PROJECTS.md) and [Architecture](doc/ARCHITECTURE.md
 
 ## Local development
 
-Each dependency is pinned to a release version in `mach.toml`, and the resolved commit is committed as a gitlink under `dep/`.
+hedge builds with mach 8. Each dependency is selected by a release range in `mach.toml` and pinned there by its `pin`. `mach dep pull .` realizes them under `dep/`, which is not committed.
 
 ```sh
 mach dep pull .
