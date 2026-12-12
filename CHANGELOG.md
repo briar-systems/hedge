@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.22.0] - 2026-12-12
+
+### Changed
+
+- **Breaking:** `mach-acme` moves from `^0.15.1` to `^0.16.0`, a breaking minor on its side, and the transitive `mach-json` pin moves to 0.2.0. hedge's public challenge providers carry `mach-acme` types (#508).
+
 ## [0.21.0] - 2026-12-12
 
 ### Added
