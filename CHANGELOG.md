@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0] - 2026-12-12
+
+### Added
+
+- A `[secret.<name>]` declaration may carry `optional = true`. An optional secret whose source is absent leaves its grant empty instead of refusing the generation, and borrowing it answers `BORROW_MISSING`. Absent means the variable is unset or empty, the file does not exist, or an `os` or `application` provider answers zero bytes. A source that is present but unusable still refuses. `admin.auth_secret` may not name an optional secret (#505).
+- `${ENV:NAME:-default}` references take the text after `:-` when `NAME` is unset or empty (#505).
+
 ## [0.20.0] - 2026-12-11
 
 ### Changed
