@@ -375,7 +375,7 @@ fun connect(context: ptr, password: contracts.SecretBytes) bool {
 }
 
 if (secret.borrow(site, view.view("database", 8), connect, (?db)::ptr) != secret.BORROW_OK) {
-    # BORROW_MISSING: nothing is granted under that name
+    # BORROW_MISSING: nothing is granted under that name, or an optional secret is absent
 }
 ```
 

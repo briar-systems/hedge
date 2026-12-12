@@ -10,7 +10,7 @@ Configuration accepts no arbitrary code. Application modules are build-time depe
 
 Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Include depth and source size are bounded. Missing sources and include cycles are configuration errors.
 
-General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. Missing and oversized values fail validation. Secret values use the typed secret provider model below and are never interpolated into the general graph.
+General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. Missing and oversized values fail validation. `${ENV:NAME:-default}` takes the text after the first `:-` when `NAME` is unset or empty, so `address = "${ENV:LISTEN:-127.0.0.1:8000}"` serves where the platform sets `LISTEN` and on a plain local run alike. The default is literal text, and it may itself hold `:`. Secret values use the typed secret provider model below and are never interpolated into the general graph.
 
 ## Top-level model
 
@@ -896,7 +896,18 @@ database = "db-password"
 
 `[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, from 1 to 64 printable characters without spaces, and each value names a `[secret]` declaration. An application holds at most 16 grants, and a configuration at most 32 sections. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
 
-Every generation resolves the secrets it grants before it is published, into secret-welded memory, and a secret that cannot be resolved refuses the generation. A `file` secret is the file's bytes, read straight into that memory and handed over as they are, a trailing newline included. An `env` secret is the variable's value, and `os` and `application` secrets come from the provider the embedding program registers (see [Secrets](HOSTING.md#secrets)). A value is at most 4096 bytes. A reload resolves every grant again, so a secret rotated at its source reaches hosted code with the next reload, and grants and declarations may change at a reload. The administration credential is the exception: it is resolved once at startup, so a reload that changes its declaration is refused.
+Every generation resolves the secrets it grants before it is published, into secret-welded memory, and a secret that cannot be resolved refuses the generation.
+
+A declaration may carry `optional = true` (default `false`) for an integration the application can run without:
+
+```toml
+[secret.webhook]
+provider = "env"
+key = "WEBHOOK_SECRET"
+optional = true
+```
+
+An optional secret whose source is absent leaves its grant empty, and the generation is published. Absent means the variable is unset or empty, the file does not exist, or an `os` or `application` provider answers zero bytes. Borrowing an empty grant answers `BORROW_MISSING`, as a name that was never granted does, so the application decides at each use whether the integration is on. A source that is present but cannot be used still refuses the generation, optional or not: a value over the limit, an empty or unreadable file, or a provider that fails. A reload resolves the grant again, so a secret that appears later reaches the application with the next reload. The administration credential (`admin.auth_secret`) may not name an optional secret, and the configuration is refused if it does. A `file` secret is the file's bytes, read straight into that memory and handed over as they are, a trailing newline included. An `env` secret is the variable's value, and `os` and `application` secrets come from the provider the embedding program registers (see [Secrets](HOSTING.md#secrets)). A value is at most 4096 bytes. A reload resolves every grant again, so a secret rotated at its source reaches hosted code with the next reload, and grants and declarations may change at a reload. The administration credential is the exception: it is resolved once at startup, so a reload that changes its declaration is refused.
 
 ### Application settings
 
