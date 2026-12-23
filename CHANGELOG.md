@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+- **Breaking:** `mach-crypto` moves to `^0.31.0`, `mach-http` to `^0.27.0`, `mach-tls` to `^0.20.0`, `mach-quic` to `^0.30.0`, `mach-acme` to `^0.17.0`, `mach-pki` to `^0.6.0`, `mach-toml` to `^0.2.0`. hedge's public types carry types of these.
+
 ## [0.22.0] - 2026-12-12
 
 ### Changed
