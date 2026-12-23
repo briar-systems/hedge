@@ -208,14 +208,14 @@ report $? "a cap of $CAP holds $CAP_TCP TCP connections (held ${held:-none})"
 
 # the QUIC transfers are slowed so the admitted ones are still open when TCP is
 # tried again. a refused QUIC connection is never answered, so it fails its
-# connect timeout, and curl logs one `using HTTP/3` per connection admitted.
+# connect timeout, and curl logs one HTTP/3 request line per connection admitted.
 quic_room=$((CAP - CAP_TCP))
 curl_h3 "$CAPPED_QUIC_PORT" "$CAP_TCP" capped "$CAPPED_QUIC_RATE" --verbose --silent \
     --connect-timeout 15 >"$work/capped.out" 2>"$work/capped.err" &
 capped_pid=$!
 admitted=0
 for _ in $(seq 300); do
-    admitted="$(grep -c '^\* using HTTP/3' "$work/capped.err" 2>/dev/null)"
+    admitted="$(grep -c '^> GET .* HTTP/3' "$work/capped.err" 2>/dev/null)"
     if [ "${admitted:-0}" -ge "$quic_room" ]; then break; fi
     if ! kill -0 "$capped_pid" 2>/dev/null; then break; fi
     sleep 0.1
@@ -231,7 +231,7 @@ wait "$capped_pid"
 # admission is counted from the handshakes curl completed, not from the
 # transfers that finished, so a transfer that stalls after it was admitted
 # still counts as admitted rather than as refused
-admitted="$(grep -c '^\* using HTTP/3' "$work/capped.err")"
+admitted="$(grep -c '^> GET .* HTTP/3' "$work/capped.err")"
 echo "h3-capped: tried=$CAP_TCP admitted=$admitted"
 test "$admitted" = "$quic_room"
 report $? "QUIC is admitted to exactly the $quic_room the TCP connections leave and refused past it"

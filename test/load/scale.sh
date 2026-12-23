@@ -492,9 +492,9 @@ depth_h3() {
         --parallel-max-host 1 --http3-only --insecure \
         --connect-to "::127.0.0.1:$DEPTH_QUIC_PORT" \
         --max-time 120 --limit-rate 8k --verbose --silent \
-        --write-out '%{http_code} %{size_download} %{http_version} %{time_total}\n' \
+        --write-out '%{http_code} %{size_download} %{http_version} %{time_total} %{num_connects}\n' \
         --config "$config" >"$work/$name.out" 2>"$work/$name.err"
-    grep -c '^\* using HTTP/3' "$work/$name.err"
+    awk '{ opened += $5 } END { print opened + 0 }' "$work/$name.out"
 }
 
 # every request served with the whole body over one connection, and either
