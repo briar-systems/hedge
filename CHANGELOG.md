@@ -5,8 +5,9 @@
 ### Changed
 
 - A QUIC connection's datagrams go out as one submission of up to 16, built in a buffer the worker lends it, where each took a submission, a completion and a service pass of its own (#512). The four send buffers every connection carried are gone, about 6 KiB each connection. A datagram the socket refuses is left to loss recovery.
-- `mach-quic` treats a generated datagram as sent (briar-systems/mach-quic#320), so a connection sends what its window and pacer allow in one turn.
+- `mach-quic` moves to `^0.31.0`, which treats a generated datagram as sent (briar-systems/mach-quic#320), so a connection sends what its window and pacer allow in one turn.
 - `mach-http` moves to `^0.27.1` and `mach-tls` to `^0.20.1`. HPACK, HTTP/2 frames, field checks and TLS records cost less.
+- `mach-std` moves to 11.3.0, which reads the clock without entering the kernel on Linux and makes fewer system calls for each submission. HTTP/1.1 at 1 KB serves about a quarter more requests a second.
 - `mach-quic` keeps a closed connection for three probe timeouts instead of twice 3 seconds (briar-systems/mach-quic#324), which on a fast path returns its locked memory within a tenth of a second.
 
 ### Added
