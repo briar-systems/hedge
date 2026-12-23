@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `mach-std` moves to 11.4.0, which sends a batch of datagrams with one system call on Linux. HTTP/3 responses of 64 KB and up cost about a tenth less CPU.
+
 ## [0.24.0] - 2026-12-23
 
 ### Changed
