@@ -119,6 +119,11 @@ name = "bench"
 [server.limits]
 max_connections_per_peer = 1024
 
+# Caddy writes no request log here, and hedge writes one unless told not to
+[telemetry]
+logs = false
+traces = false
+
 [[listener]]
 name = "cleartext"
 address = "127.0.0.1:18080"
