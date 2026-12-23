@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-23
+
 ### Changed
 
+- **Breaking:** `telemetry.metric_series` must be at least 53, and a configuration that sets 52 is refused. `hedge_quic_connection_memory_waits_total` is a 53rd built-in series (#514).
 - A QUIC connection's datagrams go out as one submission of up to 16, built in a buffer the worker lends it, where each took a submission, a completion and a service pass of its own (#512). The four send buffers every connection carried are gone, about 6 KiB each connection. A datagram the socket refuses is left to loss recovery.
 - `mach-quic` moves to `^0.31.0`, which treats a generated datagram as sent (briar-systems/mach-quic#320), so a connection sends what its window and pacer allow in one turn.
 - `mach-http` moves to `^0.27.1` and `mach-tls` to `^0.20.1`. HPACK, HTTP/2 frames, field checks and TLS records cost less.
@@ -12,7 +15,7 @@
 
 ### Added
 
-- `hedge_quic_connection_memory_waits_total` counts the times a QUIC handshake was put off because the host had no memory for its connection (#514). It is a 53rd built-in series, so `telemetry.metric_series` must be at least 53, and a configuration that sets 52 is refused.
+- `hedge_quic_connection_memory_waits_total` counts the times a QUIC handshake was put off because the host had no memory for its connection (#514).
 
 ### Fixed
 
