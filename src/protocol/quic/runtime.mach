@@ -77,12 +77,11 @@ use hedge.memory;
 use hedge_operation: hedge.operation;
 use h3_session:      hedge.protocol.h3.session;
 use arrival_queue:   hedge.protocol.quic.arrivals;
-use quic_capacity:   hedge.protocol.quic.capacity;
 use hedge.protocol.quic.cid;
 use hedge.protocol.quic.holding;
 use quic_keys: hedge.protocol.quic.keys;
 use hedge.protocol.quic.routing;
-use stateless_sends: hedge.protocol.quic.stateless;
+use sends_api: hedge.protocol.quic.sends;
 use hedge.protocol.quic.steering;
 use hedge_tls:     hedge.protocol.tls;
 use hedge_storage: hedge.storage;
@@ -115,8 +114,8 @@ fun monotonic_ns() u64 {
     ret clock.monotonic_ns();
 }
 
-pub val MAX_PUMPS:       usize = quic_capacity.MAX_PUMPS;
-pub val ADMISSION_BANKS: usize = quic_capacity.ADMISSION_BANKS;
+pub val MAX_PUMPS:       usize = schema.MAX_LISTENERS;
+pub val ADMISSION_BANKS: usize = 2;
 pub val RECEIVE_BATCH:   usize = 64;
 # the most finished HTTP/3 sessions one turn releases. a session its
 # connection is done with is queued rather than released in the turn that
@@ -130,8 +129,11 @@ pub val RECEIVE_BATCH:   usize = 64;
 # every datagram was a close queues no more than it releases, and a backlog of
 # 30,000 drains in about 470 turns, inside the drain every closed connection
 # waits out anyway
-pub val TEARDOWN_BUDGET:       usize = RECEIVE_BATCH;
-pub val MAX_STATELESS_PENDING: usize = quic_capacity.MAX_STATELESS_PENDING;
+pub val TEARDOWN_BUDGET: usize = RECEIVE_BATCH;
+# a Retry answers unauthenticated traffic, so the sends a pump holds pending
+# for one are bounded even though they grow: past this many the datagram is
+# dropped and counted rather than let a stalled send buffer grow the pump
+pub val MAX_STATELESS_PENDING: usize = 4096;
 pub val CONNECTION_ID_BYTES:   usize = cid.BYTES;
 # how long one closed connection may linger before the transport abandons it.
 # this is a per-connection RFC 9000 close period, not the process drain budget:
@@ -302,7 +304,6 @@ pub rec ConnectionStorage {
     peer_text:     [ENDPOINT_BYTES]u8;
     local_text:    [ENDPOINT_BYTES]u8;
     listener_name: [schema.TEXT_CAP]u8;
-    sends:         [assembly.SEND_CAPACITY]SendOperation;
     # the ID the client's Initials carry until the handshake is done: the
     # Retry's source, or the client's own choice without a Retry. minted IDs
     # route by decoding, and this one through the table
@@ -425,23 +426,11 @@ rec CompletionContext {
     connection_generation: u64;
     operation:             usize;
     operation_generation:  u64;
-    token_source:          u64;
-    token_index:           u32;
-    token_generation:      u64;
     # a settled completion waits on its runtime's list until advance takes it
     runtime:            *Runtime;
     next_pending:       *CompletionContext;
     prev_pending:       *CompletionContext;
     completion_pending: bool;
-}
-
-rec SendOperation {
-    buffer:     [assembly.MAX_UDP_PAYLOAD]u8;
-    packet:     net_types.Packet;
-    token:      qt.Token;
-    context:    CompletionContext;
-    generation: u64;
-    pending:    bool;
 }
 
 rec PublishedRoute {
@@ -492,6 +481,8 @@ pub rec Connection {
     peer:          ip.Endpoint;
     local:         ip.Endpoint;
     h3_session:    usize;
+    # the batch it has in flight, or NONE
+    batch: usize;
     # the earliest h3 request deadline, folded into the connection's wheel entry
     h3_deadline_ns:       u64;
     listener_name_length: usize;
@@ -583,11 +574,7 @@ pub rec Pump {
     generation:               u64;
     active_admission:         usize;
     # Retries and version negotiations in flight, up to MAX_STATELESS_PENDING
-    stateless: stateless_sends.Sends[CompletionContext];
-    # a per-pump monotonic generation stamped on each send, so a completion for a
-    # slot the table has since released and reused (or compacted away and regrown)
-    # is detected as stale. u64 never wraps in practice
-    stateless_generation: u64;
+    stateless: sends_api.Sends[sends_api.Datagram, CompletionContext];
     # unknown Initials held for the preflight turn, in arrival order
     arrivals:        arrival_queue.Queue;
     receive_pending: bool;
@@ -647,6 +634,8 @@ pub rec Runtime {
     ready_tail:       usize;
     completions_head: *CompletionContext;
     completions_tail: *CompletionContext;
+    # what its connections have in flight, one batch each at most
+    batches:          sends_api.Sends[sends_api.Batch, CompletionContext];
     admission:        *process_admission.Manager;
     live_connections: usize;
     live_total:       usize;
@@ -843,12 +832,6 @@ fun pump_config_valid(config: *PumpConfig) bool {
         && hedge_tls.policy_at(config.tls_policy_index) == config.tls_policy;
 }
 
-pub fun operation_capacity_required(connection_capacity: usize,
-    pump_capacity: usize) usize {
-    ret quic_capacity.operation_capacity_required(connection_capacity,
-        pump_capacity);
-}
-
 # a control view is borrowed for the duration of one call and never retained
 pub fun view_valid(controls: *ControlView) bool {
     ret controls != nil && controls.pumps != nil && controls.secret_scratch != nil
@@ -911,6 +894,7 @@ fun reset_connection(value: *Connection) {
     value.retire_next          = NO_CONNECTION;
     value.retire_parked        = false;
     value.retry_ns             = 0;
+    value.batch                = sends_api.NONE;
     value.close_started        = false;
     value.close_deadline_ns    = 0;
     value.transport_finished   = false;
@@ -1211,19 +1195,9 @@ fun observe_finish(runtime: *Runtime, started_ns: u64, now_ns: u64) {
     if (runtime.finish_ns == 0) { runtime.finish_ns = 1; }
 }
 
-# put the storage a taken slot is about to use into its empty state. a
-# completion that settled after its connection was freed may still be marked,
-# and it belongs to no connection that can take this storage now.
+# put the storage a taken slot is about to use into its empty state
 fun arm_connection_storage(value: *Connection) {
-    value.storage.listener_name[0] = 0;
-    var i: usize = 0;
-    for (i < assembly.SEND_CAPACITY) {
-        value.storage.sends[i].pending                    = false;
-        value.storage.sends[i].context.completion_pending = false;
-        value.storage.sends[i].context.next_pending       = nil;
-        value.storage.sends[i].context.prev_pending       = nil;
-        i                                                 = i + 1;
-    }
+    value.storage.listener_name[0]     = 0;
     value.storage.handshake_route.live = false;
 }
 
@@ -1372,7 +1346,9 @@ pub fun make(controls: *ControlView, runtime: *Runtime, config: RuntimeConfig) b
         config.backing)
         || !routing.make(?runtime.routes, config.backing)
         || !h3_session.make_pool(?runtime.sessions)
-        || !holding.make(?runtime.held, config.backing)) {
+        || !holding.make(?runtime.held, config.backing)
+        || !sends_api.make[sends_api.Batch, CompletionContext](?runtime.batches,
+        config.backing, sends_api.NO_CEILING)) {
         ret false;
     }
     if (config.handshakes != nil) {
@@ -1521,7 +1497,7 @@ fun unqueue_completion(runtime: *Runtime, context: *CompletionContext) {
 fun make_context(context: *CompletionContext, runtime: *Runtime, kind: CompletionKind,
     pump: usize, pump_generation: u64, connection: usize,
     connection_generation: u64, operation: usize,
-    operation_generation: u64, value: qt.Token) bool {
+    operation_generation: u64) bool {
     if (context == nil) { ret false; }
     context.kind                  = kind;
     context.pump                  = pump;
@@ -1530,19 +1506,12 @@ fun make_context(context: *CompletionContext, runtime: *Runtime, kind: Completio
     context.connection_generation = connection_generation;
     context.operation             = operation;
     context.operation_generation  = operation_generation;
-    context.token_source          = value.source;
-    context.token_index           = value.index;
-    context.token_generation      = value.generation;
     context.runtime               = runtime;
     context.next_pending          = nil;
     context.prev_pending          = nil;
     context.completion_pending    = false;
     ret hedge_operation.bind_operation(?context.operation_owner,
         ?context.route, (context)::ptr, queue_completion, 0);
-}
-
-fun no_token() qt.Token {
-    ret qt.Token{source: 0, index: 0, generation: 0};
 }
 
 fun reset_receive_packet(pump: *Pump, index: usize) {
@@ -1708,7 +1677,7 @@ fun abandon_attached_pump(pump: *Pump) bool {
         }
     }
     cid.destroy(?pump.codec);
-    if (!stateless_sends.destroy[CompletionContext](?pump.stateless)) {
+    if (!sends_api.destroy[sends_api.Datagram, CompletionContext](?pump.stateless)) {
         success = false;
     }
     if (!arrival_queue.destroy(?pump.arrivals)) { success = false; }
@@ -1732,7 +1701,7 @@ fun abandon_attached_pump(pump: *Pump) bool {
 
 # a pump that failed before its scope was made gives back its queues
 fun abandon_new_pump(runtime: *Runtime, pump: *Pump) {
-    if (!stateless_sends.destroy[CompletionContext](?pump.stateless)
+    if (!sends_api.destroy[sends_api.Datagram, CompletionContext](?pump.stateless)
         || !arrival_queue.destroy(?pump.arrivals)) {
         connection_failed(runtime);
     }
@@ -1784,14 +1753,13 @@ pub fun attach(controls: *ControlView, runtime: *Runtime, driver: *net_async.Dri
     pump.started            = false;
     pump.draining           = false;
     pump.cancelling         = false;
-    if (!stateless_sends.make[CompletionContext](?pump.stateless, pump.backing,
+    if (!sends_api.make[sends_api.Datagram, CompletionContext](?pump.stateless, pump.backing,
         MAX_STATELESS_PENDING)) {
         hedge_storage.secret_table_release[Pump](controls.pumps, index);
         ret FAILED;
     }
-    pump.stateless_generation = 0;
     if (!arrival_queue.make(?pump.arrivals, pump.backing)) {
-        if (!stateless_sends.destroy[CompletionContext](?pump.stateless)) {
+        if (!sends_api.destroy[sends_api.Datagram, CompletionContext](?pump.stateless)) {
             connection_failed(runtime);
         }
         hedge_storage.secret_table_release[Pump](controls.pumps, index);
@@ -1835,7 +1803,7 @@ pub fun attach(controls: *ControlView, runtime: *Runtime, driver: *net_async.Dri
         i = i + 1;
     }
     if (!make_context(?pump.storage.receive_context, runtime, COMPLETION_RECEIVE, index,
-        pump.generation, NO_CONNECTION, 0, 0, 0, no_token())) {
+        pump.generation, NO_CONNECTION, 0, 0, 0)) {
         abandon_attached_pump(pump);
         hedge_storage.secret_table_release[Pump](controls.pumps, index);
         ret FAILED;
@@ -2321,12 +2289,7 @@ fun free_connection(controls: *ControlView, runtime: *Runtime, index: usize) {
     holding.release(?runtime.held, ?value.held);
     wheel.release(runtime.timers, value.timer);
     value.timer = wheel.no_handle();
-    var send: usize = 0;
-    for (send < assembly.SEND_CAPACITY) {
-        unqueue_completion(runtime, ?value.storage.sends[send].context);
-        send = send + 1;
-    }
-    value.live = false;
+    value.live  = false;
     unlink_live(controls, runtime, index);
     # the scope is destroyed by now, so nothing io holds points into the storage
     value.storage = nil;
@@ -2894,36 +2857,34 @@ fun submit_stateless(controls: *ControlView, runtime: *Runtime, pump_index: usiz
     received: *net_types.Packet, data: *u8, length: usize) Status {
     val pump: *Pump = pump_at(controls, pump_index);
     if (pump == nil || data == nil || length == 0 || length > assembly.MAX_UDP_PAYLOAD) { ret FAILED; }
-    val index: usize = stateless_sends.claim[CompletionContext](?pump.stateless);
-    if (index == stateless_sends.NONE) {
+    val index: usize = sends_api.claim[sends_api.Datagram, CompletionContext](?pump.stateless);
+    if (index == sends_api.NONE) {
         runtime.stateless_dropped = runtime.stateless_dropped + 1;
         ret BLOCKED;
     }
-    val operation: *stateless_sends.Send[CompletionContext] =
-        stateless_sends.at[CompletionContext](?pump.stateless, index);
-    pump.stateless_generation = next_generation(pump.stateless_generation);
-    operation.generation      = pump.stateless_generation;
-    std_memory.raw_copy(?operation.buffer[0], data, length);
-    operation.packet.buffer                = ?operation.buffer[0];
-    operation.packet.capacity              = length;
-    operation.packet.length                = length;
-    operation.packet.peer                  = received.peer;
-    operation.packet.local_destination     = received.local_destination;
-    operation.packet.interface_index       = received.interface_index;
-    operation.packet.has_local_destination = received.has_local_destination;
-    operation.packet.truncated             = false;
-    operation.packet.zero_length           = false;
+    val operation: *sends_api.Send[sends_api.Datagram, CompletionContext] =
+        sends_api.at[sends_api.Datagram, CompletionContext](?pump.stateless, index);
+    std_memory.raw_copy(?operation.payload.buffer[0], data, length);
+    operation.payload.packet.buffer                = ?operation.payload.buffer[0];
+    operation.payload.packet.capacity              = length;
+    operation.payload.packet.length                = length;
+    operation.payload.packet.peer                  = received.peer;
+    operation.payload.packet.local_destination     = received.local_destination;
+    operation.payload.packet.interface_index       = received.interface_index;
+    operation.payload.packet.has_local_destination = received.has_local_destination;
+    operation.payload.packet.truncated             = false;
+    operation.payload.packet.zero_length           = false;
     if (!make_context(?operation.context, runtime, COMPLETION_STATELESS,
         pump_index, pump.generation, NO_CONNECTION, 0, index,
-        operation.generation, no_token())) {
-        stateless_sends.release[CompletionContext](?pump.stateless, index);
+        operation.generation)) {
+        sends_api.release[sends_api.Datagram, CompletionContext](?pump.stateless, index);
         ret FAILED;
     }
     val submitted: res[io_runtime.Token, io_error.Error] =
         net_async.submit_send_batch(pump.driver, ?pump.storage.scope, pump.socket,
-        ?operation.packet, 1, (?operation.context.route)::usize);
+        ?operation.payload.packet, 1, (?operation.context.route)::usize);
     if (sel submitted.err) {
-        stateless_sends.release[CompletionContext](?pump.stateless, index);
+        sends_api.release[sends_api.Datagram, CompletionContext](?pump.stateless, index);
         ret FAILED;
     }
     operation.pending = true;
@@ -3836,68 +3797,55 @@ fun advance_teardown(controls: *ControlView, runtime: *Runtime, now: time.Instan
     }
 }
 
-fun free_send(value: *Connection) usize {
-    var i: usize = 0;
-    for (i < assembly.SEND_CAPACITY) {
-        if (!value.storage.sends[i].pending) { ret i; }
-        i = i + 1;
-    }
-    ret assembly.SEND_CAPACITY;
+# hands what is unsettled of a batch to the socket
+fun submit_batch(controls: *ControlView, value: *Connection,
+    send: *sends_api.Send[sends_api.Batch, CompletionContext]) bool {
+    val pump:      *Pump                                 = pump_at(controls, value.pump);
+    val batch:     *sends_api.Batch                      = ?send.payload;
+    val submitted: res[io_runtime.Token, io_error.Error] =
+        net_async.submit_send_batch(pump.driver, ?value.storage.scope, pump.socket,
+        ?batch.packets[batch.first], batch.count - batch.first,
+        (?send.context.route)::usize);
+    ret !(sel submitted.err);
 }
 
-fun fill_send_packet(operation: *SendOperation,
-    generated: qt.Generated) {
-    operation.packet.buffer                = generated.buffer;
-    operation.packet.capacity              = generated.count;
-    operation.packet.length                = generated.count;
-    operation.packet.peer                  = generated.peer;
-    operation.packet.local_destination     = generated.local_destination;
-    operation.packet.interface_index       = generated.interface_index;
-    operation.packet.has_local_destination = generated.has_local_destination;
-    operation.packet.truncated             = false;
-    operation.packet.zero_length           = false;
-}
-
+# sends what the transport has as one batch. a connection has one batch in
+# flight, whose completion generates again, so the socket paces the connection
+# and its datagrams stay in order. false when the connection must fail
 fun generate_sends(controls: *ControlView, runtime: *Runtime, index: usize,
     now_ns: u64) bool {
-    val value:    *Connection = connection_at(controls, index);
-    val pump:     *Pump       = pump_at(controls, value.pump);
-    var attempts: usize       = 0;
-    for (attempts < assembly.SEND_CAPACITY) {
-        val operation_index: usize = free_send(value);
-        if (operation_index == assembly.SEND_CAPACITY) { ret true; }
-        val operation: *SendOperation =
-            ?value.storage.sends[operation_index];
-        operation.generation = next_generation(operation.generation);
-        val generated: qt.Generated = qt.generate[binding.Binding](
-            ?value.assembly.driver, ?value.storage.scope, ?operation.buffer[0],
-            assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns), operation.generation::usize);
-        if (generated.status == qt.STATUS_EMPTY
-            || generated.status == qt.STATUS_BLOCKED
-            || generated.status == qt.STATUS_CLOSED
-            || generated.status == qt.STATUS_CANCELLED) { ret true; }
-        if (generated.status != qt.STATUS_OK) { ret false; }
-        operation.token = generated.token;
-        fill_send_packet(operation, generated);
-        if (!make_context(?operation.context, runtime, COMPLETION_SEND,
-            value.pump, value.pump_generation, index, value.generation,
-            operation_index, operation.generation, generated.token)) {
-            qt.complete_send[binding.Binding](?value.assembly.driver,
-                generated.token, qt.SEND_FAILED, 0, clock.from_ns(now_ns));
-            ret false;
+    val value: *Connection = connection_at(controls, index);
+    if (value.batch != sends_api.NONE) { ret true; }
+    val slot: usize = sends_api.claim[sends_api.Batch, CompletionContext](?runtime.batches);
+    if (slot == sends_api.NONE) { ret retry_later(runtime, value, now_ns); }
+    val send: *sends_api.Send[sends_api.Batch, CompletionContext] =
+        sends_api.at[sends_api.Batch, CompletionContext](?runtime.batches, slot);
+    val batch: *sends_api.Batch = ?send.payload;
+    batch.first = 0;
+    batch.count = 0;
+    var ok: bool = true;
+    for (batch.count < sends_api.BATCH) {
+        var generated: qt.Generated = qt.generate[binding.Binding](
+            ?value.assembly.driver, ?value.storage.scope, ?batch.buffers[batch.count][0],
+            assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns));
+        if (generated.status != qt.STATUS_OK) {
+            ok = generated.status != qt.STATUS_ERROR;
+            brk;
         }
-        val submitted: res[io_runtime.Token, io_error.Error] =
-            net_async.submit_send_batch(pump.driver, ?value.storage.scope, pump.socket,
-            ?operation.packet, 1, (?operation.context.route)::usize);
-        if (sel submitted.err) {
-            qt.complete_send[binding.Binding](?value.assembly.driver,
-                generated.token, qt.SEND_FAILED, 0, clock.from_ns(now_ns));
-            ret false;
-        }
-        operation.pending = true;
-        attempts          = attempts + 1;
+        batch.packets[batch.count] = qt.native_packet(?generated);
+        batch.count                = batch.count + 1;
     }
-    ret true;
+    # what was built before an error still goes out
+    if (batch.count != 0 && make_context(?send.context, runtime, COMPLETION_SEND,
+        value.pump, value.pump_generation, index, value.generation, slot,
+        send.generation) && submit_batch(controls, value, send)) {
+        send.pending = true;
+        value.batch  = slot;
+        ret ok;
+    }
+    ok = ok && batch.count == 0;
+    sends_api.release[sends_api.Batch, CompletionContext](?runtime.batches, slot);
+    ret ok;
 }
 
 # a connection waiting on memory is shed once it has waited memory_wait_ns.
@@ -4127,6 +4075,7 @@ fun take_forwarded(controls: *ControlView, runtime: *Runtime, now: time.Instant,
     if (budget == 0) { steering.resignal(runtime.steering, runtime.worker); }
 }
 
+# whether the pump a receive or a stateless send was for is still there
 fun context_current(controls: *ControlView, runtime: *Runtime, context: *CompletionContext) bool {
     if (runtime == nil || !runtime.initialized || context == nil
         || context.pump >= MAX_PUMPS) { ret false; }
@@ -4134,11 +4083,7 @@ fun context_current(controls: *ControlView, runtime: *Runtime, context: *Complet
     if (pump == nil || !pump.live || pump.generation != context.pump_generation) {
         ret false;
     }
-    if (context.kind == COMPLETION_RECEIVE
-        || context.kind == COMPLETION_STATELESS) { ret true; }
-    ret context.kind == COMPLETION_SEND
-        && connection_for(controls, runtime, context.connection,
-        context.connection_generation) != nil;
+    ret true;
 }
 
 fun settle_receive(controls: *ControlView, runtime: *Runtime, context: *CompletionContext,
@@ -4182,82 +4127,55 @@ fun settle_receive(controls: *ControlView, runtime: *Runtime, context: *Completi
     ret status;
 }
 
-fun token_matches(context: *CompletionContext, value: qt.Token) bool {
-    ret context.token_source == value.source
-        && context.token_index == value.index
-        && context.token_generation == value.generation;
-}
-
-fun settle_send(controls: *ControlView, runtime: *Runtime, context: *CompletionContext,
+# a datagram the socket refused is one the network dropped, which the transport
+# learns as it learns of any loss, and those behind it still go out. the batch
+# is the worker's, so it is given back even when its connection is gone
+fun settle_batch(controls: *ControlView, runtime: *Runtime, context: *CompletionContext,
     completion: io_runtime.Completion, now: time.Instant,
     now_ns: u64) Status {
+    val send: *sends_api.Send[sends_api.Batch, CompletionContext] =
+        sends_api.pending[sends_api.Batch, CompletionContext](?runtime.batches,
+        context.operation, context.operation_generation);
+    if (send == nil) { ret STALE; }
     val value: *Connection = connection_for(controls, runtime, context.connection,
         context.connection_generation);
-    if (value == nil || context.operation >= assembly.SEND_CAPACITY) {
-        ret STALE;
-    }
-    val operation: *SendOperation =
-        ?value.storage.sends[context.operation];
-    if (!operation.pending || operation.generation != context.operation_generation
-        || !token_matches(context, operation.token)) { ret STALE; }
-    # a cancelled or timed-out send still reports what went out before it
-    # stopped, and a datagram that went out whole was sent: reporting it unsent
-    # would refund its anti-amplification credit and send its frames again
-    val whole: bool = completion.kind == io_runtime.SEND_TO
-        && completion.items == 1 && completion.bytes == operation.packet.length;
-    val stopped: bool = completion.has_error
+    val batch:   *sends_api.Batch = ?send.payload;
+    val stopped: bool             = completion.has_error
         && (completion.error.kind == io_error.CANCELLED
         || completion.error.kind == io_error.TIMEOUT);
-    var send_status: qt.SendStatus = qt.SEND_SENT;
-    var count:       usize         = operation.packet.length;
-    if (!whole || (completion.has_error && !stopped)) {
-        send_status = qt.SEND_FAILED;
-        count       = 0;
-        if (stopped && completion.error.kind == io_error.CANCELLED) {
-            send_status = qt.SEND_CANCELLED;
-        }
-        if (stopped && completion.error.kind == io_error.TIMEOUT) {
-            send_status = qt.SEND_TIMED_OUT;
-        }
-    }
-    val settled: qt.Completion = qt.complete_send[binding.Binding](
-        ?value.assembly.driver, operation.token, send_status, count,
-        clock.from_ns(now_ns));
-    operation.pending = false;
-    if (settled.status == qt.STATUS_ERROR) {
-        fail_connection(controls, runtime, context.connection, now_ns);
-    }
-    settle_transport(controls, runtime, context.connection, now, now_ns);
+    batch.first = batch.first + completion.items;
+    if (completion.has_error || completion.items == 0) { batch.first = batch.first + 1; }
+    if (value != nil && !stopped && batch.first < batch.count
+        && submit_batch(controls, value, send)) { ret OK; }
+    val index: usize = context.connection;
+    sends_api.release[sends_api.Batch, CompletionContext](?runtime.batches,
+        context.operation);
+    if (value == nil) { ret OK; }
+    value.batch = sends_api.NONE;
+    settle_transport(controls, runtime, index, now, now_ns);
     ret OK;
 }
 
-fun settle_stateless(controls: *ControlView, runtime: *Runtime, context: *CompletionContext,
-    completion: io_runtime.Completion) Status {
+fun settle_stateless(controls: *ControlView, context: *CompletionContext) Status {
     val pump: *Pump = pump_at(controls, context.pump);
-    if (context.operation >= stateless_sends.capacity[CompletionContext](?pump.stateless)) {
-        ret STALE;
-    }
-    val operation: *stateless_sends.Send[CompletionContext] =
-        stateless_sends.at[CompletionContext](?pump.stateless, context.operation);
-    if (!operation.pending
-        || operation.generation != context.operation_generation) { ret STALE; }
-    stateless_sends.release[CompletionContext](?pump.stateless, context.operation);
+    if (sends_api.pending[sends_api.Datagram, CompletionContext](?pump.stateless,
+        context.operation, context.operation_generation) == nil) { ret STALE; }
+    sends_api.release[sends_api.Datagram, CompletionContext](?pump.stateless, context.operation);
     ret OK;
 }
 
 fun complete_at(controls: *ControlView, runtime: *Runtime, context: *CompletionContext,
     completion: io_runtime.Completion, now: time.Instant,
     now_ns: u64) Status {
+    if (runtime == nil || !runtime.initialized || context == nil) { ret STALE; }
+    if (context.kind == COMPLETION_SEND) {
+        ret settle_batch(controls, runtime, context, completion, now, now_ns);
+    }
     if (!context_current(controls, runtime, context)) { ret STALE; }
     if (context.kind == COMPLETION_RECEIVE) {
         ret settle_receive(controls, runtime, context, completion, now, now_ns);
     }
-    if (context.kind == COMPLETION_SEND) {
-        ret settle_send(controls, runtime, context, completion, now, now_ns);
-    }
-    if (context.kind == COMPLETION_STATELESS) {
-        ret settle_stateless(controls, runtime, context, completion);
-    }
+    if (context.kind == COMPLETION_STATELESS) { ret settle_stateless(controls, context); }
     ret INVALID;
 }
 
@@ -4298,15 +4216,6 @@ fun drain_completions(controls: *ControlView, runtime: *Runtime, now: time.Insta
         if (context == last) { brk; }
     }
     ret status;
-}
-
-fun send_operations_pending(value: *Connection) bool {
-    var i: usize = 0;
-    for (i < assembly.SEND_CAPACITY) {
-        if (value.storage.sends[i].pending) { ret true; }
-        i = i + 1;
-    }
-    ret false;
 }
 
 fun observe_transport_close(value: *Connection, now_ns: u64) {
@@ -4360,7 +4269,7 @@ fun release_connection(controls: *ControlView, runtime: *Runtime, index: usize,
             if (!drive_h3(controls, runtime, value, index, now, now_ns)
                 || value.h3_session != h3_session.NO_SESSION) { ret BLOCKED; }
         }
-        if (send_operations_pending(value)) { ret BLOCKED; }
+        if (value.batch != sends_api.NONE) { ret BLOCKED; }
         val snapshot: qt.Snapshot =
             qt.snapshot[binding.Binding](?value.assembly.driver);
         if (snapshot.state != qt.DRAINING && snapshot.state != qt.CLOSED) {
@@ -5063,7 +4972,7 @@ pub fun stop(controls: *ControlView, runtime: *Runtime, now_ns: u64) Status {
 }
 
 fun stateless_pending(pump: *Pump) bool {
-    ret stateless_sends.live[CompletionContext](?pump.stateless) != 0;
+    ret sends_api.live[sends_api.Datagram, CompletionContext](?pump.stateless) != 0;
 }
 
 pub fun release_pump(controls: *ControlView, runtime: *Runtime, handle: PumpHandle) Status {
@@ -5099,17 +5008,16 @@ pub fun release_pump(controls: *ControlView, runtime: *Runtime, handle: PumpHand
     pump.budgets       = nil;
     pump.listener_name = nil;
     clear_pump_config(pump);
-    if (!stateless_sends.destroy[CompletionContext](?pump.stateless)) { ret FAILED; }
+    if (!sends_api.destroy[sends_api.Datagram, CompletionContext](?pump.stateless)) { ret FAILED; }
     val remaining_arrivals: usize = arrival_queue.live(?pump.arrivals);
     if (!arrival_queue.destroy(?pump.arrivals)) { ret FAILED; }
     if (runtime.arrivals_held >= remaining_arrivals) {
         runtime.arrivals_held = runtime.arrivals_held - remaining_arrivals;
     }
     or { runtime.arrivals_held = 0; }
-    pump.stateless_generation = 0;
-    pump.storage              = nil;
-    pump.started              = false;
-    pump.live                 = false;
+    pump.storage = nil;
+    pump.started = false;
+    pump.live    = false;
     hedge_storage.secret_table_release[Pump](controls.pumps, handle.index);
     if (runtime.pump_count != 0) { runtime.pump_count = runtime.pump_count - 1; }
     ret OK;
@@ -5131,7 +5039,8 @@ pub fun release(controls: *ControlView, runtime: *Runtime) Status {
         }
         i = i + 1;
     }
-    if (runtime.sessions.live != 0 || runtime.pump_count != 0) { ret BLOCKED; }
+    if (runtime.sessions.live != 0 || runtime.pump_count != 0
+        || sends_api.live[sends_api.Batch, CompletionContext](?runtime.batches) != 0) { ret BLOCKED; }
     steering.close(runtime.steering, runtime.worker);
     # each part is released once, so a refused release retries only what remains
     if (!hedge_storage.destroy_table[PendingInitial](?runtime.pending_initials)
@@ -5140,7 +5049,8 @@ pub fun release(controls: *ControlView, runtime: *Runtime) Status {
         || (runtime.handshakes.initialized
         && !process_admission.destroy(?runtime.handshakes))
         || !leave_slots(runtime)
-        || !holding.destroy(?runtime.held)) {
+        || !holding.destroy(?runtime.held)
+        || !sends_api.destroy[sends_api.Batch, CompletionContext](?runtime.batches)) {
         ret FAILED;
     }
     # every record is back by now, since no connection is live; the pairs and the
@@ -6223,9 +6133,7 @@ test storage__idle_holds_none_and_rearms {
         || connection_at(controls, 1).storage != nil) { ret 3; }
     val storage: *ConnectionStorage = value.storage;
     # marks a stale owner left behind, which arming the storage has to clear
-    storage.sends[0].pending                    = true;
-    storage.sends[0].context.completion_pending = true;
-    storage.handshake_route.live                = true;
+    storage.handshake_route.live = true;
     return_connection(controls, ?runtime, taken);
     # releasing the only connection compacts both halves away; the plain chunk is
     # kept for the next grow, stale, so the next claim must arm it again
@@ -6236,7 +6144,6 @@ test storage__idle_holds_none_and_rearms {
         process_admission.no_lease());
     val rearmed: *Connection = connection_at(controls, again);
     if (again != taken || rearmed == nil || rearmed.storage != storage
-        || storage.sends[0].pending || storage.sends[0].context.completion_pending
         || storage.handshake_route.live) { ret 5; }
     return_connection(controls, ?runtime, again);
     if (release(controls, ?runtime) != OK) { ret 6; }
@@ -6474,6 +6381,62 @@ test forced_release__cancels_registrations {
     ret 0;
 }
 
+# a batch in flight for a connection, as generate_sends leaves it
+#[testing]
+fun test_batch(runtime: *Runtime, connection: usize, generation: u64,
+    count: usize) *CompletionContext {
+    val slot: usize                                               = sends_api.claim[sends_api.Batch, CompletionContext](?runtime.batches);
+    val send: *sends_api.Send[sends_api.Batch, CompletionContext] =
+        sends_api.at[sends_api.Batch, CompletionContext](?runtime.batches, slot);
+    send.payload.first = 0;
+    send.payload.count = count;
+    make_context(?send.context, runtime, COMPLETION_SEND, 0, 0, connection, generation,
+        slot, send.generation);
+    send.pending = true;
+    ret ?send.context;
+}
+
+# a settled batch goes back to the worker whether its connection is there or
+# not, it settles once, and a connection it leaves is due another turn
+test batch__returns_to_the_worker_once {
+    var fixture:  TestControls;
+    val controls: *ControlView = test_controls(?fixture);
+    var runtime:  Runtime;
+    if (!test_make(?fixture, ?runtime, test_allocator())) { ret 1; }
+    val now:        time.Instant = clock.from_ns(1000);
+    var completion: io_runtime.Completion;
+    completion.kind  = io_runtime.SEND_TO;
+    completion.items = 2;
+    val orphan: *CompletionContext = test_batch(?runtime, 0, 7, 2);
+    val first:  CompletionContext  = @orphan;
+    if (release(controls, ?runtime) != BLOCKED) { ret 2; }
+    if (complete_at(controls, ?runtime, orphan, completion, now, 1000) != OK
+        || sends_api.live[sends_api.Batch, CompletionContext](?runtime.batches) != 0) { ret 3; }
+    val index: usize = acquire_connection(controls, ?runtime, 0, 0,
+        process_admission.no_lease());
+    if (index == NO_CONNECTION) { ret 4; }
+    val value: *Connection = connection_at(controls, index);
+    if (value.batch != sends_api.NONE) { ret 5; }
+    val held: *CompletionContext = test_batch(?runtime, index, value.generation, 2);
+    value.batch = held.operation;
+    # the record was reused, and the completion of the send before it is stale
+    var stale: CompletionContext = first;
+    if (stale.operation != held.operation
+        || complete_at(controls, ?runtime, ?stale, completion, now, 1000) != STALE
+        || value.batch == sends_api.NONE) { ret 6; }
+    # the first datagram is refused by the socket. the pump has no driver, so the
+    # one behind it cannot go either, and the connection keeps its turn
+    completion.items     = 0;
+    completion.has_error = true;
+    completion.error     = io_error.make(io_error.INVALID, io_error.OP_SEND);
+    if (complete_at(controls, ?runtime, held, completion, now, 1000) != OK
+        || value.batch != sends_api.NONE || !value.ready
+        || sends_api.live[sends_api.Batch, CompletionContext](?runtime.batches) != 0) { ret 7; }
+    return_connection(controls, ?runtime, index);
+    if (release(controls, ?runtime) != OK) { ret 8; }
+    ret 0;
+}
+
 # a cancel that never started the close left the connection unreleasable: it
 # kept its slot and lease and held shutdown open indefinitely
 test deliver_initial__failure_released_at_deadline {
@@ -6571,11 +6534,10 @@ test stateless__ceiling_drops_and_counts {
     var runtime:  Runtime;
     if (!test_make(?fixture, ?runtime, test_allocator())) { ret 90; }
     val pump: *Pump = pump_at(controls, 0);
-    if (!stateless_sends.make[CompletionContext](?pump.stateless, test_allocator(), MAX_STATELESS_PENDING)) { ret 91; }
-    pump.stateless_generation = 0;
+    if (!sends_api.make[sends_api.Datagram, CompletionContext](?pump.stateless, test_allocator(), MAX_STATELESS_PENDING)) { ret 91; }
     var i: usize = 0;
     for (i < MAX_STATELESS_PENDING) {
-        if (stateless_sends.claim[CompletionContext](?pump.stateless) != i) { ret 1; }
+        if (sends_api.claim[sends_api.Datagram, CompletionContext](?pump.stateless) != i) { ret 1; }
         i = i + 1;
     }
     var received: net_types.Packet;
@@ -6585,9 +6547,9 @@ test stateless__ceiling_drops_and_counts {
         || snapshot(controls, ?runtime).stateless_dropped != 1
         || pump.stateless.live != MAX_STATELESS_PENDING) { ret 2; }
     # one settled send makes room again without growing
-    stateless_sends.release[CompletionContext](?pump.stateless, 9);
-    if (stateless_sends.claim[CompletionContext](?pump.stateless) != 9) { ret 3; }
-    if (!stateless_sends.destroy[CompletionContext](?pump.stateless))   { ret 4; }
+    sends_api.release[sends_api.Datagram, CompletionContext](?pump.stateless, 9);
+    if (sends_api.claim[sends_api.Datagram, CompletionContext](?pump.stateless) != 9) { ret 3; }
+    if (!sends_api.destroy[sends_api.Datagram, CompletionContext](?pump.stateless))   { ret 4; }
     ret 0;
 }
 
@@ -7084,7 +7046,7 @@ test audit__asks_transport {
     # polled, the handshake waits for the client's initial and holds nothing
     var wire:   [assembly.MAX_UDP_PAYLOAD]u8;
     val polled: qt.Generated = qt.generate[binding.Binding](driver, ?value.storage.scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, now, 0);
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, now);
     if (polled.status != qt.STATUS_EMPTY) { ret 12; }
     if (qt.pending_output[binding.Binding](driver, now)
         || audit(controls, ?runtime, now) != 0) { ret 13; }
@@ -7101,7 +7063,7 @@ test audit__asks_transport {
     if (!value.ready || audit(controls, ?runtime, now) != 0) { ret 22; }
     unmark_ready(controls, ?runtime, index);
     val retried: qt.Generated = qt.generate[binding.Binding](driver, ?value.storage.scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, now, 0);
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, now);
     if (retried.status != qt.STATUS_EMPTY || audit(controls, ?runtime, now) != 0) { ret 23; }
     # stream news is work for an http/3 session that polls its engine
     val session_index: usize = h3_session.acquire(?runtime.sessions, controls.sessions);
@@ -7408,10 +7370,8 @@ fun test_dial(tls_server: *TestServer, shared: *assembly.SecretScratch, wire: *u
         ?dialer_tls, ?dialer_scope, now);
     if (!dialed.ok) { ret 0; }
     val first: qt.Generated = qt.generate[binding.Binding](?dialer.driver, ?dialer_scope,
-        wire, capacity, now, 0);
-    if (first.status != qt.STATUS_OK || first.count == 0
-        || qt.complete_send[binding.Binding](?dialer.driver, first.token, qt.SEND_SENT,
-        first.count, now).status != qt.STATUS_OK) { ret 0; }
+        wire, capacity, now);
+    if (first.status != qt.STATUS_OK || first.count == 0) { ret 0; }
     ret first.count;
 }
 
@@ -7462,7 +7422,7 @@ test handshake__refused_memory_resumes_on_wake {
     var hog: TestHog;
     if (!test_hog(?hog, ?fixture.memory)) { ret 5; }
     val refused: qt.Generated = qt.generate[binding.Binding](driver, ?value.storage.scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(started + 1000), 0);
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(started + 1000));
     if (refused.status != qt.STATUS_BLOCKED || !value.assembly.storage.core.send_refused
         || !memory.waiting(?value.assembly.account)) { ret 6; }
     # waiting on its account is a registered wait, not a missed wake
@@ -7470,7 +7430,7 @@ test handshake__refused_memory_resumes_on_wake {
     if (!test_unhog(?hog, ?fixture.memory))                            { ret 8; }
     # the memory is back, but the refused flight is retried only by the wake
     val still: qt.Generated = qt.generate[binding.Binding](driver, ?value.storage.scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(started + 2000), 0);
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(started + 2000));
     if (still.status != qt.STATUS_BLOCKED) { ret 9; }
     var owners: [4]u64;
     if (memory.woken(?fixture.memory, ?owners[0], 4) != 1
@@ -7483,7 +7443,7 @@ test handshake__refused_memory_resumes_on_wake {
     if (!value.ready) { ret 12; }
     unmark_ready(controls, ?runtime, index);
     val flight: qt.Generated = qt.generate[binding.Binding](driver, ?value.storage.scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(started + 3000), 0);
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(started + 3000));
     if (flight.status != qt.STATUS_OK || flight.count == 0) { ret 13; }
     ret 0;
 }
@@ -7499,12 +7459,10 @@ fun test_carry(source: *qt.Driver[binding.Binding], scope: *cancel.Scope,
     for (guard < 64) {
         @now_ns = @now_ns + 1000;
         val generated: qt.Generated = qt.generate[binding.Binding](source, scope,
-            ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(@now_ns), 0);
+            ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(@now_ns));
         if (generated.status == qt.STATUS_EMPTY
             || generated.status == qt.STATUS_BLOCKED) { ret true; }
         if (generated.status != qt.STATUS_OK || generated.count == 0) { ret false; }
-        if (qt.complete_send[binding.Binding](source, generated.token, qt.SEND_SENT,
-            generated.count, clock.from_ns(@now_ns)).status != qt.STATUS_OK) { ret false; }
         var input: qt.Datagram;
         input.local       = local;
         input.peer        = peer;
@@ -7593,10 +7551,8 @@ test accept__mints_its_own_id_beside_the_retry_source {
     # the client's answer carries the token and is addressed to the Retry's source
     now_ns = now_ns + 1000;
     val second: qt.Generated = qt.generate[binding.Binding](client_driver, ?dialer_scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns), 0);
-    if (second.status != qt.STATUS_OK || second.count == 0
-        || qt.complete_send[binding.Binding](client_driver, second.token, qt.SEND_SENT,
-        second.count, clock.from_ns(now_ns)).status != qt.STATUS_OK) { ret 7; }
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns));
+    if (second.status != qt.STATUS_OK || second.count == 0) { ret 7; }
     val addressed: quic_listener.ClassifiedDatagram = quic_listener.classify_datagram(
         ?wire[0], second.count, CONNECTION_ID_BYTES);
     if (addressed.class != quic_listener.DATAGRAM_INITIAL
@@ -7688,7 +7644,7 @@ test accept__mints_its_own_id_beside_the_retry_source {
     }
     now_ns = now_ns + 1000;
     val established: qt.Generated = qt.generate[binding.Binding](client_driver, ?dialer_scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns), 0);
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns));
     if (established.status != qt.STATUS_OK || established.count == 0) { ret 20; }
     val short: quic_listener.ClassifiedDatagram = quic_listener.classify_datagram(
         ?wire[0], established.count, CONNECTION_ID_BYTES);
@@ -7876,10 +7832,8 @@ test connection_ids__spares_route_to_the_owner_and_rotation_moves_them {
     }
     now_ns = now_ns + 1000;
     val moved: qt.Generated = qt.generate[binding.Binding](client_driver, ?dialer_scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns), 0);
-    if (moved.status != qt.STATUS_OK || moved.count == 0
-        || qt.complete_send[binding.Binding](client_driver, moved.token, qt.SEND_SENT,
-        moved.count, clock.from_ns(now_ns)).status != qt.STATUS_OK) { ret 14; }
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns));
+    if (moved.status != qt.STATUS_OK || moved.count == 0) { ret 14; }
     val short: quic_listener.ClassifiedDatagram = quic_listener.classify_datagram(
         ?wire[0], moved.count, CONNECTION_ID_BYTES);
     if (short.class != quic_listener.DATAGRAM_ESTABLISHED
@@ -7968,17 +7922,15 @@ test stateless_reset__answers_only_a_shed_connection {
     var wire: [assembly.MAX_UDP_PAYLOAD]u8;
     now_ns = now_ns + 1000;
     val sent: qt.Generated = qt.generate[binding.Binding](client_driver, ?dialer_scope,
-        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns), 0);
-    if (sent.status != qt.STATUS_OK || sent.count <= RESET_BYTES
-        || qt.complete_send[binding.Binding](client_driver, sent.token, qt.SEND_SENT,
-        sent.count, clock.from_ns(now_ns)).status != qt.STATUS_OK) { ret 23; }
+        ?wire[0], assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns));
+    if (sent.status != qt.STATUS_OK || sent.count <= RESET_BYTES) { ret 23; }
     var datagram: net_types.Packet;
     datagram.buffer   = ?wire[0];
     datagram.capacity = sent.count;
     datagram.length   = sent.count;
     datagram.peer     = test_client_at();
     # the send queue has no room, so a reset the runtime owes shows as a drop
-    if (!stateless_sends.make[CompletionContext](?pump.stateless, test_allocator(), 0)) {
+    if (!sends_api.make[sends_api.Datagram, CompletionContext](?pump.stateless, test_allocator(), 0)) {
         ret 24;
     }
     # worker 1 takes the datagram and forwards it to worker 0, answering nothing

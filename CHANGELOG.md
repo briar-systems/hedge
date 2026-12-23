@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- A QUIC connection's datagrams go out as one submission of up to 16, built in a buffer the worker lends it, where each took a submission, a completion and a service pass of its own (#512). The four send buffers every connection carried are gone, about 6 KiB each connection. A datagram the socket refuses is left to loss recovery.
+- `mach-quic` treats a generated datagram as sent (briar-systems/mach-quic#320), so a connection sends what its window and pacer allow in one turn.
+- `mach-http` moves to `^0.27.1` and `mach-tls` to `^0.20.1`. HPACK, HTTP/2 frames, field checks and TLS records cost less.
+
 ## [0.23.0] - 2026-12-22
 
 ### Changed
