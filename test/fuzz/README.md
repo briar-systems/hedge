@@ -13,7 +13,7 @@ point of hedge. Each directory pairs with a row of the registry in
 | QUIC and HTTP/3 | `routing` | `protocol.quic.routing` publish, withdraw and lookup |
 | | `server-cid` | `protocol.quic.cid.decode`, and `mint` round-tripped through it |
 | | `arrivals` | `protocol.quic.arrivals`: `class_of`, `hold`, `take` |
-| | `stateless` | `protocol.quic.stateless`: `claim`, `release` |
+| | `stateless` | `protocol.quic.sends`: `claim`, `release` |
 | | `pending-initial` | `protocol.quic.holding`: `hold`, `release`, `move` |
 | | `h3-request-headers` | `protocol.h3.session.copy_request_fields` |
 | | `h3-response-headers` | `protocol.h3.session.response_headers` |
