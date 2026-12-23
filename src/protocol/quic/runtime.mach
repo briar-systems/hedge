@@ -227,6 +227,9 @@ val PENDING_TAG: u64 = 0x5149000000000000;
 # again: a forced release, a cleanup, a finalize, an abandoned or retiring
 # session, and a pending initial's release all wait this on the wheel
 val RELEASE_RETRY_NS: u64 = 10000000;
+# how long a worker that found no memory for a connection waits before it asks
+# the host again
+val ROOM_RETRY_NS: u64 = 10000000;
 
 pub rec PumpConfig {
     admission_generation: u64;
@@ -733,6 +736,10 @@ pub rec Runtime {
     read_on:             fun(ptr) bool;
     read_on_ctx:         ptr;
     handshakes_deferred: u64;
+    # promotions put off because the host had no memory for the connection, and
+    # when it is asked again, zero when none is put off
+    room_waits:          u64;
+    room_retry_ns:       u64;
     handshakes_promoted: u64;
     # promoted handshakes that reached established; the rest ended early
     handshakes_completed: u64;
@@ -1014,7 +1021,8 @@ fun handshake_room(runtime: *Runtime) bool {
 
 # whether the oldest deferred Initial could take a slot this turn
 fun promotable(runtime: *Runtime) bool {
-    ret runtime.deferred_head != NO_CONNECTION && handshake_room(runtime);
+    ret runtime.deferred_head != NO_CONNECTION && runtime.room_retry_ns == 0
+        && handshake_room(runtime);
 }
 
 fun link_deferred(runtime: *Runtime, index: usize) {
@@ -1036,7 +1044,11 @@ fun unlink_deferred(runtime: *Runtime, index: usize) {
     if (pending.deferred_prev != NO_CONNECTION) {
         pending_at(runtime, pending.deferred_prev).deferred_next = pending.deferred_next;
     }
-    or { runtime.deferred_head = pending.deferred_next; }
+    or {
+        runtime.deferred_head = pending.deferred_next;
+        # the wait was this one's, and its entry carried it
+        runtime.room_retry_ns = 0;
+    }
     if (pending.deferred_next != NO_CONNECTION) {
         pending_at(runtime, pending.deferred_next).deferred_prev = pending.deferred_prev;
     }
@@ -1054,6 +1066,28 @@ fun hold_deferred(runtime: *Runtime, pending: *PendingInitial) {
     if (pending.counted_deferred) { ret; }
     pending.counted_deferred    = true;
     runtime.handshakes_deferred = runtime.handshakes_deferred + 1;
+}
+
+# a deferred initial's entry fires at its handshake deadline, or when room for
+# its connection is looked for again if that is sooner
+fun arm_deferred(runtime: *Runtime, pending: *PendingInitial) {
+    if (!pending.timer_live) { ret; }
+    var deadline_ns: u64 = saturated_add(pending.arrival_ns,
+        pending.config.handshake_timeout_ns);
+    if (runtime.room_retry_ns != 0 && runtime.room_retry_ns < deadline_ns) {
+        deadline_ns = runtime.room_retry_ns;
+    }
+    wheel.arm(runtime.timers, pending.timer, deadline_ns);
+}
+
+# the host refused the memory for one more connection. the initial keeps its
+# place, and room is looked for again when a connection here goes or after
+# ROOM_RETRY_NS, since another worker's may go unseen
+fun wait_for_room(runtime: *Runtime, pending: *PendingInitial, now_ns: u64) {
+    runtime.room_waits    = runtime.room_waits + 1;
+    runtime.room_retry_ns = saturated_add(now_ns, ROOM_RETRY_NS);
+    hold_deferred(runtime, pending);
+    arm_deferred(runtime, pending);
 }
 
 # the wall time one handshake takes from promotion to established: the
@@ -1425,6 +1459,8 @@ pub fun make(controls: *ControlView, runtime: *Runtime, config: RuntimeConfig) b
     runtime.read_on               = nil;
     runtime.read_on_ctx           = nil;
     runtime.handshakes_deferred   = 0;
+    runtime.room_waits            = 0;
+    runtime.room_retry_ns         = 0;
     runtime.handshakes_promoted   = 0;
     runtime.handshakes_dropped    = 0;
     runtime.handshakes_refused    = 0;
@@ -2292,8 +2328,9 @@ fun free_connection(controls: *ControlView, runtime: *Runtime, index: usize) {
     value.live  = false;
     unlink_live(controls, runtime, index);
     # the scope is destroyed by now, so nothing io holds points into the storage
-    value.storage = nil;
-    value.state   = CONNECTION_FREE;
+    value.storage         = nil;
+    value.state           = CONNECTION_FREE;
+    runtime.room_retry_ns = 0;
     # release both halves last: the timer is already back, so a compacted-away
     # chunk strands nothing. neither half may be touched after this.
     hedge_storage.pair_release[ConnectionStorage, Connection](controls.connections, index);
@@ -2646,6 +2683,24 @@ fun cleanup_accepting(controls: *ControlView, runtime: *Runtime, index: usize,
 # it. the client learns it from the server's first Initial and carries it from
 # then on (RFC 9000 7.2), and until then its Initials carry the Retry's source,
 # or its own choice without a Retry, which the table routes here
+# a connection with the handshake record it starts with, claimed as one. both are
+# in locked memory, so a host that refuses either leaves nothing taken. the
+# caller's handshake slot is the record's from here, and goes back with it
+fun acquire_accepting(controls: *ControlView, runtime: *Runtime, pump_index: usize,
+    admission_bank: usize, lease: process_admission.Lease) usize {
+    val handshake: usize = claim_handshake(controls);
+    if (handshake == NO_HANDSHAKE) { ret NO_CONNECTION; }
+    val index: usize = acquire_connection(controls, runtime, pump_index,
+        admission_bank, lease);
+    if (index == NO_CONNECTION) {
+        hedge_storage.secret_table_release[server.Handshake](controls.handshakes, handshake);
+        ret NO_CONNECTION;
+    }
+    connection_at(controls, index).handshake = handshake;
+    runtime.handshakes_in_flight             = runtime.handshakes_in_flight + 1;
+    ret index;
+}
+
 fun mint_local_cid(runtime: *Runtime, pump: *Pump, value: *Connection,
     index: usize) bool {
     val codepoint: u8 = cid.mint(?pump.codec, index::u32, ?value.storage.local_cid[0]);
@@ -2779,20 +2834,13 @@ fun initialize_connection(controls: *ControlView, runtime: *Runtime, pump_index:
     value.call_memory_bytes  = config_snapshot.call_memory_bytes;
     value.request_timeout_ns = config_snapshot.request_timeout_ns;
     value.memory_wait_ns     = config_snapshot.memory_wait_ns;
-    # the promotion took the handshake slot this record holds
-    value.handshake = claim_handshake(controls);
-    if (value.handshake != NO_HANDSHAKE) {
-        runtime.handshakes_in_flight = runtime.handshakes_in_flight + 1;
-    }
-    or { allowance.give(?runtime.handshake_slots, 1); }
     # the connection's account spans every hedge lane. quic owns its three
     # (send, receive, crypto) and hedge composes its own (io, request) onto the
     # lanes after them through the assembly config below; the borrower declares
     # the whole set and holds the owner the account is woken under
     memory.borrower(?value.storage.borrower, runtime.memory, timer_owner(index),
         memory.LANES, config_snapshot.memory_budgets);
-    if (value.handshake == NO_HANDSHAKE
-        || !copy_listener_name(value, config_snapshot.listener_name)
+    if (!copy_listener_name(value, config_snapshot.listener_name)
         || !mint_local_cid(runtime, pump, value, index)
         || !operation_ok(cancel.make_child(?value.storage.scope, ?pump.storage.scope,
         opt[time.Instant].none{}))) {
@@ -4336,11 +4384,8 @@ fun defer_admitted(controls: *ControlView, runtime: *Runtime, index: usize,
         ret false;
     }
     pending.handshake_lease_live = true;
-    if (pending.timer_live) {
-        wheel.arm(runtime.timers, pending.timer,
-            saturated_add(pending.arrival_ns, pending.config.handshake_timeout_ns));
-    }
     link_deferred(runtime, index);
+    arm_deferred(runtime, pending);
     if (!handshake_room(runtime) || runtime.deferred_count > 1) {
         hold_deferred(runtime, pending);
     }
@@ -4355,6 +4400,7 @@ fun defer_admitted(controls: *ControlView, runtime: *Runtime, index: usize,
 fun advance_pending_initials(controls: *ControlView, runtime: *Runtime, now: time.Instant,
     now_ns: u64) Status {
     var status: Status = OK;
+    if (now_ns >= runtime.room_retry_ns) { runtime.room_retry_ns = 0; }
     if (promotable(runtime) && runtime.crypto_budget != 0) {
         mark_pending_ready(runtime, runtime.deferred_head);
     }
@@ -4434,8 +4480,9 @@ fun advance_pending_initials(controls: *ControlView, runtime: *Runtime, now: tim
             cnt;
         }
         if (i != runtime.deferred_head || runtime.crypto_budget == 0
-            || !handshake_room(runtime)) {
+            || !promotable(runtime)) {
             hold_deferred(runtime, pending);
+            arm_deferred(runtime, pending);
             i = next;
             cnt;
         }
@@ -4475,14 +4522,11 @@ fun advance_pending_initials(controls: *ControlView, runtime: *Runtime, now: tim
         val lease:            process_admission.Lease = pending.lease;
         val pump_index:       usize                   = pending.pump;
         val bank_index:       usize                   = pending.admission_bank;
-        val connection_index: usize                   = acquire_connection(controls, runtime,
+        val connection_index: usize                   = acquire_accepting(controls, runtime,
             pump_index, bank_index, lease);
         if (connection_index == NO_CONNECTION) {
             allowance.give(?runtime.handshake_slots, 1);
-            if (!release_pending_initial(controls, runtime, i)) {
-                retry_release(runtime, i, now_ns);
-                status = FAILED;
-            }
+            wait_for_room(runtime, pending, now_ns);
             i = next;
             cnt;
         }
@@ -4491,7 +4535,7 @@ fun advance_pending_initials(controls: *ControlView, runtime: *Runtime, now: tim
             quic_listener.commit(?bank.listener, pending.acceptance);
         pending.acceptance_live = false;
         if (accepted.action != quic_listener.ACTION_ACCEPT) {
-            allowance.give(?runtime.handshake_slots, 1);
+            release_handshake(controls, runtime, connection_index, false, 0);
             connection_failed(runtime);
             free_connection(controls, runtime, connection_index);
             if (!release_pending_initial(controls, runtime, i)) {
@@ -4504,7 +4548,6 @@ fun advance_pending_initials(controls: *ControlView, runtime: *Runtime, now: tim
         val value: *Connection =
             connection_at(controls, connection_index);
         if (!transfer_pending_ownership(pending, ?accepted, value)) {
-            allowance.give(?runtime.handshake_slots, 1);
             status           = FAILED;
             value.lease_live = false;
             value.lease      = process_admission.no_lease();
@@ -4853,6 +4896,7 @@ pub fun admission_report(runtime: *Runtime) telemetry.HandshakeReport {
     value.connections      = runtime.live_connections;
     value.service_ns       = runtime.service_ns;
     value.deferred         = runtime.handshakes_deferred;
+    value.room_waits       = runtime.room_waits;
     value.promoted         = runtime.handshakes_promoted;
     value.completed        = runtime.handshakes_completed;
     value.dropped          = runtime.handshakes_dropped;
@@ -6848,6 +6892,74 @@ test deferred__promotes_in_order_one_per_turn {
         || third.live || runtime.deferred_count != 0
         || runtime.pending_initial_count != 0 || runtime.live_total != 0
         || has_ready(?runtime)) { ret 5; }
+    ret 0;
+}
+
+test acquire_accepting__takes_both_or_neither {
+    var t:       allocator_testing.Testing;
+    val tracked: err[A.Error] = allocator_testing.init(?t);
+    if (sel tracked.err) { ret 1; }
+    var fixture:  TestControls;
+    val controls: *ControlView = test_controls_on(?fixture, allocator_testing.allocator_of(?t));
+    var runtime:  Runtime;
+    if (!test_make(?fixture, ?runtime, test_allocator())) { ret 90; }
+    allocator_testing.fail_from_ordinal(?t, allocator_testing.attempt_count(?t) + 1);
+    if (acquire_accepting(controls, ?runtime, 0, 0, process_admission.no_lease()) != NO_CONNECTION
+        || runtime.handshakes_in_flight != 0 || runtime.live_connections != 0
+        || fixture.handshakes.slab.live != 0) { ret 2; }
+    allocator_testing.clear_failure(?t);
+    val index: usize = acquire_accepting(controls, ?runtime, 0, 0, process_admission.no_lease());
+    if (index == NO_CONNECTION || connection_at(controls, index).handshake == NO_HANDSHAKE
+        || runtime.handshakes_in_flight != 1) { ret 3; }
+    if (!release_handshake(controls, ?runtime, index, false, 0)
+        || runtime.handshakes_in_flight != 0) { ret 4; }
+    ret 0;
+}
+
+test deferred__waits_for_connection_memory {
+    var t:       allocator_testing.Testing;
+    val tracked: err[A.Error] = allocator_testing.init(?t);
+    if (sel tracked.err) { ret 1; }
+    var fixture:  TestControls;
+    val controls: *ControlView = test_controls_on(?fixture, allocator_testing.allocator_of(?t));
+    var runtime:  Runtime;
+    if (!test_make(?fixture, ?runtime, test_allocator())) { ret 90; }
+    if (hedge_tls.testing_policy() == nil)                { ret 91; }
+    val pending: *PendingInitial = test_defer_pending(controls, ?runtime, 0, 0, 10000000000);
+    if (pending == nil) { ret 2; }
+    pending.config.tls_policy_index = 0;
+    # no memory for a connection: the initial keeps its place and gives the
+    # handshake slot back
+    allocator_testing.fail_from_ordinal(?t, allocator_testing.attempt_count(?t) + 1);
+    runtime.crypto_budget = 2;
+    val slots:  i64 = runtime.handshake_slots.used;
+    val now_ns: u64 = 1000000000;
+    if (advance_pending_initials(controls, ?runtime,
+        time.Instant{sec: 1, nsec: 0}, now_ns) != OK
+        || !pending.live || runtime.deferred_head != 0 || runtime.room_waits != 1
+        || runtime.handshakes_deferred != 1 || runtime.crypto_budget != 2
+        || runtime.handshake_slots.used != slots || has_ready(?runtime)) { ret 3; }
+    # the host is not asked again on the next turn
+    if (advance_pending_initials(controls, ?runtime,
+        time.Instant{sec: 1, nsec: 1}, now_ns + 1) != OK
+        || !pending.live || runtime.room_waits != 1) { ret 4; }
+    # it is once the wait is over, with nothing else to wake the worker
+    var owners: [4]u64;
+    if (wheel.advance(?fixture.timers, now_ns + ROOM_RETRY_NS, ?owners[0], 4) != 1
+        || !owns(owners[0])) { ret 5; }
+    fire(controls, ?runtime, owners[0], now_ns + ROOM_RETRY_NS);
+    if (advance_pending_initials(controls, ?runtime,
+        time.Instant{sec: 1, nsec: ROOM_RETRY_NS::i64}, now_ns + ROOM_RETRY_NS) != OK
+        || !pending.live || runtime.room_waits != 2) { ret 6; }
+    # with memory back it goes on to be made. no listener stands behind it here,
+    # so its acceptance is what refuses it
+    allocator_testing.clear_failure(?t);
+    if (advance_pending_initials(controls, ?runtime,
+        time.Instant{sec: 1, nsec: 2 * ROOM_RETRY_NS::i64}, now_ns + 2 * ROOM_RETRY_NS) != OK
+        || pending.live || runtime.connection_failures != 1 || runtime.room_waits != 2
+        || runtime.room_retry_ns != 0 || runtime.deferred_count != 0
+        || runtime.handshakes_in_flight != 0 || runtime.handshake_slots.used != slots
+        || fixture.handshakes.slab.live != 0) { ret 7; }
     ret 0;
 }
 
