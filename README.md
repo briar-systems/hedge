@@ -81,7 +81,7 @@ See [Project boundaries](doc/PROJECTS.md) and [Architecture](doc/ARCHITECTURE.md
 
 ## Local development
 
-hedge builds with mach 8. Each dependency is selected by a release range in `mach.toml` and pinned there by its `pin`. `mach dep pull .` realizes them under `dep/`, which is not committed.
+hedge builds with mach 8.23.0 or later. Each dependency is selected by a release range in `mach.toml` and pinned there by its `pin`. `mach dep pull .` realizes them under `dep/`, which is not committed.
 
 ```sh
 mach dep pull .
