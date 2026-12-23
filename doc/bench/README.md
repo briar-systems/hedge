@@ -42,7 +42,8 @@ Both servers present the same self-signed P-256 certificate for `localhost`,
 serve the same files off the same directory, and bind separate ports on the
 loopback interface. The load generator asks for no compression, and neither
 server is configured to compress, so the transfer columns compare like with
-like.
+like. Neither server writes a request log or traces. hedge logs requests by
+default, so results before December 23, 2026 include that work for hedge alone.
 
 ## Why the servers get restarted between cells
 
