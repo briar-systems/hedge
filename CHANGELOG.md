@@ -8,7 +8,8 @@
 - An open connection that finds no memory with no request in flight is closed at once, where it waited up to `server.timeouts.header_ms` (#529). One with a request in flight still waits, so its response can finish.
 - A QUIC connection past a connection limit or a `budget` is refused with CONNECTION_REFUSED too, where it was dropped in silence (#529).
 - A worker that refuses connections or requests for want of memory logs a `memory_exhausted` error, at most once a second, with how many it refused (#529).
-- `mach-std` moves to 11.4.0, which sends a batch of datagrams with one system call on Linux. HTTP/3 responses of 64 KB and up cost about a tenth less CPU.
+- Nothing hedge holds is locked in memory any more (#522). `mach-std` moves to 11.5.0, which locks secret storage only for a program that asks. The host's locked memory limit, 8 MiB by default on Linux, held a server to a few hundred QUIC connections, and it no longer applies. The start of the log no longer prints it.
+- `mach-std` 11.4.0 is taken too, which sends a batch of datagrams with one system call on Linux. HTTP/3 responses of 64 KB and up cost about a tenth less CPU.
 
 ## [0.24.0] - 2026-12-23
 
