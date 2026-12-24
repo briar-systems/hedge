@@ -116,7 +116,10 @@ pub rec Link {
     have_headers: bool;
     # held response body already reported, since the engine reports what it
     # holds on every turn until it is taken
-    reported_held:    usize;
+    reported_held: usize;
+    # the piece of request body the owner last offered, still in the owner's
+    # memory, how much of it is on its way, and whether the body ends with it
+    body_data:        *u8;
     body_offset:      usize;
     body_length:      usize;
     body_final:       bool;
@@ -235,12 +238,20 @@ fun connect_settled(context: ptr, token_context: usize, completion: io_runtime.C
 # the served configuration's buffers and message bounds carry over, and the
 # route's reuse policy replaces its idle timeout. the engine's whole-life bound
 # is never set, since it would fail an exchange in flight: the lifetime only
-# stops reuse
+# stops reuse. the served head and write timeouts are what one client is given,
+# and here they would run while a client is still sending its body, so only the
+# request's own bound applies
 pub fun link_config(base: engine_h1.Config, reuse: Reuse) engine_h1.Config {
     var configured: engine_h1.Config = base;
-    configured.max_pipeline     = LINK_SLOTS;
-    configured.idle_timeout_ns  = reuse.idle_ns;
-    configured.total_timeout_ns = clock.UNBOUNDED_NS;
+    configured.max_pipeline      = LINK_SLOTS;
+    configured.idle_timeout_ns   = reuse.idle_ns;
+    configured.total_timeout_ns  = clock.UNBOUNDED_NS;
+    configured.header_timeout_ns = clock.UNBOUNDED_NS;
+    configured.write_timeout_ns  = clock.UNBOUNDED_NS;
+    if (base.request_timeout_ns != 0) {
+        configured.header_timeout_ns = base.request_timeout_ns;
+        configured.write_timeout_ns  = base.request_timeout_ns;
+    }
     ret configured;
 }
 
@@ -316,6 +327,7 @@ pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
     link.slot               = engine_h1.NO_SLOT;
     link.have_headers       = false;
     link.reported_held      = 0;
+    link.body_data          = nil;
     link.body_offset        = 0;
     link.body_length        = 0;
     link.body_final         = false;
@@ -377,15 +389,69 @@ pub fun expired(link: *Link, now: time.Instant) bool {
         || http_deadline.expired(engine_h1.next_deadline(?link.engine), now);
 }
 
-# publish the outbound request head; the body follows through `offer_body`
+# publish the outbound request head. with `has_body` the body its framing fields
+# promise follows through `offer_body`
 pub fun send(link: *Link, request_method: method.Method, request_target: target.Target,
-    fields: *field.Fields, now: time.Instant) bool {
+    fields: *field.Fields, has_body: bool, now: time.Instant) bool {
     if (link == nil || link.state != READY) { ret false; }
     link.slot = engine_h1.enqueue_request(?link.engine, message.version_h1(1, 1),
         request_method, request_target, fields, nil, now);
     if (link.slot == engine_h1.NO_SLOT) { ret false; }
-    link.state = SENDING;
+    link.body_data   = nil;
+    link.body_offset = 0;
+    link.body_length = 0;
+    link.body_final  = !has_body;
+    link.state       = SENDING;
     ret true;
+}
+
+# whether the link has passed on all it was offered and the body goes on. an
+# upstream that has answered wants no more of it
+pub fun wants_body(link: *Link) bool {
+    ret link != nil && link.state == SENDING && !link.have_headers && !link.body_final
+        && link.body_offset == link.body_length;
+}
+
+# offer the next piece of the request body, which `final` ends. the bytes stay
+# the owner's and must not move until `wants_body` is true again or the link has
+# left the exchange
+pub fun offer_body(link: *Link, data: *u8, length: usize, final: bool) bool {
+    if (!wants_body(link) || (length == 0 && !final) || (data == nil && length != 0)) {
+        ret false;
+    }
+    link.body_data   = data;
+    link.body_offset = 0;
+    link.body_length = length;
+    link.body_final  = final;
+    ret true;
+}
+
+# move the request head and the offered body toward the upstream
+fun step_outbound(link: *Link) Step {
+    if (link.engine.write_pending) { ret STEP_BLOCKED; }
+    if (link.engine.write_length != 0) {
+        engine_h1.submit_write(?link.engine);
+        ret STEP_PROGRESS;
+    }
+    if (link.engine_slots[link.slot].outbound_complete) {
+        link.state = AWAITING;
+        ret STEP_PROGRESS;
+    }
+    val left:  usize = link.body_length - link.body_offset;
+    var piece: *u8   = nil;
+    if (left != 0) { piece = ?link.body_data[link.body_offset]; }
+    val offered: engine_h1.Offer = engine_h1.offer(?link.engine, link.slot, piece, left,
+        link.body_final);
+    if (offered.status == engine_h1.OFFER_ERROR) {
+        link.state = FAILED;
+        ret STEP_ERROR;
+    }
+    if (offered.status == engine_h1.OFFER_BLOCKED) { ret STEP_BLOCKED; }
+    link.body_offset = link.body_offset + offered.consumed;
+    if (link.engine.write_length != 0) { engine_h1.submit_write(?link.engine); }
+    # the head is out and the body has yet to continue
+    if (offered.status == engine_h1.OFFER_BODY && offered.consumed == 0) { ret STEP_BLOCKED; }
+    ret STEP_PROGRESS;
 }
 
 fun absorb(link: *Link, event: engine_h1.Event) {
@@ -445,29 +511,17 @@ pub fun step(link: *Link, now: time.Instant) Step {
         }
         ret STEP_PROGRESS;
     }
-    if (!link.initialized) { ret STEP_BLOCKED; }
-    if (link.state == SENDING) {
-        if (link.engine.write_pending) { ret STEP_BLOCKED; }
-        if (link.engine.write_length != 0) {
-            engine_h1.submit_write(?link.engine);
-            ret STEP_PROGRESS;
-        }
-        if (link.engine_slots[link.slot].outbound_complete) {
-            link.state = AWAITING;
-            ret STEP_PROGRESS;
-        }
-        val offered: engine_h1.Offer = engine_h1.offer(?link.engine, link.slot, nil, 0, true);
-        if (offered.status == engine_h1.OFFER_ERROR) {
-            link.state = FAILED;
-            ret STEP_ERROR;
-        }
-        if (offered.status == engine_h1.OFFER_BLOCKED) { ret STEP_BLOCKED; }
-        if (link.engine.write_length != 0)             { engine_h1.submit_write(?link.engine); }
-        ret STEP_PROGRESS;
-    }
+    if (!link.initialized)  { ret STEP_BLOCKED; }
     if (link.state == IDLE) { ret STEP_BLOCKED; }
-    if (link.state == AWAITING || link.state == STREAMING) {
-        if (link.have_headers && link.state == AWAITING) {
+    if (link.state == SENDING && !link.have_headers) {
+        val sent: Step = step_outbound(link);
+        if (sent != STEP_BLOCKED) { ret sent; }
+    }
+    # an upstream may answer before it has the whole body, to refuse it or
+    # because it needs no more, so the response is read while the body is sent.
+    # its answer ends the sending, and leaves the connection unfit for reuse
+    if (link.state == SENDING || link.state == AWAITING || link.state == STREAMING) {
+        if (link.have_headers && link.state != STREAMING) {
             link.state = STREAMING;
             ret STEP_HEADERS;
         }

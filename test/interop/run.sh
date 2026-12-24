@@ -76,6 +76,10 @@ curl_code() {
     timeout 30 curl -sS -o /dev/null -w '%{http_code}' "$@" 2>/dev/null
 }
 
+curl_body() {
+    timeout 30 curl -sS "$@" 2>/dev/null
+}
+
 # --- raw client for the legs no packaged client can express -------------------
 
 raw_exchange() {
@@ -118,7 +122,7 @@ echo
 
 # --- the main configuration --------------------------------------------------
 
-python3 -m http.server 9090 --bind 127.0.0.1 --directory test/interop \
+python3 test/interop/origin.py 9090 test/interop \
     > "$work/origin.log" 2>&1 &
 origin_pid=$!
 start_server test/interop/hedge.toml || exit 1
@@ -256,6 +260,31 @@ if cmp -s "$large" "$work/h3-proxied"; then
 else
     check "HTTP/3 request waiting on an upstream is woken and completes" ok differs
 fi
+
+# the origin sends back the body it was given, once with its length stated and
+# once without
+for version in http1.1 http2 http3-only; do
+    check "$version sends an upstream no body where the client sent none" none \
+        "$(curl_body --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 \
+            https://api.example.com:9443/public/framing)"
+    timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -o "$work/$version-echo" \
+        --data-binary @"$large" https://api.example.com:9443/public/echo >/dev/null 2>&1
+    if cmp -s "$large" "$work/$version-echo"; then
+        check "$version uploads a body through the proxy" ok ok
+    else
+        check "$version uploads a body through the proxy" ok differs
+    fi
+    timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -o "$work/$version-stream" \
+        -T - https://api.example.com:9443/public/echo < "$large" >/dev/null 2>&1
+    if cmp -s "$large" "$work/$version-stream"; then
+        check "$version uploads a body of unstated length through the proxy" ok ok
+    else
+        check "$version uploads a body of unstated length through the proxy" ok differs
+    fi
+done
 
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
     --resolve api.example.com:9443:127.0.0.1 -o "$work/h2-large" \

@@ -557,6 +557,22 @@ status = 308
 
 A `fixed` service defaults to status 200 and `text/plain; charset=utf-8`. A `redirect` defaults to 302 and accepts 300 through 308, so a permanent redirect states its 301 or 308 explicitly.
 
+### Proxied request bodies
+
+A `proxy` service streams a request's body to the upstream as the client sends
+it. At most 8 KiB for each request waits inside the proxy, and an upstream that
+reads slowly slows the client down. The upstream is given the body's
+`Content-Length` when the client stated its length, and a chunked body when it
+did not. A request with a transfer coding other than `chunked` is answered 501.
+
+- A request with a body is sent to one upstream only. It is never kept to be
+  sent again, so a failure is answered 502 and not retried.
+- An upstream that answers before it has the whole body is relayed at once. The
+  rest of the body is not sent to it, and its connection is not used again.
+- A client that stops sending is answered 408 once half of the request's
+  remaining time has passed with no more of the body. That does not count
+  against the upstream.
+
 ### Upstream connections
 
 A `proxy` service keeps the connections it opens to its upstreams in a pool and
