@@ -30,16 +30,12 @@ TICKS = os.sysconf("SC_CLK_TCK")
 
 SIZES = [("1k", 1024), ("64k", 65536), ("1m", 1048576)]
 CONNECTIONS = [64, 256]
-DURATION = 10
+DURATION = 5
 WARMUP = 1.0
 
 
-@dataclass(frozen=True)
-class Endpoint:
-    """Where one server answers one protocol."""
-
-    url: str
-    insecure: bool
+# every server binds its own pair of ports, which run.sh writes into its config
+PORTS = {"hedge": (18080, 18443), "caddy": (18081, 18444), "nginx": (18082, 18445)}
 
 
 @dataclass(frozen=True)
@@ -48,15 +44,14 @@ class Protocol:
     title: str
     driver: str  # "oha" or "curl-h3"
     oha_version: str | None
-    hedge: Endpoint
-    caddy: Endpoint
-    # a defect known to break this protocol before the run starts. a cell that
-    # fails then cites it, so a reader does not have to match a symptom against
-    # the issue tracker by hand. `None` means a failure here is news.
-    tracking: str | None = None
+    secure: bool
 
-    def endpoint(self, server: str) -> Endpoint:
-        return self.hedge if server == "hedge" else self.caddy
+    def port(self, server: str) -> int:
+        return PORTS[server][1 if self.secure else 0]
+
+    def url(self, server: str) -> str:
+        scheme = "https" if self.secure else "http"
+        return f"{scheme}://localhost:{self.port(server)}"
 
 
 PROTOCOLS = [
@@ -65,34 +60,28 @@ PROTOCOLS = [
         title="HTTP/1.1, cleartext",
         driver="oha",
         oha_version="1.1",
-        hedge=Endpoint("http://localhost:18080", False),
-        caddy=Endpoint("http://localhost:18081", False),
+        secure=False,
     ),
     Protocol(
         key="h1-tls",
         title="HTTP/1.1 over TLS 1.3",
         driver="oha",
         oha_version="1.1",
-        hedge=Endpoint("https://localhost:18443", True),
-        caddy=Endpoint("https://localhost:18444", True),
+        secure=True,
     ),
     Protocol(
         key="h2-tls",
         title="HTTP/2 over TLS 1.3",
         driver="oha",
         oha_version="2",
-        hedge=Endpoint("https://localhost:18443", True),
-        caddy=Endpoint("https://localhost:18444", True),
+        secure=True,
     ),
     Protocol(
         key="h3",
         title="HTTP/3 over QUIC",
         driver="curl-h3",
         oha_version=None,
-        hedge=Endpoint("https://localhost:18443", True),
-        caddy=Endpoint("https://localhost:18444", True),
-        tracking="[#89](https://github.com/briar-systems/hedge/issues/89), "
-                 "HTTP/3 under concurrency",
+        secure=True,
     ),
 ]
 
@@ -117,6 +106,11 @@ class Result:
     # server got. only a cell that completed nothing is failed.
     ok: bool = True
     note: str = ""
+
+    @property
+    def cpu_us(self) -> float:
+        """Server CPU per request served, in microseconds."""
+        return self.cpu_seconds * 1e6 / self.responses if self.responses else 0.0
 
     @property
     def clean(self) -> bool:
@@ -164,26 +158,35 @@ class Server:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    def usage(self) -> tuple[int, float]:
-        """Peak resident set in KiB and CPU seconds across every thread."""
+    def pids(self) -> list[int]:
+        """The server's process and its children, which are nginx's workers."""
         if self.proc is None:
-            return (0, 0.0)
-        pid = self.proc.pid
+            return []
+        found = [self.proc.pid]
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                text = stat.read_text()
+            except OSError:
+                continue
+            if int(text[text.rindex(")") + 2 :].split()[1]) == self.proc.pid:
+                found.append(int(stat.parent.name))
+        return found
+
+    def usage(self) -> tuple[int, float]:
+        """Peak resident set in KiB and CPU seconds, over every process and thread."""
         peak = 0
-        try:
-            for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-                if line.startswith("VmHWM:"):
-                    peak = int(line.split()[1])
-                    break
-        except OSError:
-            pass
         cpu = 0.0
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-            fields = stat[stat.rindex(")") + 2 :].split()
-            cpu = (int(fields[11]) + int(fields[12])) / TICKS
-        except (OSError, ValueError):
-            pass
+        for pid in self.pids():
+            try:
+                for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+                    if line.startswith("VmHWM:"):
+                        peak += int(line.split()[1])
+                        break
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                fields = stat[stat.rindex(")") + 2 :].split()
+                cpu += (int(fields[11]) + int(fields[12])) / TICKS
+            except (OSError, ValueError):
+                continue
         return (peak, cpu)
 
     def tail(self, lines: int = 20) -> str:
@@ -382,7 +385,7 @@ def build_servers(args: argparse.Namespace) -> dict[str, Server]:
         "XDG_CONFIG_HOME": str(work / "caddy-config"),
         "XDG_DATA_HOME": str(work / "caddy-data"),
     }
-    return {
+    servers = {
         "hedge": Server("hedge", [args.hedge_binary, args.hedge_config], root),
         "caddy": Server(
             "caddy",
@@ -390,17 +393,23 @@ def build_servers(args: argparse.Namespace) -> dict[str, Server]:
             root,
             caddy_env,
         ),
+        "nginx": Server(
+            "nginx",
+            [args.nginx, "-c", args.nginx_config, "-e", str(work / "nginx-error.log")],
+            root,
+        ),
     }
+    return {name: servers[name] for name in args.servers}
 
 
 def measure(args: argparse.Namespace, protocol: Protocol, size_name: str,
             body_bytes: int, connections: int, server_name: str, duration: int,
             work: Path) -> Result:
     result = Result(protocol.key, size_name, connections, server_name)
-    endpoint = protocol.endpoint(server_name)
+    url = protocol.url(server_name)
     server = build_servers(args)[server_name]
 
-    port = int(endpoint.url.rsplit(":", 1)[1])
+    port = protocol.port(server_name)
     busy = ports_free([port])
     if busy:
         result.ok = False
@@ -414,7 +423,7 @@ def measure(args: argparse.Namespace, protocol: Protocol, size_name: str,
         server.start(work)
         deadline = time.monotonic() + 30
         if protocol.driver == "curl-h3":
-            ready = wait_for_udp_reply(args.curl, endpoint.url, deadline)
+            ready = wait_for_udp_reply(args.curl, url, deadline)
         else:
             ready = wait_for_tcp(port, deadline)
         if not ready or not server.alive():
@@ -424,11 +433,12 @@ def measure(args: argparse.Namespace, protocol: Protocol, size_name: str,
             return result
 
         time.sleep(WARMUP)
+        idle_cpu = server.usage()[1]
 
         if protocol.driver == "oha":
             payload, error = run_oha(args.oha, protocol,
-                                     f"{endpoint.url}/{size_name}",
-                                     connections, duration, endpoint.insecure)
+                                     f"{url}/{size_name}",
+                                     connections, duration, protocol.secure)
             if error:
                 result.ok = False
                 result.note = error
@@ -440,7 +450,7 @@ def measure(args: argparse.Namespace, protocol: Protocol, size_name: str,
                 result.ok = rps > 0 and served > 0
         else:
             rps, mib, p50, p99, note, served, lost = run_curl_h3(
-                args.curl, endpoint.url, f"/{size_name}", body_bytes, connections,
+                args.curl, url, f"/{size_name}", body_bytes, connections,
                 duration, work)
             result.requests_per_sec, result.mib_per_sec = rps, mib
             result.p50_ms, result.p99_ms, result.note = p50, p99, note
@@ -453,7 +463,8 @@ def measure(args: argparse.Namespace, protocol: Protocol, size_name: str,
                 "the server exited during the cell: " + \
                 server.tail(8).replace("\n", " | ")
         else:
-            result.peak_rss_kib, result.cpu_seconds = server.usage()
+            result.peak_rss_kib, cpu = server.usage()
+            result.cpu_seconds = cpu - idle_cpu
         return result
     finally:
         server.stop()
@@ -506,6 +517,7 @@ def machine_description(args: argparse.Namespace) -> list[tuple[str, str]]:
         ("Mach", command_output(["mach", "info"])),
         ("hedge", hedge_version),
         ("Caddy", command_output([args.caddy, "version"])),
+        ("nginx", command_output([args.nginx, "-v"]) if "nginx" in args.servers else "not run"),
         ("oha", command_output([args.oha, "--version"])),
         ("curl", command_output([args.curl, "--version"])),
         ("OpenSSL", command_output(["openssl", "version"])),
@@ -563,6 +575,26 @@ def render(results: dict, args: argparse.Namespace, duration: int,
         f"{elapsed / 60:.0f} minutes.")
     add("")
 
+    add("## At a glance")
+    add("")
+    add("Geometric means over every body size and connection count of a protocol.")
+    add("CPU per request leads because the load generator shares these cores: a")
+    add("rate can be the generator's limit, and the CPU a server spent cannot.")
+    add("")
+    add("| protocol | " + " | ".join(f"{name} CPU us/req" for name in args.servers)
+        + " | " + " | ".join(f"{name} req/s" for name in args.servers) + " |")
+    add("| --- |" + " ---: |" * (2 * len(args.servers)))
+    for protocol in PROTOCOLS:
+        row = [protocol.title]
+        for pick in (lambda r: r.cpu_us, lambda r: r.requests_per_sec):
+            for name in args.servers:
+                values = [pick(r) for r in results.values()
+                          if r.protocol == protocol.key and r.server == name]
+                whole = values and all(value > 0 for value in values)
+                row.append(number(statistics.geometric_mean(values)) if whole else "-")
+        add("| " + " | ".join(row) + " |")
+    add("")
+
     for protocol in PROTOCOLS:
         add(f"## {protocol.title}")
         add("")
@@ -570,17 +602,11 @@ def render(results: dict, args: argparse.Namespace, duration: int,
             add("Driven by the curl batch harness, not by `oha`. These numbers are")
             add("comparable with each other and with nothing else in this file.")
             add("")
-        failed_here = [r for r in results.values()
-                       if r.protocol == protocol.key and not r.ok]
-        if failed_here and protocol.tracking:
-            add(f"Cells below that failed did so for a defect known before this "
-                f"run: {protocol.tracking}. They were not retried.")
-            add("")
-        add("| body | conns | server | req/s | MiB/s | p50 ms | p99 ms | peak RSS | CPU s |")
+        add("| body | conns | server | CPU us/req | req/s | MiB/s | p50 ms | p99 ms | peak RSS |")
         add("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
         for size_name, _ in SIZES:
             for connections in CONNECTIONS:
-                for server in ("hedge", "caddy"):
+                for server in args.servers:
                     found = cell(results, protocol.key, size_name, connections, server)
                     if found is None:
                         continue
@@ -594,11 +620,12 @@ def render(results: dict, args: argparse.Namespace, duration: int,
                     # not get all the way. the marks are listed under the table.
                     mark = "" if found.clean else " †"
                     add(f"| {size_name} | {connections} | {server}{mark} | "
+f"{number(found.cpu_us)} | "
                         f"{number(found.requests_per_sec)} | "
                         f"{number(found.mib_per_sec, 1)} | "
                         f"{number(found.p50_ms, 2)} | "
                         f"{number(found.p99_ms, 2)} | "
-                        f"{rss} | {number(found.cpu_seconds, 1)} |")
+                        f"{rss} |")
         degraded = [r for r in results.values()
                     if r.protocol == protocol.key and not r.clean and r.ok]
         if degraded:
@@ -612,13 +639,9 @@ def render(results: dict, args: argparse.Namespace, duration: int,
     if notes:
         add("## Cells that reported something")
         add("")
-        tracked = {p.key: p.tracking for p in PROTOCOLS}
         for found in sorted(notes, key=lambda r: (r.protocol, r.size, r.connections)):
-            cite = ""
-            if not found.clean and tracked.get(found.protocol):
-                cite = f" Tracked as {tracked[found.protocol]}."
             add(f"- `{found.protocol}` {found.size} at {found.connections} "
-                f"on {found.server}: {found.note}.{cite}")
+                f"on {found.server}: {found.note}.")
         add("")
 
     return "\n".join(lines) + "\n"
@@ -630,6 +653,8 @@ def main() -> int:
     parser.add_argument("--hedge-binary", required=True)
     parser.add_argument("--oha", required=True)
     parser.add_argument("--caddy", required=True)
+    parser.add_argument("--nginx", default=None)
+    parser.add_argument("--nginx-config", default=None)
     parser.add_argument("--hedge-config", required=True)
     parser.add_argument("--caddyfile", required=True)
     parser.add_argument("--content", required=True)
@@ -638,15 +663,20 @@ def main() -> int:
     parser.add_argument("--smoke", action="store_true",
                         help="one short cell per protocol; writes no results file")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--servers", default=",".join(PORTS), type=lambda text: text.split(","),
+                        help="the servers to measure, comma separated")
     args = parser.parse_args()
+    if not args.nginx and "nginx" in args.servers:
+        args.servers.remove("nginx")
+        print("no nginx on this machine, so its rows are left out", file=sys.stderr)
 
     work = Path(args.work)
 
     # one clear failure now beats every cell failing on a port it did not open.
-    busy = ports_free([18080, 18081, 18443, 18444])
+    owned = sorted(port for name in args.servers for port in PORTS[name])
+    busy = ports_free(owned)
     if busy:
-        print(f"ports {busy} are already in use; the matrix owns 18080, 18081, "
-              f"18443 and 18444", file=sys.stderr)
+        print(f"ports {busy} are already in use; the matrix owns {owned}", file=sys.stderr)
         return 2
 
     duration = 2 if args.smoke else DURATION
@@ -654,7 +684,7 @@ def main() -> int:
     connections = [CONNECTIONS[0]] if args.smoke else CONNECTIONS
 
     results: dict = {}
-    total = len(PROTOCOLS) * len(sizes) * len(connections) * 2
+    total = len(PROTOCOLS) * len(sizes) * len(connections) * len(args.servers)
     index = 0
     started = time.monotonic()
     failures = 0
@@ -663,7 +693,7 @@ def main() -> int:
     for protocol in PROTOCOLS:
         for size_name, body_bytes in sizes:
             for count in connections:
-                for server in ("hedge", "caddy"):
+                for server in args.servers:
                     index += 1
                     label = (f"[{index}/{total}] {protocol.key} {size_name} "
                              f"c={count} {server}")
@@ -674,7 +704,8 @@ def main() -> int:
                     if found.ok:
                         if not found.clean:
                             degraded += 1
-                        print(f"    {found.requests_per_sec:,.0f} req/s  "
+                        print(f"    {found.cpu_us:,.0f} us/req  "
+                              f"{found.requests_per_sec:,.0f} req/s  "
                               f"{found.mib_per_sec:,.1f} MiB/s  "
                               f"p50 {found.p50_ms:.2f}ms  p99 {found.p99_ms:.2f}ms  "
                               f"rss {found.peak_rss_kib / 1024:,.0f}MiB"
