@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-24
+
 ### Added
 
 - `test/load/delay.sh` checks how long a 1 MiB download and upload take over HTTP/3 with 50 ms of round trip (#527).
