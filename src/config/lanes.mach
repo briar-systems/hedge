@@ -17,6 +17,8 @@ use h3: hedge.protocol.h3.session;
 use hedge.testing;
 use http.core.field;
 use http.h1.parser;
+use quic.connection.assembly;
+use std.net.ip;
 use std.types.bool.bool;
 use std.types.option.opt;
 use std.types.size.usize;
@@ -28,7 +30,8 @@ pub val TRAILER_BYTES:  usize = 8192;
 # a serialized response head
 pub val SCRATCH_BYTES: usize = 16384;
 # the least I/O lane, for the read, write, and staging buffers of every engine a
-# connection can run. HTTP/2 adds its records of the streams it offers
+# connection can run. HTTP/2 and HTTP/3 add their records of the streams they
+# offer
 pub val IO_BUDGET: usize = 98304;
 # what an admitted connection must be able to hold to make any progress: one
 # read and one write buffer
@@ -39,7 +42,17 @@ pub val DEFAULT_CONNECTIONS: usize = 256;
 pub val SHARE_REQUESTS: usize = 10;
 # the part of the process budget one connection may borrow. it bounds what a
 # client that takes all it is offered keeps from the rest
-pub val CAP_DIVISOR: usize = 32;
+pub val CAP_DIVISOR: usize = 16;
+# a connection may hold this much wherever the process budget has it, which is
+# what ten HTTP/3 requests take with their transport
+val LEAST_CAP: usize = 2097152;
+# the parts of its cap a QUIC connection may hold as bytes sent and not yet
+# acknowledged, and as bytes received and not yet read, all streams together,
+# and the bounds on either. below the least a transfer crawls on any link
+val SEND_DIVISOR:    usize = 8;
+val RECEIVE_DIVISOR: usize = 16;
+val LEAST_WINDOW:    usize = 65536;
+val MOST_WINDOW:     usize = 1048576;
 
 pub fun h1_limits(limits: *schema.Limits) parser.Limits {
     var parsing: parser.Limits = parser.limits_default();
@@ -85,17 +98,20 @@ pub fun memory_bytes(limits: *schema.Limits) usize {
     if (limits.memory_bytes != 0) { ret limits.memory_bytes; }
     var connections: usize = DEFAULT_CONNECTIONS;
     if (sel limits.max_connections.some) { connections = limits.max_connections.some; }
+    # a budget of fewer shares would leave each connection little more than one
+    if (connections < CAP_DIVISOR) { connections = CAP_DIVISOR; }
     ret connections * share_bytes(limits);
 }
 
-# what one connection may hold: what was configured, or the larger of its share
-# and its part of the process budget
+# what one connection may hold: what was configured, or its part of the process
+# budget, which is never less than its share
 pub fun connection_bytes(limits: *schema.Limits) usize {
     if (limits.connection_memory_bytes != 0) { ret limits.connection_memory_bytes; }
-    val share: usize = share_bytes(limits);
-    val part:  usize = memory_bytes(limits) / CAP_DIVISOR;
-    if (part > share) { ret part; }
-    ret share;
+    val total: usize = memory_bytes(limits);
+    var most:  usize = total / CAP_DIVISOR;
+    if (most < LEAST_CAP)           { most = lesser(LEAST_CAP, total); }
+    if (most < share_bytes(limits)) { ret share_bytes(limits); }
+    ret most;
 }
 
 # the I/O lane, with HTTP/2's records of every stream the rest could fund
@@ -127,10 +143,71 @@ pub fun h2_streams(limits: *schema.Limits) usize {
         memory.request_capacity(budgets(limits), h2.set_bytes()));
 }
 
-# the same for HTTP/3, whose transport also bounds them
-pub fun h3_requests(limits: *schema.Limits) usize {
-    ret lesser(lesser(limits.max_concurrent_streams, h3.MAX_REQUESTS),
-        memory.request_capacity(budgets(limits), h3.set_bytes()));
+# what a QUIC connection offers its peer
+# ---
+# requests: how many it may have open at once
+# send:     the most stream bytes kept unacknowledged, all streams together
+# receive:  the credit on all streams together
+# stream:   the credit on each, at most half of that, so one body nobody reads
+#           leaves the others room
+pub rec Offer {
+    requests: usize;
+    send:     usize;
+    receive:  usize;
+    stream:   usize;
+}
+
+# an offer, and the budgets of the connection that makes it
+pub rec QuicPlan {
+    offer:   Offer;
+    budgets: memory.Budgets;
+}
+
+pub fun quic_offer(requests: usize, total: usize) Offer {
+    val receive: usize = window(total / RECEIVE_DIVISOR);
+    ret Offer{requests: requests, send: window(total / SEND_DIVISOR), receive: receive,
+        stream: lesser(receive / 2, assembly.MAX_STREAM_DATA)};
+}
+
+fun window(bytes: usize) usize {
+    if (bytes < LEAST_WINDOW) { ret LEAST_WINDOW; }
+    ret lesser(bytes, MOST_WINDOW);
+}
+
+# puts an offer in the transport's terms
+pub fun apply_offer(config: *assembly.Config, offer: *Offer) {
+    config.peer_bidirectional_streams = offer.requests::u64;
+    config.stream_capacity            = offer.requests + h3.CRITICAL_STREAMS;
+    config.send_max_data              = offer.send::u64;
+    config.receive_max_data           = offer.receive::u64;
+    config.receive_stream_data        = offer.stream::u64;
+}
+
+# how a QUIC connection divides its cap. the transport's lanes and the engine's
+# records grow with the requests offered, so the offer is the most requests that
+# fit beside what they need. it is zero requests when the cap funds none
+pub fun quic_plan(limits: *schema.Limits) QuicPlan {
+    val total: usize = connection_bytes(limits);
+    var least: usize = 0;
+    var most:  usize = lesser(limits.max_concurrent_streams, h3.MAX_REQUESTS);
+    for (least < most) {
+        val middle: usize          = least + (most - least + 1) / 2;
+        val split:  memory.Budgets = quic_budgets(quic_offer(middle, total), total);
+        if (memory.request_capacity(split, h3.set_bytes()) >= middle) { least = middle; }
+        or                                                            { most = middle - 1; }
+    }
+    val offer: Offer = quic_offer(least, total);
+    ret QuicPlan{offer: offer, budgets: quic_budgets(offer, total)};
+}
+
+fun quic_budgets(offer: Offer, total: usize) memory.Budgets {
+    val nowhere: ip.Endpoint     = ip.endpoint(0, 0, 0, 0, 0);
+    var config:  assembly.Config = assembly.default_config(0, nowhere, nowhere);
+    apply_offer(?config, ?offer);
+    var io: usize = h3.connection_bytes(offer.requests);
+    if (io < IO_BUDGET) { io = IO_BUDGET; }
+    ret memory.connection_budgets(total, memory.TLS_BUDGET, io,
+        assembly.send_budget(?config), assembly.receive_budget(?config), RESERVE);
 }
 
 # the largest per-stream on-demand footprint across every protocol hedge serves.
@@ -158,8 +235,7 @@ test budgets__limit_share_and_cap {
     # them all, though its share is a small part of that
     if (limits.max_concurrent_streams != 100 || h2_streams(limits) != 100) { ret 1; }
     if (memory.request_capacity(budgets(limits), h2.set_bytes()) < 100
-        || memory.request_capacity(budgets(limits), h3.set_bytes()) < 100
-        || h3_requests(limits) != h3.MAX_REQUESTS) { ret 2; }
+        || quic_plan(limits).offer.requests != 100) { ret 2; }
     # the limit is no size: it moves neither the share nor the process budget
     val share: usize = share_bytes(limits);
     val total: usize = memory_bytes(limits);
@@ -170,10 +246,14 @@ test budgets__limit_share_and_cap {
     val offered: usize = h2_streams(limits);
     if (offered < 100 || offered >= schema.MAX_CONCURRENT_STREAMS
         || offered * h2.set_bytes() > budgets(limits).lanes[memory.LANE_REQUEST::usize]) { ret 4; }
-    # the process budget follows the connections, and the cap never falls below
-    # a share
+    # the process budget follows the connections, though never below what leaves
+    # each one room, and the cap funds ten HTTP/3 requests even then
+    limits.max_concurrent_streams = 100;
+    limits.max_connections        = opt[usize].some{40};
+    if (memory_bytes(limits) != 40 * share) { ret 5; }
     limits.max_connections = opt[usize].some{4};
-    if (memory_bytes(limits) != 4 * share || connection_bytes(limits) != share) { ret 5; }
+    if (memory_bytes(limits) != CAP_DIVISOR * share || connection_bytes(limits) != LEAST_CAP
+        || quic_plan(limits).offer.requests < 10) { ret 7; }
     if (memory.request_capacity(budgets(limits), h1_set_bytes(limits))
         < limits.max_pipeline_depth) { ret 6; }
     ret 0;
@@ -187,7 +267,7 @@ test budgets__configured_connection {
     limits.connection_memory_bytes = fixed_bytes() + per_stream_bytes(limits);
     if (!funds_request(limits) || share_bytes(limits) != limits.connection_memory_bytes
         || connection_bytes(limits) != limits.connection_memory_bytes
-        || h3_requests(limits) != 1 || h2_streams(limits) == 0) { ret 1; }
+        || h2_streams(limits) == 0) { ret 1; }
     limits.connection_memory_bytes = fixed_bytes() + per_stream_bytes(limits) - 1;
     if (funds_request(limits)) { ret 2; }
     # the lanes of a budget never sum past it, however many streams it offers
@@ -199,11 +279,36 @@ test budgets__configured_connection {
     ret 0;
 }
 
-# a lane smaller than its engine's peak would leave a critical stream waiting for
-# memory only its own connection holds
-test io_budget__funds_h3_engine {
-    val needed: usize = h3.connection_bytes();
-    if (needed == 0 || needed > IO_BUDGET) { ret 1; }
+test quic_plan__fits_its_cap {
+    val graph: *schema.Graph = testing.heap[schema.Graph](1);
+    schema.reset_graph(graph);
+    val limits: *schema.Limits = ?graph.limits;
+    limits.max_concurrent_streams = schema.MAX_CONCURRENT_STREAMS;
+    var total: usize = 65536;
+    var last:  usize = 0;
+    for (total <= 67108864) {
+        limits.connection_memory_bytes = total;
+        val planned: QuicPlan = quic_plan(limits);
+        val offered: usize    = planned.offer.requests;
+        if (offered < last) { ret 1; }
+        last = offered;
+        # every lane is inside the cap, and holds what the offer can make of it
+        if (offered != 0) {
+            var held: usize = 0;
+            var lane: usize = 0;
+            for (lane < memory.LANES::usize) {
+                held = held + planned.budgets.lanes[lane];
+                lane = lane + 1;
+            }
+            if (held != total
+                || planned.budgets.lanes[memory.LANE_REQUEST::usize] < offered * h3.set_bytes()
+                || planned.budgets.lanes[memory.LANE_IO::usize] < h3.connection_bytes(offered)) {
+                ret 2;
+            }
+        }
+        total = total * 2;
+    }
+    if (last < 100 || last > h3.MAX_REQUESTS) { ret 3; }
     ret 0;
 }
 

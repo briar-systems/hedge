@@ -424,6 +424,11 @@ func greedy(o *options) int {
 	greedyOptions := *o
 	greedyOptions.streamWindow = 4096
 	greedyOptions.connectionWindow = 65536
+	// over HTTP/3 a response's head counts against the window too, so it must
+	// have room for what every stream may leave unread
+	if o.protocol == "h3" {
+		greedyOptions.connectionWindow = 2 * o.streams * greedyOptions.streamWindow
+	}
 	rt, closer, err := roundTripper(&greedyOptions)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

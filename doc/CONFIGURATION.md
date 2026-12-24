@@ -403,25 +403,26 @@ a budget, and borrows against it as it needs memory.
 
 - `server.limits.memory_bytes` is the pool's total budget, for each worker's
   pool. It defaults to `max_connections` connections' shares, or 256 shares
-  (about 224 MiB) when `max_connections` is not set. A share is about 0.9 MiB
+  (about 224 MiB) when `max_connections` is not set, and to no fewer than 16. A
+  share is about 0.9 MiB
   with the default limits: what a connection's fixed lanes need and ten requests
   of the protocol that needs most for one.
-- `server.limits.connection_memory_bytes` is the most one connection may hold,
-  and sets the share as well. Without it a connection may hold a 32nd of
-  `memory_bytes` (about 7 MiB by default), or its share when that is more. Few
-  connections use even their share, and the 32nd bounds what a client that takes
-  all it is offered keeps from the others.
+- `server.limits.connection_memory_bytes` is the most one connection may hold on
+  any protocol, QUIC's own buffers included, and sets the share as well. Without
+  it a connection may hold a 16th of `memory_bytes` (about 14 MiB by default),
+  and at least 2 MiB as far as `memory_bytes` goes. Few connections use even their
+  share, and the 16th bounds what a client that takes all it is offered keeps from
+  the others.
 - `server.limits.max_concurrent_streams` is how many HTTP/2 or HTTP/3 requests a
   client may have at once on one connection, 100 by default and at most 1024. It
   is a limit and not a reservation: a connection borrows a stream's memory when
   the stream opens and returns it when it ends. hedge never offers more streams
   than the connection's memory funds, about 44 KiB for each over HTTP/2 and
-  67 KiB over HTTP/3. Over HTTP/3 it offers at most 10, which is what the QUIC
-  engine has room for.
+  85 KiB over HTTP/3, the transport's part included.
 
 A `max_connections` below 256 shrinks the default `memory_bytes`, and with it what
-one connection may hold. At 32 or fewer, a connection has its share alone, which
-funds about 16 HTTP/2 streams. Set `memory_bytes` to offer more.
+one connection may hold. At 32 or fewer a connection may hold 2 MiB, which funds
+about 42 requests over HTTP/2 and 10 over HTTP/3. Set `memory_bytes` to offer more.
 
 A connection's budget is split into lanes:
 
@@ -433,10 +434,13 @@ A connection's budget is split into lanes:
   there is something in them.
 - the request lane gets the rest, for per-request memory such as a parsed HTTP/1
   head (target, fields and trailers) or an HTTP/2 or HTTP/3 stream.
-- QUIC names its own send and receive lanes, sized by the QUIC engine.
+- a QUIC connection has two more. The send lane holds what is sent and not yet
+  acknowledged, up to an eighth of the connection's memory, and the receive lane
+  what has arrived and is not yet read, up to a 16th. Each covers between 64 KiB
+  and 1 MiB of stream data, and room to keep track of every stream offered.
 
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
-request, when `memory_bytes` is smaller than one connection's share, or when
+request, which takes 832 KiB when a listener serves QUIC, when `memory_bytes` is smaller than one connection's share, or when
 `max_connections` shares would exceed `memory_bytes`.
 
 When the pool runs short, hedge sheds load on purpose, so the connections it

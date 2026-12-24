@@ -70,6 +70,7 @@ LOAD_CHURN_SECONDS=60 LOAD_CHURN_SAMPLE=5 LOAD_CHURN_CPU_TOLERANCE=50 test/load/
 LOAD_RATE_DURATION=5 LOAD_RATE_WARMUP=1 test/load/rate.sh
 LOAD_HANDOFF_WORKERS="1 4" LOAD_HANDOFF_DURATION=5 LOAD_HANDOFF_WARMUP=1 test/load/handoff.sh
 test/load/migrate.sh
+test/load/delay.sh
 ```
 
 
@@ -616,3 +617,18 @@ connection's worker by its connection ID (#174). The cell prints the fraction
 handed over, from hedge's counters: 21 to 28% of the run's datagrams on the
 5800X3D, handshakes and first requests included. The lane binds ports 19170 to
 19173.
+
+## The delay lane
+
+```sh
+./test/load/delay.sh
+```
+
+`delay.sh` moves 1 MiB each way over HTTP/3 across a link with a 50 ms round
+trip, ten times each, and fails when the slowest took more round trips than a
+sender that fills its congestion window needs (#527). Every other lane runs
+without a delay, where a server that sends one buffer for each acknowledgment
+looks fast. Before mach-quic 0.32.0 both directions took 13 s. They now take
+0.5 s and 1.1 s. The lane delays the loopback of a network namespace of its own,
+so it needs `tc` and a kernel that lets a user create one. It binds ports 19180
+to 19183 there.
