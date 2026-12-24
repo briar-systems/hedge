@@ -412,8 +412,10 @@ a budget, and borrows against it as it needs memory.
 A connection's budget is split into lanes:
 
 - the TLS lane gets 64 KiB, for record and handshake buffers.
-- the I/O lane gets 64 KiB, for the read and write buffers of whichever protocol
-  engine runs.
+- the I/O lane gets 96 KiB, for the read and write buffers of whichever protocol
+  engine runs. An idle HTTP/3 connection holds about 4 KiB of it. The buffers for
+  the client's control and QPACK streams, and the QPACK table, are held only while
+  there is something in them.
 - the request lane gets the rest, for per-request memory such as a parsed HTTP/1
   head (target, fields and trailers) or an HTTP/2 or HTTP/3 stream.
 - QUIC names its own send and receive lanes, sized by the QUIC engine.
