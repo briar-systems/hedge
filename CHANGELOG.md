@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-24
+
 ### Changed
 
 - A large HTTP/3 response takes about 36% less CPU, and one connection moves about 60% more (#545). A connection sent at most nine packets a turn however fast its path was. It now sends what the path's rate allows for a millisecond, up to 43 packets in one call, and each packet costs less to build. A slow path is paced as before.
