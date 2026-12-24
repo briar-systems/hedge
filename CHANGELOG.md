@@ -26,6 +26,8 @@
 - A service that reads an HTTP/3 request body in more than one piece no longer receives a piece twice (#533).
 - A service that answers an HTTP/2 request before its body has ended no longer stalls the connection until the response is complete (#533).
 - An HTTP/3 request without a body is retried on another upstream like any other (#533). Its length counted as unknown, which forbids a retry.
+- An HTTP/3 request answered before its body has ended is over with its response (#539). The client was never told to stop, so one that had stopped by itself, as curl does, waited until it gave up. A client that stalled in the middle of an upload never saw its 408.
+- An upstream that refuses a request body unread and closes has its answer passed on (briar-systems/mach-http#247). The client often got a 502.
 - A client that goes away before a proxied request is answered no longer counts as a failure of the upstream (#533). Five in a row took the upstream out of service for a while.
 - A client that sends more HTTP/2 requests at once than it was offered has the excess refused, stream by stream (#520). More than 16 while the client read slowly closed the connection.
 - The body of a refused HTTP/2 request no longer uses up the connection's receive window (#520).

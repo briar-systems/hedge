@@ -173,7 +173,7 @@ A request exchange owns:
 - connection and security metadata
 - structured telemetry context
 
-The request allocator is reset only after request-body disposition and response completion are resolved. A handler that leaves a body unread must explicitly drain it, reject it, or make the connection non-reusable.
+The request allocator is reset only after request-body disposition and response completion are resolved. A handler that leaves a body unread must explicitly drain it, reject it, or make the connection non-reusable. Once the response to an HTTP/3 request has left and its body is unread, the client is told to stop sending with H3_NO_ERROR.
 
 A service may attach one request finalizer to the common call. The protocol owner
 runs it exactly once after the exchange reaches its terminal state and before the
