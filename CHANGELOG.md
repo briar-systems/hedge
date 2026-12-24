@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-24
+
 ### Changed
 
 - A response over TLS goes out in full records, up to four in one write, and an HTTP/2 connection sends the frames of every ready response together (#526). A 1 MiB response over HTTP/2 takes 16 writes where it took 135. With `mach-crypto` 0.31.1, which seals AES-GCM in wide groups, HTTP/2 takes 1.4 ms of CPU for 1 MiB where it took 4.3, and 88 microseconds for 1 KiB where it took 142. HTTP/1.1 over TLS takes 1.5 ms for 1 MiB where it took 2.8.
