@@ -7,7 +7,7 @@
 - A static file of 64 KiB or more is sent by the kernel over cleartext HTTP/1.1, without a copy through hedge (#521). A 1 MiB response takes about 195 microseconds of CPU where it took 730 with 64 connections, and 1,300 with 256. TLS, HTTP/2 and HTTP/3 responses are as before.
 - A new HTTP/3 client is served without a Retry while the server can afford it, so its handshake takes one round trip where it took two (#534). Clients that proved no address hold at most a quarter of `max_handshakes`, and past that, or short of memory or connections, hedge sends Retries as before. `retry = "always"` on a listener sends one to every client.
 - One slow HTTP/2 upload no longer holds up the other requests on its connection (#541). What its service has not read waits in the connection's receive lane, up to a 16th of `connection_memory_bytes`, and the connection reads on. A connection with no room for it waits as before.
-- `mach-http` moves to `^0.29.4` and `mach-quic` to `^0.32.2`.
+- `mach-http` moves to `^0.29.5` and `mach-quic` to `^0.32.2`.
 
 ### Fixed
 
