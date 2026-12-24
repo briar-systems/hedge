@@ -15,6 +15,11 @@
 ### Fixed
 
 - A debug build no longer stops with "a connection holds work and nothing queues it" while an HTTP/3 connection's datagrams are on their way out (#535). Release builds do not make that check.
+- A `proxy` service passes the request body to its upstream (#533). It sent the head alone, with neither the body nor the fields that frame it, so an upload arrived empty and could still be answered with success. The body streams through a fixed 8 KiB for each request, at the pace the upstream takes it.
+- A service that reads an HTTP/3 request body in more than one piece no longer receives a piece twice (#533).
+- A service that answers an HTTP/2 request before its body has ended no longer stalls the connection until the response is complete (#533).
+- An HTTP/3 request without a body is retried on another upstream like any other (#533). Its length counted as unknown, which forbids a retry.
+- A client that goes away before a proxied request is answered no longer counts as a failure of the upstream (#533). Five in a row took the upstream out of service for a while.
 
 ## [0.24.0] - 2026-12-23
 

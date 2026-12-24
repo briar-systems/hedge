@@ -64,6 +64,8 @@ pub val PHASE_CONNECT: Phase = 2;
 pub val PHASE_SEND:    Phase = 3;
 pub val PHASE_STREAM:  Phase = 4;
 pub val PHASE_SETTLED: Phase = 5;
+# waiting for the client to show whether a body of unstated length is there
+pub val PHASE_ARRIVE: Phase = 6;
 
 # per-request proxy state, leased from the generation's bounded pool
 pub rec Attempt {
@@ -74,6 +76,7 @@ pub rec Attempt {
     link:             *link.Link;
     attempts:         usize;
     replay:           forward.Replay;
+    framing:          forward.Framing;
     has_deadline:     bool;
     attempt_deadline: time.Instant;
     attempt_scope:    cancel.Scope;
@@ -85,10 +88,14 @@ pub rec Attempt {
     authority:        [128]u8;
     trace:            trace.Context;
     traceparent:      [trace.TRACEPARENT_LENGTH + 1]u8;
+    # the request body in flight: one piece at a time is read into the stage and
+    # offered to the link, so the upstream's pace is the client's. the token names
+    # a read the client has yet to answer, zero for none
     stage:            [STAGE_BYTES]u8;
-    stage_length:     usize;
-    stage_offset:     usize;
-    complete:         bool;
+    request_token:    u64;
+    staged:           bool;
+    staged_length:    usize;
+    staged_final:     bool;
     body:             ResponseBody;
     owner:            *Runtime;
     registry:         *Registry;
@@ -342,11 +349,13 @@ fun wake_owner(runtime: *Runtime, moved: *link.Link) {
     }
 }
 
-# a pending attempt waits for its link to move, and for its deadline
-fun park_attempt(attempt: *Attempt, active: *call.Call) exchange.ServiceStatus {
+# a pending attempt waits for its link to move, for the client when it owes more
+# of the request body, and for its deadline
+fun park_attempt(attempt: *Attempt, active: *call.Call,
+    wait: call.Wait) exchange.ServiceStatus {
     var deadline_ns: u64 = 0;
     if (attempt.has_deadline) { deadline_ns = clock.to_ns(attempt.attempt_deadline); }
-    ret call.park(active, call.WAIT_WAKE, deadline_ns);
+    ret call.park(active, wait, deadline_ns);
 }
 
 fun free_attempt(runtime: *Runtime) *Attempt {
@@ -606,6 +615,21 @@ fun build_outbound(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             sensitive: false,
         }) != field.ADD_OK) { ret false; }
     }
+    if (attempt.framing == forward.FRAMING_CHUNKED) {
+        ret field.append(?attempt.outbound, field.Field{
+            name:      view.view("transfer-encoding", 17),
+            value:     view.view("chunked", 7),
+            sensitive: false,
+        }) == field.ADD_OK;
+    }
+    if (attempt.framing == forward.FRAMING_LENGTH) {
+        val measured: str = service.arena_number(active, request.body.declared_length);
+        ret measured != nil && field.append(?attempt.outbound, field.Field{
+            name:      view.view("content-length", 14),
+            value:     view.view(measured, str_len(measured)),
+            sensitive: false,
+        }) == field.ADD_OK;
+    }
     ret true;
 }
 
@@ -650,7 +674,8 @@ fun begin_attempt(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
 }
 
 fun settle_attempt(attempt: *Attempt, outcome: upstream.Outcome, now: time.Instant) {
-    if (outcome != upstream.SUCCESS && attempt.owner != nil) {
+    if (outcome != upstream.SUCCESS && outcome != upstream.ABANDONED
+        && attempt.owner != nil) {
         attempt.owner.total_failures = attempt.owner.total_failures + 1;
     }
     if (attempt.selection.admission == upstream.ADMITTED) {
@@ -663,6 +688,16 @@ fun settle_attempt(attempt: *Attempt, outcome: upstream.Outcome, now: time.Insta
     }
 }
 
+# whether an unanswered attempt ended on the client's account: it went away, or
+# the upstream was still waiting for it to send the rest of its body
+fun client_ended(attempt: *Attempt, active: *call.Call) bool {
+    if (attempt.request_token != 0) { ret true; }
+    val scope: *cancel.Scope = call.scope(active);
+    if (scope == nil) { ret false; }
+    val reason: cancel.Reason = cancel.reason(scope);
+    ret !(sel reason.active) && !(sel reason.timed_out);
+}
+
 fun finish_attempt(context: ptr, active: *call.Call) bool {
     val attempt: *Attempt = context::*Attempt;
     if (attempt == nil || !attempt.live) { ret false; }
@@ -670,8 +705,10 @@ fun finish_attempt(context: ptr, active: *call.Call) bool {
         && active != nil && active.exchange != nil
         && attempt.owner_generation == active.exchange.generation;
     if (attempt.selection.admission == upstream.ADMITTED) {
+        var outcome: upstream.Outcome = upstream.FAILURE;
+        if (client_ended(attempt, active)) { outcome = upstream.ABANDONED; }
         upstream.release(?attempt.route.pool, attempt.selection.index,
-            upstream.FAILURE, clock.instant());
+            outcome, clock.instant());
         attempt.selection.admission = upstream.NO_UPSTREAM;
     }
     var reuse: body.Reuse = body.REUSE_FORBIDDEN;
@@ -681,6 +718,7 @@ fun finish_attempt(context: ptr, active: *call.Call) bool {
     }
     release_response_link(attempt, reuse, clock.instant());
     attempt.phase            = PHASE_SETTLED;
+    attempt.request_token    = 0;
     attempt.owner_call       = nil;
     attempt.owner_generation = 0;
     attempt.live             = false;
@@ -762,6 +800,8 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     }
     val runtime: *Runtime = binding.runtime;
     if (runtime.driver == nil) { ret bad_gateway(active, status.INTERNAL_SERVER_ERROR); }
+    val framing: forward.Framing = forward.classify_framing(call.request(active), false);
+    if (framing == forward.FRAMING_REFUSED) { ret bad_gateway(active, status.NOT_IMPLEMENTED); }
     val now:     time.Instant = clock.instant();
     var attempt: *Attempt     = find_attempt(runtime, active);
     if (attempt == nil) {
@@ -777,9 +817,11 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         attempt.selection = upstream.Selection{
             admission: upstream.NO_UPSTREAM, index: upstream.MAX_UPSTREAMS,
         };
-        attempt.replay       = forward.classify_replay(call.request(active));
-        attempt.has_deadline = attempt_deadline(now,
-            call.request(active).metadata.deadline, ?attempt.attempt_deadline);
+        attempt.replay        = forward.classify_replay(call.request(active), false);
+        attempt.framing       = framing;
+        attempt.request_token = 0;
+        attempt.staged        = false;
+        arm_deadline(attempt, active, now);
         attempt.owner_call        = active;
         attempt.owner_generation  = active.exchange.generation;
         attempt.waker             = call.waker(active);
@@ -793,9 +835,101 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
             attempt.live             = false;
             ret exchange.SERVICE_FAILED;
         }
-        ret begin_attempt(attempt, active, runtime, now);
+        if (framing != forward.FRAMING_CHUNKED) {
+            ret begin_attempt(attempt, active, runtime, now);
+        }
+        attempt.phase = PHASE_ARRIVE;
     }
+    if (attempt.phase == PHASE_ARRIVE) { ret await_body(attempt, active, runtime, now); }
     ret advance(attempt, active, runtime, now);
+}
+
+# an attempt's share of the time left starts again with every piece of body that
+# moves, since a client may take most of its request's time to send one
+fun arm_deadline(attempt: *Attempt, active: *call.Call, now: time.Instant) {
+    attempt.has_deadline = attempt_deadline(now,
+        call.request(active).metadata.deadline, ?attempt.attempt_deadline);
+}
+
+def Feed: u8;
+val FEED_MOVED:     Feed = 1;
+val FEED_WAITING:   Feed = 2;
+val FEED_TOO_LARGE: Feed = 3;
+val FEED_FAILED:    Feed = 4;
+
+# read the next piece of the request body into the stage. a read the client has
+# not answered keeps the stage until it completes
+fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
+    if (attempt.staged) { ret FEED_MOVED; }
+    val reader:   *body.Reader = call.request(active).body;
+    var progress: body.Progress;
+    if (attempt.request_token != 0) {
+        progress = body.complete_reader(reader, attempt.request_token);
+    }
+    or { progress = body.read(reader, ?attempt.stage[0], STAGE_BYTES); }
+    attempt.request_token = 0;
+    if (progress.status == body.PENDING) {
+        attempt.request_token = progress.token;
+        ret FEED_WAITING;
+    }
+    if (progress.status == body.LIMIT_REACHED)                            { ret FEED_TOO_LARGE; }
+    if (progress.status != body.COMPLETE && progress.status != body.DATA) { ret FEED_FAILED; }
+    attempt.staged        = true;
+    attempt.staged_length = 0;
+    attempt.staged_final  = true;
+    if (progress.status == body.DATA) {
+        # the last byte of a known length ends the message with it, so an answer
+        # to the whole of it never finds the request unfinished
+        attempt.staged_length = progress.count;
+        attempt.staged_final  = reader.has_length
+            && reader.transferred == reader.declared_length;
+    }
+    arm_deadline(attempt, active, now);
+    ret FEED_MOVED;
+}
+
+# hand the link the next piece of the request body
+fun feed(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
+    val gathered: Feed = gather(attempt, active, now);
+    if (gathered != FEED_MOVED) { ret gathered; }
+    attempt.staged = false;
+    if (!link.offer_body(attempt.link, ?attempt.stage[0], attempt.staged_length,
+        attempt.staged_final)) { ret FEED_FAILED; }
+    ret FEED_MOVED;
+}
+
+# a request may state no length and have no body, and only its end tells: HTTP/3
+# reports the end of a stream apart from the head. so the first piece is awaited
+# before an upstream is given a body to expect
+fun await_body(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
+    now: time.Instant) exchange.ServiceStatus {
+    if (attempt.has_deadline && clock.between_ns(now, attempt.attempt_deadline) == 0) {
+        ret abandon_upload(attempt, active, status.REQUEST_TIMEOUT, now);
+    }
+    val gathered: Feed = gather(attempt, active, now);
+    if (gathered == FEED_WAITING) { ret park_attempt(attempt, active, call.WAIT_BODY); }
+    if (gathered == FEED_TOO_LARGE) {
+        ret abandon_upload(attempt, active, status.CONTENT_TOO_LARGE, now);
+    }
+    if (gathered == FEED_FAILED) {
+        ret abandon_upload(attempt, active, status.BAD_REQUEST, now);
+    }
+    if (attempt.staged_final) {
+        attempt.staged  = false;
+        attempt.framing = forward.classify_framing(call.request(active), true);
+        attempt.replay  = forward.classify_replay(call.request(active), true);
+    }
+    attempt.phase = PHASE_SELECT;
+    ret begin_attempt(attempt, active, runtime, now);
+}
+
+# give up an attempt whose request the client did not finish. nothing is said
+# against the upstream, which was only waiting for it
+fun abandon_upload(attempt: *Attempt, active: *call.Call, code: status.Status,
+    now: time.Instant) exchange.ServiceStatus {
+    settle_attempt(attempt, upstream.ABANDONED, now);
+    attempt.phase = PHASE_SETTLED;
+    ret bad_gateway(active, code);
 }
 
 # drive one attempt toward a committed response
@@ -809,11 +943,15 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         ret exchange.SERVICE_COMPLETE;
     }
     if (attempt.has_deadline && clock.between_ns(now, attempt.attempt_deadline) == 0) {
+        if (attempt.request_token != 0) {
+            ret abandon_upload(attempt, active, status.REQUEST_TIMEOUT, now);
+        }
         settle_attempt(attempt, upstream.TIMEOUT, now);
         attempt.phase = PHASE_SETTLED;
         ret bad_gateway(active, status.GATEWAY_TIMEOUT);
     }
-    var steps: usize = 0;
+    var wait:  call.Wait = call.WAIT_WAKE;
+    var steps: usize     = 0;
     for (steps < 32) {
         if (link.headers_ready(attempt.link)) {
             val committed: exchange.ServiceStatus = commit_response(attempt, active);
@@ -844,19 +982,36 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         # it, and only this function knows the request
         if (attempt.phase == PHASE_CONNECT && attempt.link.state == link.READY) {
             if (!link.send(attempt.link, call.request(active).method,
-                outbound_target(active), ?attempt.outbound, now)) {
+                outbound_target(active), ?attempt.outbound, carries_body(attempt, active), now)) {
                 settle_attempt(attempt, upstream.FAILURE, now);
                 attempt.phase = PHASE_SETTLED;
                 ret bad_gateway(active, status.BAD_GATEWAY);
             }
             attempt.phase = PHASE_SEND;
         }
+        if (wait == call.WAIT_WAKE && link.wants_body(attempt.link)) {
+            val fed: Feed = feed(attempt, active, now);
+            if (fed == FEED_TOO_LARGE) {
+                ret abandon_upload(attempt, active, status.CONTENT_TOO_LARGE, now);
+            }
+            if (fed == FEED_FAILED) {
+                ret abandon_upload(attempt, active, status.BAD_REQUEST, now);
+            }
+            if (fed == FEED_WAITING) { wait = wait | call.WAIT_BODY; }
+        }
         val progress: link.Step = link.step(attempt.link, now);
-        if (progress == link.STEP_BLOCKED) { ret park_attempt(attempt, active); }
+        if (progress == link.STEP_BLOCKED) { ret park_attempt(attempt, active, wait); }
         steps = steps + 1;
     }
     # the step bound ran out with work left, so ask for another turn at once
     ret call.yield_turn(active);
+}
+
+# whether any body follows the request head, however it is framed
+fun carries_body(attempt: *Attempt, active: *call.Call) bool {
+    ret attempt.framing == forward.FRAMING_CHUNKED
+        || (attempt.framing == forward.FRAMING_LENGTH
+        && call.request(active).body.declared_length != 0);
 }
 
 fun outbound_target(active: *call.Call) target.Target {
