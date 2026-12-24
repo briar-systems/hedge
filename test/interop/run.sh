@@ -18,7 +18,9 @@ fixtures="test/interop/fixtures"
 chmod 600 "$fixtures"/*.key
 work="$(mktemp -d)"
 origin_pid=""
-trap 'rm -rf "$work"; stop_server; stop_origin' EXIT
+# longer than any request may be, and served only while its checks run
+long_file="test/interop/public/files/long.bin"
+trap 'rm -rf "$work" "$long_file"; stop_server; stop_origin' EXIT
 
 stop_origin() {
     if [ -n "$origin_pid" ] && kill -0 "$origin_pid" 2>/dev/null; then
@@ -341,6 +343,46 @@ for version in http2 http3-only; do
             -w '%{http_code} %{size_upload}' --data-binary @"$work/upload.big" \
             https://api.example.com:9443/hello 2>/dev/null \
             | awk '{ print $1, ($2 < 8000000 ? "stopped" : "sent " $2) }')"
+done
+
+check "a request refused before its body came is no error" 0 \
+    "$(grep -c 'field collection changed' "$work/server.log")"
+
+# past `max_body_bytes`, which is 16 MiB by default and bounds no response
+head -c 20000000 /dev/zero > "$work/upload.over"
+for version in http1.1 http2 http3-only; do
+    # a client may see its connection close as it sends the rest
+    check "$version answers a body declared over the limit" 413 \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem -H 'Expect:' \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+            --data-binary @"$work/upload.over" https://api.example.com:9443/hello 2>/dev/null)"
+    check "$version answers a body that grows over the limit" 413 \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem -H 'Expect:' \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+            -X POST -T - https://api.example.com:9443/public/echo \
+            < "$work/upload.over" 2>/dev/null)"
+done
+cp "$work/upload.over" "$long_file"
+for version in http1.1 http2 http3-only; do
+    for path in files public/files; do
+        check "$version downloads /$path past the request limit" "200 20000000" \
+            "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+                --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+                -w '%{http_code} %{size_download}' \
+                https://api.example.com:9443/$path/long.bin 2>/dev/null)"
+    done
+done
+rm "$long_file"
+# TRACE carries no body, so no exchange can be made of this request
+for version in http2 http3-only; do
+    check "$version resets a request it cannot set up and keeps the connection" "1 000 200" \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+            -w '%{num_connects} %{http_code}\n' -X TRACE -d abc https://api.example.com:9443/hello \
+            --next -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+            -w '%{num_connects} %{http_code}\n' https://api.example.com:9443/hello 2>/dev/null \
+            | awk '{ opened += $1; codes = codes " " $2 } END { print opened codes }')"
 done
 
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \

@@ -7,12 +7,17 @@
 - A static file of 64 KiB or more is sent by the kernel over cleartext HTTP/1.1, without a copy through hedge (#521). A 1 MiB response takes about 195 microseconds of CPU where it took 730 with 64 connections, and 1,300 with 256. TLS, HTTP/2 and HTTP/3 responses are as before.
 - A new HTTP/3 client is served without a Retry while the server can afford it, so its handshake takes one round trip where it took two (#534). Clients that proved no address hold at most a quarter of `max_handshakes`, and past that, or short of memory or connections, hedge sends Retries as before. `retry = "always"` on a listener sends one to every client.
 - One slow HTTP/2 upload no longer holds up the other requests on its connection (#541). What its service has not read waits in the connection's receive lane, up to a 16th of `connection_memory_bytes`, and the connection reads on. A connection with no room for it waits as before.
-- `mach-http` moves to `^0.29.4` and `mach-quic` to `^0.32.2`.
+- `mach-http` moves to `^0.29.5` and `mach-quic` to `^0.32.2`.
 
 ### Fixed
 
 - A browser that holds an HTTP/3 token from another server under the same name, or from before a restart, connects (#534). hedge never answered it.
 - An HTTP/2 client is told to stop a request body nobody will read once its response has left, with RST_STREAM and NO_ERROR, where it had to send all of it (#551). HTTP/3 already did so.
+- A response may be of any length (#562). `max_body_bytes` bounded responses too, so by default a file over 16 MiB was answered with 500, and one from an upstream with 502.
+- An HTTP/3 client gets the 500 of a service that failed, and its connection goes on (#562). The connection closed without a status. An HTTP/2 connection goes on too, where it closed after the 500.
+- A request whose body is over `max_body_bytes` is answered with 413, whether its length is declared or it grows past the limit (#558). HTTP/1.1 answered 400 or closed without an answer, HTTP/3 reset the request, and HTTP/2 lost the whole connection for a declared length.
+- An HTTP/2 request that cannot be set up is reset on its own (#558). It took the connection and its other requests down, and kept a later shutdown from finishing cleanly.
+- An HTTP/1.1 request answered before its body was sent is no longer logged as failed (#558). 0.26.0 logged "field collection changed outside its configured bounds" for each.
 
 ## [0.26.0] - 2026-12-24
 
