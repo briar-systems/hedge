@@ -14,6 +14,10 @@
 // connection's socket to a new local port (a NAT rebinding: the client sends
 // no PATH_CHALLENGE), and issues another on the same connection, which passes
 // only if the server follows the connection to its new address.
+//
+// -forged dials each connection from a loopback address of its own and reads
+// nothing that comes back, which is what the server sees of a sender that
+// forges its address. None of them connects.
 package main
 
 import (
@@ -51,6 +55,8 @@ type options struct {
 	// the local address every connection's socket binds, so several holders
 	// on one host reach past one address's ephemeral port range
 	source string
+	// dial from an address nobody answers at
+	forged bool
 	// dials started per second, or zero to start them as -dialing allows
 	rate float64
 	// rebind every connection's socket to a new port between two requests
@@ -68,6 +74,8 @@ type options struct {
 }
 
 type worker struct {
+	// the address a forged dial comes from
+	source string
 	rebinder *rebinder
 	count    atomic.Int64
 	err      atomic.Pointer[string]
@@ -158,11 +166,18 @@ func dial(ctx context.Context, o *options, w *worker) (*quic.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	socket, err := listen(o)
+	from := *o
+	if o.forged {
+		from.source = w.source
+	}
+	socket, err := listen(&from)
 	if err != nil {
 		return nil, err
 	}
 	var conn net.PacketConn = socket
+	if o.forged {
+		conn = deaf{socket}
+	}
 	if o.migrate {
 		w.rebinder = &rebinder{o: o, current: socket}
 		conn = w.rebinder
@@ -188,6 +203,17 @@ func listen(o *options) (*net.UDPConn, error) {
 		local = &net.UDPAddr{IP: net.ParseIP(o.source)}
 	}
 	return net.ListenUDP("udp", local)
+}
+
+// a socket whose reader never learns what arrived
+type deaf struct{ net.PacketConn }
+
+func (d deaf) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		if _, _, err := d.PacketConn.ReadFrom(b); err != nil {
+			return 0, nil, err
+		}
+	}
 }
 
 // a socket that can move to a new local port under a live connection, which
@@ -401,6 +427,8 @@ func run(o *options) int {
 				inFlight <- struct{}{}
 				defer func() { <-inFlight }()
 			}
+			// 127.16.0.1 up, clear of the addresses the other clients bind
+			workers[i].source = fmt.Sprintf("127.%d.%d.%d", 16+i/62500, i/250%250, 1+i%250)
 			conn, err := dial(context.Background(), o, &workers[i])
 			if err != nil {
 				workers[i].fail("connect: %v", err)
@@ -580,6 +608,7 @@ func main() {
 	flag.DurationVar(&o.deadline, "deadline", 120*time.Second, "safety deadline for reaching the target")
 	flag.DurationVar(&o.idleTimeout, "idle-timeout", 60*time.Second, "QUIC idle timeout")
 	flag.DurationVar(&o.keepAlive, "keep-alive", 0, "keep-alive PING period, or zero for half the idle timeout")
+	flag.BoolVar(&o.forged, "forged", false, "dial from loopback addresses that never answer")
 	flag.StringVar(&o.source, "source", "", "local address to bind every connection's socket to")
 	flag.Float64Var(&o.rate, "rate", 0, "dials started per second, or zero for as fast as -dialing allows")
 	flag.BoolVar(&o.migrate, "migrate", false, "rebind every connection to a new local port between two requests")
