@@ -31,19 +31,19 @@ The means hide a split by size. At 64 connections:
 less on HTTP/2 to a third on HTTP/3. nginx costs less than half of hedge except on
 HTTP/3.
 
-**Large responses.** hedge costs 2.4 to 3.3 times what Caddy does. Three things
-account for most of it:
+**Large responses.** hedge costs 2.4 to 3.3 times what Caddy does. Profiles put
+most of it in three places:
 
 - Cleartext files are read into memory and written out again. Caddy and nginx
   hand the file to the kernel with `sendfile`.
-- AES-GCM takes several passes over each record, on one block size, where OpenSSL
-  and Go take one pass.
-- An HTTP/3 connection is served by one worker, so one connection moves what one
-  core can.
+- AES-GCM takes three passes over each record, to encrypt, combine and
+  authenticate. OpenSSL and Go do it in one.
+- HTTP/2 fills its TLS records only half, so it seals and writes twice as many. In
+  HTTP/3 the work done for each packet is spread over many small steps.
 
-HTTP/3 rates come from curl, which opens one connection for many transfers, so the
-last point shows there more than anywhere. The HTTP/3 rates of all three servers
-are floors, as [the README](README.md) explains.
+An HTTP/3 connection is also served by one worker, so it moves what one core can.
+The HTTP/3 rates of all three servers are floors, as [the README](README.md)
+explains.
 
 ## Memory
 
@@ -88,8 +88,8 @@ sets it to 1024.
 Caddy issues and renews certificates for any name that resolves to it, with no
 configuration, and has done so for years. hedge issues and renews through
 `http-01`, `dns-01` and `tls-alpn-01`, and installs a renewed certificate without a
-restart. Its test suite issues from Let's Encrypt's staging directory. It has no
-built-in DNS provider integrations.
+restart. No certificate has been issued from Let's Encrypt's production directory
+yet, and there are no built-in DNS provider integrations.
 
 ## What only hedge has
 
