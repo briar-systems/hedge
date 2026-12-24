@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **Breaking:** a QUIC connection hedge has no memory for is refused with CONNECTION_REFUSED at once (#529). It waited for memory before, and at the limit most clients timed out. `hedge_quic_connection_memory_waits_total` is gone, and `hedge_connections_refused_memory_total` now counts QUIC connections as well as TCP. `telemetry.metric_series` may be 52 again.
+- An open connection that finds no memory with no request in flight is closed at once, where it waited up to `server.timeouts.header_ms` (#529). One with a request in flight still waits, so its response can finish.
+- A QUIC connection past a connection limit or a `budget` is refused with CONNECTION_REFUSED too, where it was dropped in silence (#529).
+- A worker that refuses connections or requests for want of memory logs a `memory_exhausted` error, at most once a second, with how many it refused (#529).
 - `mach-std` moves to 11.4.0, which sends a batch of datagrams with one system call on Linux. HTTP/3 responses of 64 KB and up cost about a tenth less CPU.
 
 ## [0.24.0] - 2026-12-23
