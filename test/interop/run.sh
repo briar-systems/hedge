@@ -76,6 +76,12 @@ curl_code() {
     timeout 30 curl -sS -o /dev/null -w '%{http_code}' "$@" 2>/dev/null
 }
 
+# the status of an exchange the client saw through, nothing if it had to give up
+curl_whole() {
+    local code
+    code="$(curl_code --max-time 5 "$@")" && echo "$code"
+}
+
 curl_body() {
     timeout 30 curl -sS "$@" 2>/dev/null
 }
@@ -284,6 +290,14 @@ for version in http1.1 http2 http3-only; do
     else
         check "$version uploads a body of unstated length through the proxy" ok differs
     fi
+    check "$version finishes an upload its upstream refused unread" 413 \
+        "$(curl_whole --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 \
+            --data-binary @"$large" https://api.example.com:9443/public/refuse)"
+    check "$version finishes an upload hedge refused unread" 405 \
+        "$(curl_whole --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 \
+            --data-binary @"$large" https://api.example.com:9443/files/large.txt)"
 done
 
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
