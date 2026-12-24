@@ -316,6 +316,33 @@ for version in http1.1 http2 http3-only; do
             --data-binary @"$large" https://api.example.com:9443/files/large.txt 2>/dev/null)"
 done
 
+# each upload is far past what the sockets on its way hold, so without a buffer of
+# its own the first would stop the second
+head -c 16000000 /dev/zero > "$work/upload.big"
+head -c 12000000 /dev/zero > "$work/upload.beside"
+for version in http2 http3-only; do
+    result="$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+        --parallel --resolve api.example.com:9443:127.0.0.1 \
+        -o "$work/$version-slow" -w '%{num_connects} %{time_total} %{http_code}\n' \
+        --data-binary @"$work/upload.big" https://api.example.com:9443/public/slow \
+        --next -sS --$version --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -o "$work/$version-beside" \
+        -w '%{num_connects} %{time_total} %{http_code}\n' \
+        --data-binary @"$work/upload.beside" https://api.example.com:9443/public/echo \
+        2>/dev/null \
+        | awk '{ opened += $1; if (NR == 1) first = $2 < 1.5; whole += $3 == 200 }
+            END { print opened, (first ? "ahead" : "behind"), whole }')"
+    cmp -s "$work/upload.beside" "$work/$version-beside" || result="$result differs"
+    check "$version takes an upload beside one its upstream is slow to read" \
+        "1 ahead 2 16000000" "$result $(cat "$work/$version-slow")"
+    check "$version stops an upload nobody reads" "200 stopped" \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+            -w '%{http_code} %{size_upload}' --data-binary @"$work/upload.big" \
+            https://api.example.com:9443/hello 2>/dev/null \
+            | awk '{ print $1, ($2 < 8000000 ? "stopped" : "sent " $2) }')"
+done
+
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
     --resolve api.example.com:9443:127.0.0.1 -o "$work/h2-large" \
     https://api.example.com:9443/files/large.txt >/dev/null 2>&1
