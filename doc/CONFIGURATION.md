@@ -374,6 +374,11 @@ than accepted and silently clamped. When both slots are occupied, the HTTP/1
 engine reports saturation and leaves later bytes in its bounded read buffer
 until a slot is released.
 
+`server.limits.max_body_bytes` is the longest request body a service may read, 16 MiB
+by default. A request that declares more is answered with 413 before any service sees
+it, and one that grows past it while the proxy forwards it gets 413 as well. Responses
+have no such limit.
+
 ## Request memory
 
 Each request gets its own memory, which the services that handle it allocate from.
@@ -836,7 +841,7 @@ The administration listener cannot be referenced by a public virtual host. Authe
 
 The administration service exposes `GET /live`, `/ready`, `/metrics`, and `/state`. Liveness reports fatal process health. Readiness additionally requires accepting state, no active drain, and every required health check. `/state` reports liveness, readiness and every registered health check by name, required or not.
 
-`/metrics` is streamed as it is sent, a line at a time, chunked to an HTTP/1.1 client, so it renders every series whatever their number, in a fixed amount of memory per request. `admin.max_response_bytes` bounds the other administration responses. Like any response body, `/metrics` is still held to `server.limits.max_body_bytes`.
+`/metrics` is streamed as it is sent, a line at a time, chunked to an HTTP/1.1 client, so it renders every series whatever their number, in a fixed amount of memory per request. `admin.max_response_bytes` bounds the other administration responses.
 
 ## Static files
 
