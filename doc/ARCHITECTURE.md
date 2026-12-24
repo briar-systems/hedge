@@ -175,6 +175,8 @@ A request exchange owns:
 
 The request allocator is reset only after request-body disposition and response completion are resolved. A handler that leaves a body unread must explicitly drain it, reject it, or make the connection non-reusable. Once the response to an HTTP/3 request has left and its body is unread, the client is told to stop sending with H3_NO_ERROR.
 
+A client may hold its body back until it is told to go on, with `Expect: 100-continue`. hedge sends `100 Continue` when a handler first waits for that body, on every protocol. A handler that answers without reading refuses the body, and the client learns the status before sending any of it. HTTP/1.1 can't say whether the body follows such an answer, so the connection closes behind it with `Connection: close`. The proxy answers the expectation itself and doesn't pass it upstream.
+
 A service may attach one request finalizer to the common call. The protocol owner
 runs it exactly once after the exchange reaches its terminal state and before the
 request allocator is reset. This is where an application framework receives the

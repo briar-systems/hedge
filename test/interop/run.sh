@@ -298,6 +298,22 @@ for version in http1.1 http2 http3-only; do
         "$(curl_whole --$version --cacert $fixtures/root.pem \
             --resolve api.example.com:9443:127.0.0.1 \
             --data-binary @"$large" https://api.example.com:9443/files/large.txt)"
+    # curl holds the body back for longer than the request may take, so only a
+    # go-ahead can bring it, and a refusal must not
+    curl -sS --$version --cacert $fixtures/root.pem --max-time 10 --expect100-timeout 20 \
+        --resolve api.example.com:9443:127.0.0.1 -o "$work/$version-expect" \
+        -H 'Expect: 100-continue' \
+        --data-binary @"$large" https://api.example.com:9443/public/echo >/dev/null 2>&1
+    if cmp -s "$large" "$work/$version-expect"; then
+        check "$version tells a waiting client to send its body" ok ok
+    else
+        check "$version tells a waiting client to send its body" ok differs
+    fi
+    check "$version refuses a waiting client before its body is sent" "405 0" \
+        "$(curl -sS --$version --cacert $fixtures/root.pem --max-time 10 --expect100-timeout 20 \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null -H 'Expect: 100-continue' \
+            -w '%{http_code} %{size_upload}' \
+            --data-binary @"$large" https://api.example.com:9443/files/large.txt 2>/dev/null)"
 done
 
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
