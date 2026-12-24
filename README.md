@@ -19,16 +19,16 @@ staging directory over TLS verified against the system trust store on every
 pull request. Issuing a certificate from Let's Encrypt's production directory
 has not been run yet.
 
-Hedge serves from one worker thread per CPU, but a QUIC listener is served by
-the first worker alone. That worker's QUIC receive path drops datagrams past
-about 10,000 a second, which 10,000 connections sending one keep-alive a second
-reach. A `transport = "local"` listener is served like a TCP one: the first
-worker accepts and hands each connection to the least loaded worker, and no
-load lane measures that handoff yet. The comparison against Caddy in
-[`doc/bench`](doc/bench/COMPARISON.md) measured hedge 0.2.1, before the TLS
-handshake cost fell from about half a second of CPU to milliseconds and before
-serving moved to a worker per CPU. It has not been run since, so it does not
-describe hedge under load today.
+Hedge serves from one worker thread per CPU. Each QUIC connection is served by one
+worker, so a single HTTP/3 connection moves what one core can. A
+`transport = "local"` listener is served like a TCP one: the first worker accepts
+and hands each connection to the least loaded worker, and no load lane measures
+that handoff yet.
+
+[`doc/bench`](doc/bench/COMPARISON.md) measures hedge 0.25.0 beside Caddy and
+nginx. For 1 KiB responses hedge costs less CPU per request than Caddy on every
+protocol. For 1 MiB ones it costs 2.4 to 3.3 times as much. nginx costs less than
+both nearly everywhere.
 
 ## Product goals
 
@@ -64,7 +64,7 @@ See [Project boundaries](doc/PROJECTS.md) and [Architecture](doc/ARCHITECTURE.md
 - [Demos](demo/README.md) are three configurations that run as they are: a
   static site, the same site over TLS with HTTP/2 and HTTP/3, and a reverse
   proxy. Each takes about a minute.
-- [Benchmarks](doc/bench/README.md) measure hedge under load beside Caddy, with
+- [Benchmarks](doc/bench/README.md) measure hedge under load beside Caddy and nginx, with
   published results and a script that reproduces them.
 
 ## Documentation
