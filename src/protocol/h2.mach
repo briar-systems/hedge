@@ -1,7 +1,7 @@
 # the HTTP/2 connection plane
 #
 # an HTTP/1 connection owns one exchange at a time; an HTTP/2 connection owns as
-# many as its stream table allows, and each one carries its own request arena,
+# many as it advertises and can fund, and each one carries its own request arena,
 # response storage, cancellation scope, and dispatch call. that is the whole
 # difference, so this module mirrors the HTTP/1 plane stream for stream rather
 # than generalising it: the two engines have different framing, different
@@ -18,8 +18,10 @@ use hedge.dispatch;
 use hedge.dispatch.call;
 use hedge.dispatch.plan;
 use hedge_memory: hedge.memory;
+use hedge.protocol.head;
 use hedge.protocol.names;
 use hedge.protocol.pseudo;
+use table: hedge.protocol.requests;
 use hedge.service;
 use hedge.storage;
 use telemetry_trace: hedge.telemetry.trace;
@@ -59,8 +61,6 @@ fun scope_active(scope: *cancel.Scope) bool {
     ret sel reason.active;
 }
 
-# concurrent request streams on one connection
-pub val MAX_STREAMS: usize = 8;
 # no session held
 pub val NO_SESSION: usize = storage.NO_INDEX;
 # stream records the engine takes at init, before it borrows another chunk
@@ -80,11 +80,10 @@ pub val STREAM_PENDING_ENTRIES: usize = 32;
 
 pub val STAGE_BYTES:            usize = 16384;
 pub val REQUEST_FIELD_SLOTS:    usize = 40;
-pub val RESPONSE_FIELD_SLOTS:   usize = 32;
-pub val RESPONSE_TRAILER_SLOTS: usize = 8;
+pub val RESPONSE_FIELD_SLOTS:   usize = head.FIELD_SLOTS;
+pub val RESPONSE_TRAILER_SLOTS: usize = head.TRAILER_SLOTS;
 pub val INFORMATIONAL_SLOTS:    usize = 4;
 pub val CAPTURE_SLOTS:          usize = 8;
-pub val HEADER_ITEM_SLOTS:      usize = RESPONSE_FIELD_SLOTS + 1;
 pub val MAX_STEPS:              usize = 64;
 
 pub def State: u8;
@@ -111,7 +110,7 @@ pub val RELEASE_FAILED:  ReleaseStatus = 3;
 # service instead of being buffered behind its back
 rec Body {
     session:          *Session;
-    slot:             usize;
+    slot:             *Slot;
     reader:           body.Reader;
     pending_output:   *u8;
     pending_capacity: usize;
@@ -119,8 +118,11 @@ rec Body {
     next_token:       u64;
 }
 
+# one live stream's request. it is borrowed from the request lane when the
+# stream opens and goes back when it retires, and never moves in between
 rec Slot {
-    live:       bool;
+    entry:      table.Entry[Slot];
+    chunk:      buffers.Chunk;
     id:         u32;
     generation: u64;
     scope:      cancel.Scope;
@@ -138,8 +140,6 @@ rec Slot {
     response_trailers: [RESPONSE_TRAILER_SLOTS]field.Field;
     informationals:    [INFORMATIONAL_SLOTS]message.Informational;
     captures:          [CAPTURE_SLOTS]router.Capture;
-    header_items:      [HEADER_ITEM_SLOTS]field.Field;
-    status_text:       [3]u8;
     memory:            call.Memory;
     trace:             telemetry_trace.Context;
     exchange:          exchange.Exchange;
@@ -162,10 +162,6 @@ rec Slot {
     # the response hedge answered in place of one it could not encode
     response_replaced: bool;
     charge:            budget.Charge;
-    # this slot's index into the session's slot arrays, the identity of its
-    # borrowed storage chunk. set when the chunk is borrowed and never reset, so
-    # the body reader can find its slot without pointer arithmetic
-    index: usize;
 }
 
 # the connection deadlines the engine enforces, from the listener's timeouts
@@ -197,15 +193,8 @@ pub rec Session {
     inbound_storage:  [TABLE_STORAGE_BYTES]u8;
     outbound_entries: [TABLE_ENTRIES]hpack.Entry;
     outbound_storage: [TABLE_STORAGE_BYTES]u8;
-    # per-stream Slot storage is borrowed on demand: an idle connection holds no
-    # stream state, only these small handles. slot i lives in slot_chunks[i] for
-    # exactly as long as slot_held[i], borrowed when a stream claims the slot and
-    # released when it retires, so a borrowed Slot never moves under the engine
-    slot_chunks: [MAX_STREAMS]buffers.Chunk;
-    slot_held:   [MAX_STREAMS]bool;
-    # lowered field names and trailers for the one header list being offered
-    names:              names.Scratch;
-    trailer_items:      [RESPONSE_TRAILER_SLOTS]field.Field;
+    # the streams being served, by stream id. an idle connection holds none
+    streams:            table.Table[Slot];
     held_stream:        u32;
     held_data:          *u8;
     held_length:        usize;
@@ -218,7 +207,7 @@ pub rec Session {
     peer:               message.Endpoint;
     local:              message.Endpoint;
     request_timeout_ns: u64;
-    # the connection's waker. a stream's call wakes it naming the stream's slot
+    # the connection's waker. a stream's call wakes it naming the stream
     waker:             hedge_wake.Waker;
     chunks:            *storage.Chunks;
     call_memory_bytes: usize;
@@ -232,7 +221,6 @@ pub rec Session {
 }
 
 fun reset_slot(slot: *Slot) {
-    slot.live              = false;
     slot.id                = 0;
     slot.generation        = 0;
     slot.scope_live        = false;
@@ -254,18 +242,12 @@ fun reset_slot(slot: *Slot) {
     slot.charge            = budget.no_charge();
 }
 
-# the Slot at index i, or nil when no stream holds that index. a held chunk does
-# not move, so the pointer is stable for the slot's whole active life
-fun slot_at(session: *Session, i: usize) *Slot {
-    if (!session.slot_held[i]) { ret nil; }
-    ret (session.slot_chunks[i].data)::*Slot;
-}
-
-# return a retired slot's storage to the request lane; a no-op when not held
-fun slot_release_storage(session: *Session, i: usize) {
-    if (!session.slot_held[i]) { ret; }
-    buffers.source_release(?session.source, session.account, session.slot_chunks[i]);
-    session.slot_held[i] = false;
+# a retired stream's record goes back to the request lane and is not touched
+# after this
+fun drop_slot(session: *Session, slot: *Slot) {
+    val chunk: buffers.Chunk = slot.chunk;
+    table.remove[Slot](?session.streams, ?slot.entry);
+    buffers.source_release(?session.source, session.account, chunk);
 }
 
 # the session's index in the table, or NO_SESSION when the table cannot grow. a
@@ -285,13 +267,7 @@ pub fun acquire(sessions: *storage.Table[Session]) usize {
     session.last_step         = STEP_IDLE;
     session.final_goaway_sent = false;
     session.release_failed    = false;
-    # an idle session holds no per-stream storage; the slots are borrowed as
-    # streams claim them
-    var j: usize = 0;
-    for (j < MAX_STREAMS) {
-        session.slot_held[j] = false;
-        j                    = j + 1;
-    }
+    table.reset[Slot](?session.streams);
     ret index;
 }
 
@@ -353,23 +329,29 @@ fun release_slot_resources(session: *Session, slot: *Slot) bool {
     ret true;
 }
 
+def Retirement: u8;
+val RETIRED: Retirement = 1;
+# the record is gone, and its call reported a failure on the way
+val RETIRED_FAILED: Retirement = 2;
+# something still holds the record, so the stream retires on a later try
+val RETIRE_PENDING: Retirement = 3;
+
+# every retirement ends here, so this is the one point that gives a stream's
+# record back. unless it is pending, the slot pointer is dead after it
 fun finish_retirement(session: *Session, slot: *Slot,
-    release_stream: bool) bool {
-    val index: usize = slot.index;
+    release_stream: bool) Retirement {
     # finalizer failure is permanent and already recorded on the session. it
     # cannot become progress after a transport completion, so teardown proceeds.
     val finalized: bool = finalize_slot_call(session, slot);
     if (release_stream && !slot.stream_released) {
         if (!engine_h2.release_stream(?session.engine, slot.id,
-            slot.generation, session.now)) { ret false; }
+            slot.generation, session.now)) { ret RETIRE_PENDING; }
         slot.stream_released = true;
     }
-    if (!release_slot_resources(session, slot)) { ret false; }
-    # every retirement path funnels through here, so this is the one point that
-    # returns the slot's storage to the request lane. after it the slot pointer
-    # is dead; callers test slot_held to see whether teardown settled
-    slot_release_storage(session, index);
-    ret finalized;
+    if (!release_slot_resources(session, slot)) { ret RETIRE_PENDING; }
+    drop_slot(session, slot);
+    if (!finalized) { ret RETIRED_FAILED; }
+    ret RETIRED;
 }
 
 fun detach_slot_exchange(session: *Session, slot: *Slot) bool {
@@ -382,12 +364,9 @@ fun detach_slot_exchange(session: *Session, slot: *Slot) bool {
     ret true;
 }
 
+# whether the stream is fully retired, whatever its finalizer reported. false
+# means its teardown is waiting and must be tried again
 fun retire_slot(session: *Session, slot: *Slot) bool {
-    val index: usize = slot.index;
-    if (!slot.live) {
-        slot_release_storage(session, index);
-        ret true;
-    }
     var cancellation: exchange.FinishStatus = exchange.FINISH_OK;
     if (slot.exchange_live && slot.exchange.state != exchange.COMPLETE_STATE
         && slot.exchange.state != exchange.CANCELLED_STATE
@@ -413,12 +392,7 @@ fun retire_slot(session: *Session, slot: *Slot) bool {
         if (!detach_slot_exchange(session, slot))         { ret false; }
         if (cancellation == exchange.FINISH_BODY_PENDING) { ret false; }
     }
-    val finished: bool = finish_retirement(session, slot, slot.bound);
-    # finish_retirement returns the slot's storage the moment retirement settles,
-    # so a freed chunk means the slot is fully retired whatever the finalizer
-    # reported; a still-held chunk means teardown is pending and must be retried.
-    if (!session.slot_held[index]) { ret true; }
-    ret finished;
+    ret finish_retirement(session, slot, slot.bound) != RETIRE_PENDING;
 }
 
 fun retire_closed_stream(session: *Session, slot: *Slot) Step {
@@ -427,7 +401,7 @@ fun retire_closed_stream(session: *Session, slot: *Slot) Step {
         if (cancelled == exchange.FINISH_BODY_PENDING) { ret STEP_BLOCKED; }
         if (cancelled != exchange.FINISH_OK)           { ret STEP_ERROR; }
     }
-    if (!finish_retirement(session, slot, slot.bound)) { ret STEP_ERROR; }
+    if (finish_retirement(session, slot, slot.bound) != RETIRED) { ret STEP_ERROR; }
     ret STEP_PROGRESS;
 }
 
@@ -457,16 +431,14 @@ pub fun release_status(sessions: *storage.Table[Session], index: usize) ReleaseS
     val session: *Session = session_at(sessions, index);
     if (session == nil) { ret RELEASE_FAILED; }
     session.now = clock.instant();
-    var pending: bool  = false;
-    var j:       usize = 0;
-    for (j < MAX_STREAMS) {
-        if (session.slot_held[j] && !retire_slot(session, slot_at(session, j))) {
-            pending = true;
-        }
-        j = j + 1;
+    var entry: *table.Entry[Slot] = table.first[Slot](?session.streams);
+    for (entry != nil) {
+        val following: *table.Entry[Slot] = table.next[Slot](entry);
+        retire_slot(session, entry.record);
+        entry = following;
     }
-    if (pending)                { ret RELEASE_PENDING; }
-    if (session.engine_started) { finish_close(session); }
+    if (session.streams.count != 0) { ret RELEASE_PENDING; }
+    if (session.engine_started)     { finish_close(session); }
     if (session.engine_started && !engine_h2.destroy(?session.engine)) {
         ret RELEASE_PENDING;
     }
@@ -483,7 +455,6 @@ pub fun release_status(sessions: *storage.Table[Session], index: usize) ReleaseS
 pub fun config_from(limits: message.Limits, max_streams: usize,
     timeouts: Timeouts) engine_h2.Config {
     var configured: engine_h2.Config = engine_h2.config_default();
-    if (max_streams > MAX_STREAMS) { max_streams = MAX_STREAMS; }
     configured.max_streams                   = max_streams;
     configured.local.max_concurrent_streams  = max_streams::u32;
     configured.local.enable_push             = 0;
@@ -521,12 +492,23 @@ pub fun config_from(limits: message.Limits, max_streams: usize,
 # connection budget is sized from this so it moves whenever the slot storage or the
 # engine's per-stream set changes.
 pub fun set_bytes() usize {
-    var source:     buffers.Source   = hedge_memory.measurement_source();
-    var timeouts:   Timeouts;
-    val configured: engine_h2.Config = config_from(message.limits_default(),
-        MAX_STREAMS, timeouts);
+    var source: buffers.Source = hedge_memory.measurement_source();
     ret hedge_memory.charged($size_of(Slot))
-        + engine_h2.stream_footprint(?source, configured);
+        + engine_h2.stream_footprint(?source, measured_config(INITIAL_STREAMS));
+}
+
+# the most I/O-lane bytes an HTTP/2 session's engine borrows at once while it
+# serves `max_streams` streams
+pub fun connection_bytes(max_streams: usize) usize {
+    var source: buffers.Source = hedge_memory.measurement_source();
+    ret engine_h2.connection_footprint(?source, measured_config(max_streams));
+}
+
+# the engine measures only a config it would run, and no buffer it borrows
+# depends on a timeout
+fun measured_config(max_streams: usize) engine_h2.Config {
+    ret config_from(message.limits_default(), max_streams,
+        Timeouts{header_ns: 1, request_ns: 1, idle_ns: 1, write_ns: 1});
 }
 
 pub fun begin(session: *Session, channel: *transport.Transport, scope: *cancel.Scope,
@@ -588,44 +570,26 @@ pub fun begin(session: *Session, channel: *transport.Transport, scope: *cancel.S
 # --- request body ---
 
 fun slot_for(session: *Session, id: u32) *Slot {
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.slot_held[i]) {
-            val slot: *Slot = slot_at(session, i);
-            if (slot.live && slot.id == id) { ret slot; }
-        }
-        i = i + 1;
-    }
-    ret nil;
+    ret table.find[Slot](?session.streams, id);
 }
 
-# claim a free slot index and borrow its storage from the request lane, or nil
-# when every index is live or the lane cannot fund another slot. a nil return is
-# a refusal of the stream, so nothing waits for the memory. the returned
-# slot is reset and carries its index; a held chunk is stable for its whole life
-fun free_slot(session: *Session) *Slot {
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        if (!session.slot_held[i]) {
-            val got: buffers.Acquired = buffers.source_acquire(?session.source,
-                session.account, buffers.Request{bytes: $size_of(Slot),
-                align:  $align_of(Slot), lane: hedge_memory.LANE_REQUEST,
-                secret: false}, false);
-            if (!(sel got.status.ok)) { ret nil; }
-            session.slot_chunks[i] = got.chunk;
-            session.slot_held[i]   = true;
-            val slot: *Slot = (got.chunk.data)::*Slot;
-            # a fresh chunk is uninitialized; zero it so every embedded struct
-            # starts from the same state a first recycler claim used to give an
-            # inline slot, before make_exchange initializes them
-            std_memory.raw_zero((slot)::ptr, $size_of(Slot));
-            reset_slot(slot);
-            slot.index = i;
-            ret slot;
-        }
-        i = i + 1;
-    }
-    ret nil;
+# borrow a new stream's record from the request lane, or nil when the lane
+# cannot fund it. a nil return is a refusal of the stream, so nothing waits for
+# the memory
+fun take_slot(session: *Session, id: u32) *Slot {
+    val got: buffers.Acquired = buffers.source_acquire(?session.source,
+        session.account, buffers.Request{bytes: $size_of(Slot),
+        align:  $align_of(Slot), lane: hedge_memory.LANE_REQUEST,
+        secret: false}, false);
+    if (!(sel got.status.ok)) { ret nil; }
+    val slot: *Slot = (got.chunk.data)::*Slot;
+    # a fresh chunk is uninitialized, and every embedded struct starts from zero
+    std_memory.raw_zero((slot)::ptr, $size_of(Slot));
+    reset_slot(slot);
+    slot.chunk = got.chunk;
+    slot.id    = id;
+    table.add[Slot](?session.streams, ?slot.entry, slot, id);
+    ret slot;
 }
 
 fun body_read(context: ptr, output: *u8, capacity: usize,
@@ -635,10 +599,7 @@ fun body_read(context: ptr, output: *u8, capacity: usize,
         ret body.failed("request body has no owner", body.REUSE_FORBIDDEN);
     }
     val session: *Session = state.session;
-    val slot:    *Slot    = slot_at(session, state.slot);
-    if (slot == nil) {
-        ret body.failed("request body outlived its slot", body.REUSE_FORBIDDEN);
-    }
+    val slot:    *Slot    = state.slot;
     if (session.held_stream == slot.id && session.held_length != 0) {
         var count: usize = session.held_length;
         if (count > capacity) { count = capacity; }
@@ -683,10 +644,7 @@ fun body_finish(context: ptr, mode: body.Mode,
     if (mode == body.CANCEL)  { ret body.cancelled(body.REUSE_FORBIDDEN); }
     if (mode == body.TIMEOUT) { ret body.timed_out(body.REUSE_FORBIDDEN); }
     val session: *Session = state.session;
-    val slot:    *Slot    = slot_at(session, state.slot);
-    if (slot == nil) {
-        ret body.failed("request body outlived its slot", body.REUSE_FORBIDDEN);
-    }
+    val slot:    *Slot    = state.slot;
     # an unread request body still owes the peer its flow-control window, so it
     # is consumed rather than abandoned
     if (session.held_stream == slot.id && session.held_length != 0) {
@@ -715,10 +673,7 @@ fun body_complete(context: ptr, token: u64,
     val mode: body.Mode      = state.reader.pending_mode;
     state.pending_token = 0;
     val session: *Session = state.session;
-    val slot:    *Slot    = slot_at(session, state.slot);
-    if (slot == nil) {
-        ret body.failed("request body outlived its slot", body.REUSE_FORBIDDEN);
-    }
+    val slot:    *Slot    = state.slot;
     if (kind == body.OP_FINISH) {
         if (session.held_stream == slot.id && session.held_length != 0) {
             engine_h2.consume_data(?session.engine, slot.id, session.held_length);
@@ -774,14 +729,6 @@ fun copy_fields(slot: *Slot, block: engine_h2.HeaderBlock,
     }) == field.ADD_OK;
 }
 
-fun write_status(slot: *Slot, code: status.Status) view.View {
-    val value: usize = code::usize;
-    slot.status_text[0] = '0'::u8 + (value / 100)::u8;
-    slot.status_text[1] = '0'::u8 + ((value / 10) % 10)::u8;
-    slot.status_text[2] = '0'::u8 + (value % 10)::u8;
-    ret view.view(?slot.status_text[0], 3);
-}
-
 fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     now: time.Instant) bool {
     session.requests = session.requests + 1;
@@ -797,7 +744,7 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
         clock.deadline(slot.deadline_ns)))) { ret false; }
     slot.scope_live            = true;
     slot.body.session          = session;
-    slot.body.slot             = slot.index;
+    slot.body.slot             = slot;
     slot.body.pending_output   = nil;
     slot.body.pending_capacity = 0;
     slot.body.pending_token    = 0;
@@ -861,52 +808,12 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     if (!telemetry_trace.make_root(?slot.trace, false)) { ret false; }
     if (!call.bind(?slot.active_call, ?slot.exchange, ?slot.memory, ?slot.trace,
         session.plan.generation, session.listener_name, session.vouched,
-        hedge_wake.for_call(session.waker, slot.index::u32))) { ret false; }
+        hedge_wake.for_call(session.waker, slot.id))) { ret false; }
     slot.exchange_live = true;
     ret true;
 }
 
 # --- response emission ---
-
-# false when the list cannot be sent as HTTP/2 requires, rather than sending
-# part of it
-fun response_headers(scratch: *names.Scratch, slot: *Slot, count: *usize) bool {
-    names.reset(scratch);
-    slot.header_items[0] = field.Field{name: view.view(":status", 7),
-        value: write_status(slot, slot.response.status), sensitive: false};
-    @count = 1;
-    var i: usize = 0;
-    for (i < slot.response.fields.len) {
-        val item: *field.Field = ?slot.response.fields.items[i];
-        # HTTP/2 carries no connection-specific header fields, and a message
-        # that keeps one is malformed rather than merely untidy
-        if (!field.name_equal(item.name, view.view("connection", 10))
-            && !field.name_equal(item.name, view.view("transfer-encoding", 17))
-            && !field.name_equal(item.name, view.view("keep-alive", 10))
-            && !field.name_equal(item.name, view.view("upgrade", 7))
-            && !field.name_equal(item.name, view.view("proxy-connection", 16))) {
-            if (@count >= HEADER_ITEM_SLOTS
-                || !names.lower(scratch, item, ?slot.header_items[@count])) {
-                ret false;
-            }
-            @count = @count + 1;
-        }
-        i = i + 1;
-    }
-    ret true;
-}
-
-fun response_trailers(session: *Session, slot: *Slot) bool {
-    names.reset(?session.names);
-    if (slot.response.trailers.len > RESPONSE_TRAILER_SLOTS) { ret false; }
-    var i: usize = 0;
-    for (i < slot.response.trailers.len) {
-        if (!names.lower(?session.names, ?slot.response.trailers.items[i],
-            ?session.trailer_items[i])) { ret false; }
-        i = i + 1;
-    }
-    ret true;
-}
 
 fun has_body(slot: *Slot) bool {
     ret slot.response.body_kind == message.BODY_READER;
@@ -942,13 +849,11 @@ fun refuse_response(session: *Session, slot: *Slot) Step {
 fun begin_response(session: *Session, slot: *Slot) Step {
     if (slot.headers_sent)        { ret STEP_IDLE; }
     if (!slot.response.committed) { ret STEP_IDLE; }
-    var count: usize = 0;
-    if (!response_headers(?session.names, slot, ?count)) {
-        ret refuse_response(session, slot);
-    }
+    var list: head.List;
+    if (!head.of_response(?list, ?slot.response)) { ret refuse_response(session, slot); }
     val final:   bool            = !has_body(slot) && slot.response.trailers.len == 0;
     val offered: engine_h2.Offer = engine_h2.send_headers(?session.engine, slot.id,
-        ?slot.header_items[0], count, final, true);
+        ?list.items[0], list.count, final, true);
     if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
     if (offered.status == engine_h2.OFFER_ERROR)   { ret refuse_response(session, slot); }
     slot.headers_sent = true;
@@ -959,13 +864,15 @@ fun begin_response(session: *Session, slot: *Slot) Step {
 
 fun send_trailers(session: *Session, slot: *Slot) Step {
     if (slot.trailers_sent || slot.response.trailers.len == 0) { ret STEP_IDLE; }
-    if (!response_trailers(session, slot))                     { ret reset_response(session, slot); }
+    var list: head.List;
+    if (!head.of_trailers(?list, ?slot.response)) { ret reset_response(session, slot); }
     val offered: engine_h2.Offer = engine_h2.send_headers(?session.engine, slot.id,
-        ?session.trailer_items[0], slot.response.trailers.len, true, true);
+        ?list.items[0], list.count, true, true);
     if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
     if (offered.status == engine_h2.OFFER_ERROR)   { ret reset_response(session, slot); }
     slot.trailers_sent     = true;
     slot.response_complete = true;
+    engine_h2.set_writable(?session.engine, slot.id, false, session.now);
     ret STEP_PROGRESS;
 }
 
@@ -982,16 +889,10 @@ fun response_body_progress(reader: *body.Reader, output: *u8,
 }
 
 # pull from the response body into the staging buffer and offer it to the
-# engine. the engine consumes only what its windows admit, so the unconsumed
-# remainder is offered again before the body is read further.
+# engine, for the stream its scheduler chose. the engine consumes only what its
+# windows admit, so the unconsumed remainder is offered again before the body is
+# read further.
 fun advance_response(session: *Session, slot: *Slot) Step {
-    if (!slot.headers_sent || slot.response_complete) { ret STEP_IDLE; }
-    # the engine clears a stream's writable flag once it has taken everything
-    # offered, so a response with more to send has to say so again. without this
-    # the scheduler never picks the stream a second time and the response stops
-    # after its first frame.
-    engine_h2.set_writable(?session.engine, slot.id, true, session.now);
-    if (engine_h2.writable_stream(?session.engine) != slot.id) { ret STEP_BLOCKED; }
     if (slot.stage_offset >= slot.stage_length) {
         slot.stage_offset = 0;
         slot.stage_length = 0;
@@ -1037,10 +938,10 @@ fun advance_response(session: *Session, slot: *Slot) Step {
     if (offered.status == engine_h2.OFFER_ERROR)   { ret reset_response(session, slot); }
     if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
     slot.stage_offset = slot.stage_offset + offered.consumed;
-    if (final && offered.status == engine_h2.OFFER_DONE) {
-        slot.response_complete = true;
-        engine_h2.set_writable(?session.engine, slot.id, false, session.now);
-    }
+    if (final && offered.status == engine_h2.OFFER_DONE) { slot.response_complete = true; }
+    # the engine clears a stream's writable flag once it has taken everything
+    # offered, so a response with more to send has to say so again
+    engine_h2.set_writable(?session.engine, slot.id, !slot.response_complete, session.now);
     if (offered.consumed == 0 && offered.produced == 0 && !final) {
         ret STEP_BLOCKED;
     }
@@ -1114,7 +1015,7 @@ fun settle_exchange(session: *Session, slot: *Slot) Step {
         slot.id);
     if (stream == nil || stream.generation != slot.generation) { ret STEP_ERROR; }
     if (stream.state != engine_h2.STREAM_CLOSED)               { ret STEP_BLOCKED; }
-    if (!finish_retirement(session, slot, true))               { ret STEP_ERROR; }
+    if (finish_retirement(session, slot, true) != RETIRED)     { ret STEP_ERROR; }
     ret STEP_PROGRESS;
 }
 
@@ -1171,8 +1072,10 @@ fun open_stream(session: *Session, event: engine_h2.Event, now: time.Instant) St
             event.generation, session.now)) { ret STEP_ERROR; }
         ret STEP_PROGRESS;
     }
-    val slot: *Slot = free_slot(session);
+    val slot: *Slot = take_slot(session, event.stream_id);
     if (slot == nil) {
+        # the memory lane counts the refusal, and the peer may send it again
+
         if (!engine_h2.cancel_stream(?session.engine, event.stream_id,
             engine_h2.H2_REFUSED_STREAM)
             || !engine_h2.release_event(?session.engine, event.stream_id, event.generation)
@@ -1180,8 +1083,6 @@ fun open_stream(session: *Session, event: engine_h2.Event, now: time.Instant) St
             event.generation, session.now)) { ret STEP_ERROR; }
         ret STEP_PROGRESS;
     }
-    slot.live             = true;
-    slot.id               = event.stream_id;
     slot.generation       = event.generation;
     slot.inbound_complete = event.end_stream;
     if (!make_exchange(session, slot, event, now)) {
@@ -1207,6 +1108,11 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
     if (event.kind == engine_h2.EVENT_NONE
         || event.kind == engine_h2.EVENT_MEMORY_BLOCKED) { ret STEP_BLOCKED; }
     if (event.kind == engine_h2.EVENT_PENDING) { ret STEP_PROGRESS; }
+    # input waits for output to leave, which is this turn's next step or a completion
+    if (event.kind == engine_h2.EVENT_BLOCKED) {
+        if (engine_h2.pending_work(?session.engine)) { ret STEP_PROGRESS; }
+        ret STEP_BLOCKED;
+    }
     if (event.kind == engine_h2.EVENT_CLOSED
         || event.kind == engine_h2.EVENT_PEER_CLOSED
         || event.kind == engine_h2.EVENT_ERROR
@@ -1223,7 +1129,10 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         session.held_data   = event.data;
         session.held_length = event.data_length;
         val slot: *Slot = slot_for(session, event.stream_id);
-        if (slot != nil && event.end_stream) { slot.inbound_complete = true; }
+        if (slot != nil) {
+            table.ready[Slot](?session.streams, ?slot.entry);
+            if (event.end_stream) { slot.inbound_complete = true; }
+        }
         # bytes nobody will read still owe the peer its flow-control window. a
         # rejected body, a settled exchange and a stream we no longer hold all
         # reach this: leaving the frame held would stall the whole connection,
@@ -1243,6 +1152,7 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         || event.kind == engine_h2.EVENT_TRAILERS) {
         val slot: *Slot = slot_for(session, event.stream_id);
         if (slot != nil) {
+            table.ready[Slot](?session.streams, ?slot.entry);
             slot.inbound_complete = true;
             if (slot.exchange_live) { complete_outstanding_body(slot); }
         }
@@ -1254,8 +1164,11 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         val slot: *Slot = slot_for(session, event.stream_id);
         if (slot != nil) {
             val retired: Step = retire_closed_stream(session, slot);
-            if (retired == STEP_ERROR) { session.state = FAILED; }
-            ret retired;
+            if (retired == STEP_ERROR) {
+                session.state = FAILED;
+                ret STEP_ERROR;
+            }
+            ret STEP_PROGRESS;
         }
         # a stream this plane never took, such as one refused over the stream
         # limit, is still the engine's until it is released: a refusal holds the
@@ -1298,13 +1211,15 @@ fun complete_outstanding_body(slot: *Slot) {
     drain_unread(slot);
 }
 
-# a wake named the call of the stream in slot `index`: its parked service is
-# re-entered on the next step, and no other stream's is
-pub fun stir(session: *Session, index: u32) {
-    if (session == nil || !session.live || index::usize >= MAX_STREAMS) { ret; }
-    val slot: *Slot = slot_at(session, index::usize);
-    if (slot == nil || !slot.live || !slot.exchange_live || !slot.service_pending) { ret; }
-    call.stir(?slot.active_call, call.WAIT_WAKE);
+# a wake named the call of stream `id`: the stream has its turn on the next
+# step, with its service re-entered if it is parked, and no other stream does. a
+# stream that has gone is not found, whoever holds its memory now
+pub fun stir(session: *Session, id: u32) {
+    if (session == nil || !session.live) { ret; }
+    val slot: *Slot = slot_for(session, id);
+    if (slot == nil || !slot.exchange_live) { ret; }
+    if (slot.service_pending)               { call.stir(?slot.active_call, call.WAIT_WAKE); }
+    table.ready[Slot](?session.streams, ?slot.entry);
 }
 
 fun return_event(session: *Session, event: engine_h2.Event) {
@@ -1314,7 +1229,7 @@ fun return_event(session: *Session, event: engine_h2.Event) {
 }
 
 fun pump_slot(session: *Session, slot: *Slot, now: time.Instant) Step {
-    if (!slot.live || !slot.exchange_live) { ret STEP_IDLE; }
+    if (!slot.exchange_live) { ret STEP_IDLE; }
     # a handler that never completes submits no io under the stream scope, so
     # its request deadline is enforced here or not at all
     cancel.expire(?slot.scope, now);
@@ -1341,22 +1256,87 @@ fun pump_slot(session: *Session, slot: *Slot, now: time.Instant) Step {
         if (started != STEP_IDLE) { ret started; }
         ret STEP_BLOCKED;
     }
-    if (!slot.response_complete) { ret advance_response(session, slot); }
+    if (!slot.response_complete) {
+        # the engine's scheduler says when this stream sends
+        engine_h2.set_writable(?session.engine, slot.id, true, session.now);
+        ret STEP_BLOCKED;
+    }
     ret settle_exchange(session, slot);
 }
 
-fun pump_streams(session: *Session, now: time.Instant) Step {
-    var progressed: bool  = false;
-    var i:          usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.slot_held[i]) {
-            val stepped: Step = pump_slot(session, slot_at(session, i), now);
-            if (stepped == STEP_ERROR)    { ret STEP_ERROR; }
-            if (stepped == STEP_PROGRESS) { progressed = true; }
-        }
-        i = i + 1;
+# one ready stream's turn, and where the stream waits after it. a stream that
+# moved has another turn. one that could not give the engine its head waits for
+# the engine to take one, which it does one stream at a time. any other is
+# readied by what it waits on
+fun take_turn(session: *Session, slot: *Slot, now: time.Instant) Step {
+    val id:      u32  = slot.id;
+    val stepped: Step = pump_slot(session, slot, now);
+    if (stepped == STEP_ERROR)        { ret STEP_ERROR; }
+    if (slot_for(session, id) == nil) { ret stepped; }
+    table.set_due[Slot](?session.streams, ?slot.entry, due_of(slot));
+    if (stepped == STEP_PROGRESS) { table.ready[Slot](?session.streams, ?slot.entry); }
+    or (slot.exchange_live && !slot.cancelling && !slot.service_pending
+        && slot.response.committed && !slot.headers_sent) {
+        table.park[Slot](?session.streams, ?slot.entry);
     }
-    if (progressed) { ret STEP_PROGRESS; }
+    ret stepped;
+}
+
+# when the stream must have a turn for a deadline alone, zero for never: its
+# request's, or a parked service's
+fun due_of(slot: *Slot) u64 {
+    if (!slot.exchange_live || slot.cancelling) { ret 0; }
+    var due:    u64 = slot.deadline_ns;
+    var waited: u64 = 0;
+    if (slot.service_pending && call.wait_deadline(?slot.active_call, ?waited)
+        && (due == 0 || waited < due)) { due = waited; }
+    ret due;
+}
+
+# frames a piece of the response the engine's scheduler chose. a chosen response
+# with nothing to send yet leaves the schedule, and the next one is asked for
+fun send_next(session: *Session) Step {
+    var last: u32 = engine_h2.NO_STREAM;
+    for (true) {
+        val id: u32 = engine_h2.writable_stream(?session.engine);
+        if (id == engine_h2.NO_STREAM || id == last) { ret STEP_BLOCKED; }
+        last = id;
+        val slot: *Slot = slot_for(session, id);
+        if (slot == nil || !slot.headers_sent || slot.response_complete) {
+            engine_h2.set_writable(?session.engine, id, false, session.now);
+            cnt;
+        }
+        val stepped: Step = advance_response(session, slot);
+        if (stepped != STEP_ERROR && slot_for(session, id) != nil && slot.response_complete) {
+            table.ready[Slot](?session.streams, ?slot.entry);
+        }
+        if (stepped != STEP_BLOCKED) { ret stepped; }
+    }
+    ret STEP_BLOCKED;
+}
+
+fun pump_streams(session: *Session, now: time.Instant) Step {
+    var moved: u32 = engine_h2.moved_stream(?session.engine);
+    for (moved != engine_h2.NO_STREAM) {
+        val slot: *Slot = slot_for(session, moved);
+        if (slot != nil) { table.ready[Slot](?session.streams, ?slot.entry); }
+        moved = engine_h2.moved_stream(?session.engine);
+    }
+    table.expire[Slot](?session.streams, clock.to_ns(now));
+    if (!session.engine.header_output_active) { table.unpark[Slot](?session.streams); }
+    var progressed: bool  = false;
+    var turns:      usize = session.streams.waiting;
+    for (turns != 0) {
+        val slot: *Slot = table.take_ready[Slot](?session.streams);
+        if (slot == nil) { brk; }
+        val stepped: Step = take_turn(session, slot, now);
+        if (stepped == STEP_ERROR)    { ret STEP_ERROR; }
+        if (stepped == STEP_PROGRESS) { progressed = true; }
+        turns = turns - 1;
+    }
+    val sent: Step = send_next(session);
+    if (sent == STEP_ERROR)                  { ret STEP_ERROR; }
+    if (sent == STEP_PROGRESS || progressed) { ret STEP_PROGRESS; }
     ret STEP_BLOCKED;
 }
 
@@ -1368,20 +1348,13 @@ fun runnable(session: *Session) bool {
 }
 
 # whether this session holds work it must act on now: what the engine answers
-# (a write, an event, a writable stream or a close), or a parked service whose
-# named wait moved. the worker's debug audit asks it of a connection on no
-# queue (#261)
+# (a write, an event, a writable stream or a close), or a stream that is ready
+# for its turn. the worker's debug audit asks it of a connection on no queue
+# (#261)
 pub fun pending_work(session: *Session) bool {
     if (session == nil || !session.live || !session.engine_started) { ret false; }
-    if (engine_h2.pending_work(?session.engine))                    { ret true; }
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        val slot: *Slot = slot_at(session, i);
-        if (slot != nil && slot.live && slot.exchange_live && slot.service_pending
-            && call.stirred(?slot.active_call)) { ret true; }
-        i = i + 1;
-    }
-    ret false;
+    ret session.streams.waiting != 0 || engine_h2.pending_work(?session.engine)
+        || engine_h2.has_moved(?session.engine);
 }
 
 # whether a release left pending would act on the engine now: the question the
@@ -1394,11 +1367,7 @@ pub fun pending_work(session: *Session) bool {
 # (connection.close_h2), which connection.close_work counts as the channel's work
 pub fun close_work(session: *Session) bool {
     if (session == nil || !session.live || !session.engine_started) { ret false; }
-    var j: usize = 0;
-    for (j < MAX_STREAMS) {
-        if (session.slot_held[j]) { ret false; }
-        j = j + 1;
-    }
+    if (session.streams.count != 0)                                 { ret false; }
     ret close_nudged(?session.engine) && engine_h2.pending_work(?session.engine);
 }
 
@@ -1412,22 +1381,7 @@ fun earlier(found: bool, candidate: u64, output: *u64) bool {
 # connection asks again after every one
 pub fun next_deadline(session: *Session, output: *u64) bool {
     if (session == nil || output == nil || !runnable(session)) { ret false; }
-    var found: bool  = false;
-    var i:     usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.slot_held[i]) {
-            val slot: *Slot = slot_at(session, i);
-            if (slot.live && slot.exchange_live && slot.deadline_ns != 0) {
-                found = earlier(found, slot.deadline_ns, output);
-            }
-            var waited: u64 = 0;
-            if (slot.live && slot.exchange_live && slot.service_pending
-                && call.wait_deadline(?slot.active_call, ?waited)) {
-                found = earlier(found, waited, output);
-            }
-        }
-        i = i + 1;
-    }
+    var found:      bool              = table.next_due[Slot](?session.streams, output);
     val engine_due: deadline.Deadline = engine_h2.next_deadline(?session.engine);
     if (engine_due.active) { found = earlier(found, clock.to_ns(engine_due.at), output); }
     ret found;
@@ -1484,7 +1438,9 @@ pub fun step(session: *Session, now: time.Instant) Step {
             ret STEP_PROGRESS;
         }
     }
-    val taken: Step = apply(session, engine_h2.process(?session.engine, now), now);
+    var taken: Step = apply(session, engine_h2.process(?session.engine, now), now);
+    # what the event readied has its turn before the connection waits
+    if (taken == STEP_BLOCKED && session.streams.waiting != 0) { taken = STEP_PROGRESS; }
     session.last_step = taken;
     ret taken;
 }
@@ -1551,18 +1507,12 @@ pub fun snapshot(session: *Session) Snapshot {
         value.active_streams = 0;
         ret value;
     }
-    value.state        = session.state;
-    value.engine_state = session.engine.state;
-    value.last_event   = session.last_event;
-    value.last_step    = session.last_step;
-    value.requests     = session.requests;
-    var count: usize = 0;
-    var i:     usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.slot_held[i] && slot_at(session, i).live) { count = count + 1; }
-        i = i + 1;
-    }
-    value.active_streams = count;
+    value.state          = session.state;
+    value.engine_state   = session.engine.state;
+    value.last_event     = session.last_event;
+    value.last_step      = session.last_step;
+    value.requests       = session.requests;
+    value.active_streams = session.streams.count;
     ret value;
 }
 
@@ -1917,42 +1867,14 @@ test config_from__stream_bound_and_timeouts {
     # a header list whose names outgrow the lowering scratch is over the list
     # limit too, so the scratch never refuses one HTTP/2 could send (#376)
     if (configured.hpack.max_header_list_bytes > names.NAME_BYTES) { ret 5; }
-    val bounded: engine_h2.Config = config_from(message.limits_default(),
-        MAX_STREAMS + 1, timeouts);
-    if (bounded.max_streams != MAX_STREAMS
-        || bounded.local.max_concurrent_streams != MAX_STREAMS::u32) { ret 2; }
     ret 0;
 }
 
-test response_headers__drops_connection_fields {
-    var slot: Slot;
-    reset_slot(?slot);
-    var storage:    [4]field.Field;
-    val configured: message.Limits = message.limits_default();
-    if (!message.init_response(?slot.response, ?storage[0], 4,
-        ?slot.response_trailers[0], RESPONSE_TRAILER_SLOTS, 1, configured)) {
-        ret 1;
-    }
-    if (message.set_status(?slot.response, status.OK) != message.RESPONSE_OK) {
-        ret 2;
-    }
-    if (message.add_field(?slot.response, field.Field{name: view.view("Server", 6),
-        value: view.view("hedge", 5), sensitive: false}) != field.ADD_OK) { ret 3; }
-    if (message.add_field(?slot.response, field.Field{
-        name:      view.view("connection", 10), value: view.view("close", 5),
-        sensitive: false
-    }) != field.ADD_OK) { ret 4; }
-    var scratch: names.Scratch;
-    var count:   usize = 0;
-    if (!response_headers(?scratch, ?slot, ?count)) { ret 8; }
-    # :status, server. the hop-by-hop field is dropped rather than framed.
-    if (count != 2) { ret 5; }
-    if (slot.header_items[0].name.len != 7
-        || slot.header_items[0].value.len != 3
-        || slot.header_items[0].value.data[0] != '2'::u8) { ret 6; }
-    # HTTP/2 sends the name in lowercase whatever case the service used
-    if (slot.header_items[1].name.len != 6 || slot.header_items[1].name.data[0] != 's') {
-        ret 7;
-    }
+# a set measured from a config the engine refuses would leave the engine's share
+# out of every budget derived from it
+test set_bytes__counts_the_engine {
+    val record: usize = hedge_memory.charged($size_of(Slot));
+    if (set_bytes() < record + STREAM_ENCODED_BYTES + STREAM_STRING_BYTES) { ret 1; }
+    if (connection_bytes(100) <= connection_bytes(INITIAL_STREAMS))        { ret 2; }
     ret 0;
 }

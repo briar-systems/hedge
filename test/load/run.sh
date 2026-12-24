@@ -70,6 +70,13 @@ CAPPED_CLEARTEXT_PORT=19103
 CAPPED_SECURE_PORT=19104
 CAPPED_QUIC_PORT=19105
 ORIGIN_PORT=19106
+GREEDY_CLEARTEXT_PORT=19107
+GREEDY_SECURE_PORT=19108
+GREEDY_QUIC_PORT=19109
+# the streams one connection must be served at once: the default limit over
+# HTTP/2, and over HTTP/3 what mach-quic's stream storage leaves for requests
+GREEDY_H2_STREAMS=100
+GREEDY_H3_STREAMS=10
 # the capped server admits this many connections across every transport
 CAP=48
 CAP_TCP=32
@@ -77,6 +84,8 @@ CAP_TCP=32
 CAPPED_QUIC_RATE=4k
 
 prepare_load
+resolve_go_tool rate || exit 1
+rate="$tool"
 
 # no connection limit, so connection storage grows with the load rather than
 # the run measuring a configured ceiling. the pool defaults to 256 connections'
@@ -246,6 +255,25 @@ fi
 release_holders
 if stop_hedge; then
     report 0 "the capped hedge stops cleanly after the load"
+else
+    failed=$((failed + 1))
+fi
+
+# a client that opens every stream it is offered and reads none of them, under
+# the default limits (#520). each stream must be answered, a second connection
+# must be served while they are held, and every body must complete once read
+echo
+write_config "$work/greedy.toml" "" "$GREEDY_CLEARTEXT_PORT" "$GREEDY_SECURE_PORT" \
+    "$GREEDY_QUIC_PORT"
+start_hedge "$work/greedy.toml"
+"$rate" -mode greedy -protocol h2 -address "127.0.0.1:$GREEDY_SECURE_PORT" -path /body \
+    -body-bytes "$BODY_BYTES" -streams "$GREEDY_H2_STREAMS" -label h2-greedy -server-pid "$hedge_pid"
+report $? "one HTTP/2 connection holds $GREEDY_H2_STREAMS unread responses and its peer is served"
+"$rate" -mode greedy -protocol h3 -address "127.0.0.1:$GREEDY_QUIC_PORT" -path /body \
+    -body-bytes "$BODY_BYTES" -streams "$GREEDY_H3_STREAMS" -label h3-greedy -server-pid "$hedge_pid"
+report $? "one HTTP/3 connection holds $GREEDY_H3_STREAMS unread responses and its peer is served"
+if stop_hedge; then
+    report 0 "the greedily used hedge stops cleanly"
 else
     failed=$((failed + 1))
 fi

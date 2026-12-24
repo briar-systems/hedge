@@ -20,6 +20,11 @@
 // resident set, every -sample, which is what the churn cell reads for flat
 // memory and CPU over a long run.
 //
+// In greedy mode one connection opens every stream the server offers and reads
+// none of the bodies, whose windows are kept far below the body. While they are
+// all held a second connection must be served, and then every body is read and
+// checked. It passes when at least -streams were held at once.
+//
 // Otherwise the load is closed-loop: a worker offers its next operation only
 // when the last one finished, so the rate is what the server sustained, never
 // what was offered. Given the server's pid it reads the server's own CPU time over the
@@ -66,6 +71,10 @@ type options struct {
 	// churn: operations started per second, and how often to print a sample
 	rate   float64
 	sample time.Duration
+	// greedy: the receive windows of a stream and of the connection, or zero
+	// for the client's defaults
+	streamWindow     int
+	connectionWindow int
 }
 
 type tally struct {
@@ -115,8 +124,12 @@ func dialQUIC(ctx context.Context, o *options, protocols []string) (*quic.Conn, 
 	}
 	transport := &quic.Transport{Conn: socket, ConnectionIDLength: 8}
 	conn, err := transport.Dial(ctx, address, tlsConfig(o, protocols), &quic.Config{
-		HandshakeIdleTimeout: o.timeout,
-		MaxIdleTimeout:       30 * time.Second,
+		HandshakeIdleTimeout:           o.timeout,
+		MaxIdleTimeout:                 30 * time.Second,
+		InitialStreamReceiveWindow:     uint64(o.streamWindow),
+		MaxStreamReceiveWindow:         uint64(o.streamWindow),
+		InitialConnectionReceiveWindow: uint64(o.connectionWindow),
+		MaxConnectionReceiveWindow:     uint64(o.connectionWindow),
 	})
 	if err != nil {
 		socket.Close()
@@ -153,6 +166,15 @@ func roundTripper(o *options) (http.RoundTripper, func(), error) {
 			protocols := new(http.Protocols)
 			protocols.SetHTTP2(true)
 			transport.Protocols = protocols
+			if o.streamWindow != 0 {
+				transport.HTTP2 = &http.HTTP2Config{
+					MaxReceiveBufferPerStream:     o.streamWindow,
+					MaxReceiveBufferPerConnection: o.connectionWindow,
+					// a stream past the limit waits, where the default is to
+					// open it on another connection
+					StrictMaxConcurrentRequests: true,
+				}
+			}
 		}
 		return transport, transport.CloseIdleConnections, nil
 	case "h3":
@@ -182,7 +204,8 @@ func scheme(o *options) string {
 	return "https"
 }
 
-func request(ctx context.Context, o *options, rt http.RoundTripper) error {
+// sends the request and returns once the response's headers are in
+func start(ctx context.Context, o *options, rt http.RoundTripper) (*http.Response, error) {
 	authority := o.address
 	if o.network == "unix" {
 		authority = o.serverName
@@ -190,14 +213,23 @@ func request(ctx context.Context, o *options, rt http.RoundTripper) error {
 	url := fmt.Sprintf("%s://%s%s", scheme(o), authority, o.path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Host = o.serverName
 	req.Header.Set("Accept-Encoding", "identity")
-	response, err := rt.RoundTrip(req)
+	return rt.RoundTrip(req)
+}
+
+func request(ctx context.Context, o *options, rt http.RoundTripper) error {
+	response, err := start(ctx, o, rt)
 	if err != nil {
 		return err
 	}
+	return finish(o, response)
+}
+
+// reads the body to its end and checks the response
+func finish(o *options, response *http.Response) error {
 	n, err := io.Copy(io.Discard, response.Body)
 	response.Body.Close()
 	if err != nil {
@@ -385,6 +417,83 @@ loop:
 	return 0
 }
 
+// how long the server may take over the headers of a stream it offered
+const greedyWait = 2 * time.Second
+
+func greedy(o *options) int {
+	greedyOptions := *o
+	greedyOptions.streamWindow = 4096
+	greedyOptions.connectionWindow = 65536
+	rt, closer, err := roundTripper(&greedyOptions)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer closer()
+	before := residentBytes(o)
+	var held []*http.Response
+	for {
+		// the client itself holds back a stream past the server's limit, so
+		// the first that gets no headers is one that was not offered
+		ctx, cancel := context.WithCancel(context.Background())
+		expired := time.AfterFunc(greedyWait, cancel)
+		response, err := start(ctx, &greedyOptions, rt)
+		if err != nil {
+			offered := ctx.Err() == nil
+			cancel()
+			if offered {
+				fmt.Printf("%s: stream %d failed: %v\n", o.label, len(held)+1, err)
+				return 1
+			}
+			break
+		}
+		if !expired.Stop() {
+			break
+		}
+		held = append(held, response)
+	}
+
+	peerOptions := *o
+	peerOptions.path = "/small"
+	peerOptions.bodyBytes = 0
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	defer cancel()
+	peerErr := churnOnce(ctx, &peerOptions)
+	peer := time.Since(started)
+
+	grown := residentBytes(o) - before
+	// all at once, since the unread bodies share the connection's window
+	var read sync.WaitGroup
+	total := &tally{}
+	for _, response := range held {
+		read.Add(1)
+		go func() {
+			defer read.Done()
+			if err := finish(&greedyOptions, response); err != nil {
+				total.fail(err)
+				return
+			}
+			total.ok.Add(1)
+		}()
+	}
+	read.Wait()
+	fmt.Printf("%s: protocol=%s mode=greedy held=%d complete=%d peer=%.1fms server_grew=%dKiB\n",
+		o.label, o.protocol, len(held), total.ok.Load(), float64(peer)/1e6, grown/1024)
+	if peerErr != nil {
+		fmt.Printf("%s: the peer was not served: %v\n", o.label, peerErr)
+		return 1
+	}
+	if message := total.firstErr.Load(); message != nil {
+		fmt.Printf("%s: first error: %s\n", o.label, *message)
+		return 1
+	}
+	if len(held) < o.streams {
+		return 1
+	}
+	return 0
+}
+
 func percentile(sorted []time.Duration, p float64) time.Duration {
 	if len(sorted) == 0 {
 		return 0
@@ -503,9 +612,9 @@ func main() {
 	flag.StringVar(&o.serverName, "server-name", "localhost", "TLS server name and request authority")
 	flag.StringVar(&o.path, "path", "/small", "request path")
 	flag.StringVar(&o.protocol, "protocol", "h1", "h1, tls, h2 or h3")
-	flag.StringVar(&o.mode, "mode", "requests", "requests on held connections, handshakes on fresh ones (tls or h3), connections: a fresh connection per request, closed-loop, or churn: the same at -rate")
+	flag.StringVar(&o.mode, "mode", "requests", "requests on held connections, handshakes on fresh ones (tls or h3), connections: a fresh connection per request, closed-loop, churn: the same at -rate, or greedy: every offered stream of one connection, unread")
 	flag.IntVar(&o.connections, "connections", 64, "connections, or handshakes or churn operations in flight")
-	flag.IntVar(&o.streams, "streams", 1, "requests in flight per HTTP/2 or HTTP/3 connection")
+	flag.IntVar(&o.streams, "streams", 1, "requests in flight per HTTP/2 or HTTP/3 connection, or the fewest greedy must hold")
 	flag.DurationVar(&o.duration, "duration", 10*time.Second, "measured window")
 	flag.DurationVar(&o.warmup, "warmup", 2*time.Second, "load before the window opens")
 	flag.DurationVar(&o.timeout, "timeout", 10*time.Second, "per-connection connect and handshake budget")
@@ -533,7 +642,13 @@ func main() {
 			os.Exit(2)
 		}
 		os.Exit(churn(&o))
+	case "greedy":
+		if o.protocol != "h2" && o.protocol != "h3" {
+			fmt.Fprintln(os.Stderr, "greedy takes h2 or h3")
+			os.Exit(2)
+		}
+		os.Exit(greedy(&o))
 	}
-	fmt.Fprintln(os.Stderr, errors.New("mode is requests, handshakes, connections or churn"))
+	fmt.Fprintln(os.Stderr, errors.New("mode is requests, handshakes, connections, churn or greedy"))
 	os.Exit(2)
 }
