@@ -13,6 +13,9 @@
 
 - A browser that holds an HTTP/3 token from another server under the same name, or from before a restart, connects (#534). hedge never answered it.
 - An HTTP/2 client is told to stop a request body nobody will read once its response has left, with RST_STREAM and NO_ERROR, where it had to send all of it (#551). HTTP/3 already did so.
+- A request whose body is over `max_body_bytes` is answered with 413, whether its length is declared or it grows past the limit (#558). HTTP/1.1 answered 400 or closed without an answer, HTTP/3 reset the request, and HTTP/2 lost the whole connection for a declared length.
+- An HTTP/2 request that cannot be set up is reset on its own (#558). It took the connection and its other requests down, and kept a later shutdown from finishing cleanly.
+- An HTTP/1.1 request answered before its body was sent is no longer logged as failed (#558). 0.26.0 logged "field collection changed outside its configured bounds" for each.
 
 ## [0.26.0] - 2026-12-24
 

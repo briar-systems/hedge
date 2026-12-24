@@ -343,6 +343,35 @@ for version in http2 http3-only; do
             | awk '{ print $1, ($2 < 8000000 ? "stopped" : "sent " $2) }')"
 done
 
+check "a request refused before its body came is no error" 0 \
+    "$(grep -c 'field collection changed' "$work/server.log")"
+
+# past `max_body_bytes`, which is 16 MiB by default
+head -c 20000000 /dev/zero > "$work/upload.over"
+for version in http1.1 http2 http3-only; do
+    # a client may see its connection close as it sends the rest
+    check "$version answers a body declared over the limit" 413 \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem -H 'Expect:' \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+            --data-binary @"$work/upload.over" https://api.example.com:9443/hello 2>/dev/null)"
+    check "$version answers a body that grows over the limit" 413 \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem -H 'Expect:' \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+            -X POST -T - https://api.example.com:9443/public/echo \
+            < "$work/upload.over" 2>/dev/null)"
+done
+# TRACE carries no body, so no exchange can be made of this request
+for version in http2 http3-only; do
+    check "$version resets a request it cannot set up and keeps the connection" "1 000 200" \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+            -w '%{num_connects} %{http_code}\n' -X TRACE -d abc https://api.example.com:9443/hello \
+            --next -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+            -w '%{num_connects} %{http_code}\n' https://api.example.com:9443/hello 2>/dev/null \
+            | awk '{ opened += $1; codes = codes " " $2 } END { print opened codes }')"
+done
+
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
     --resolve api.example.com:9443:127.0.0.1 -o "$work/h2-large" \
     https://api.example.com:9443/files/large.txt >/dev/null 2>&1
