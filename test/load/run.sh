@@ -73,10 +73,9 @@ ORIGIN_PORT=19106
 GREEDY_CLEARTEXT_PORT=19107
 GREEDY_SECURE_PORT=19108
 GREEDY_QUIC_PORT=19109
-# the streams one connection must be served at once: the default limit over
-# HTTP/2, and over HTTP/3 what mach-quic's stream storage leaves for requests
+# the streams one connection must be served at once, the default limit
 GREEDY_H2_STREAMS=100
-GREEDY_H3_STREAMS=10
+GREEDY_H3_STREAMS=100
 # the capped server admits this many connections across every transport
 CAP=48
 CAP_TCP=32
