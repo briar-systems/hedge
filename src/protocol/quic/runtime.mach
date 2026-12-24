@@ -216,7 +216,9 @@ pub rec RuntimeConfig {
     # nil holds them alone, sized from the pump configuration
     handshakes:      *process_admission.Shared;
     handshake_slots: *allowance.Pool;
-    worker:          usize;
+    # the part of them an address nothing has proved may hold
+    unproven: *process_admission.Shared;
+    worker:   usize;
     # where a datagram for another worker's connection is handed to it, or nil
     # when this worker serves QUIC alone
     steering: *steering.Board;
@@ -235,6 +237,18 @@ val RELEASE_RETRY_NS: u64 = 10000000;
 # session after it takes to read the peer's first streams. a connection reserves
 # less, so the difference is looked for when its handshake starts
 val HANDSHAKE_BYTES: usize = 65536;
+
+# a client whose address nothing proves is served without a Retry, which saves
+# it a round trip, while such handshakes hold no more than one part in this many
+# of max_handshakes. whoever forges addresses can fill that part and no more
+val UNPROVEN_PART: usize = 4;
+# and one address holds no more than one part in this many of that
+val UNPROVEN_PEER_PART: usize = 8;
+# how long a worker that ran short asks every client for proof. a hello can
+# take two datagrams, and were the first answered with a Retry and the second
+# served, the second would hold a handshake nobody finishes. a client sends its
+# hello again after a second at the soonest
+val PROOF_HOLD_NS: u64 = 1000000000;
 
 pub rec PumpConfig {
     admission_generation: u64;
@@ -336,6 +350,15 @@ pub rec PendingConfig {
     memory_wait_ns:       u64;
 }
 
+# what one handshake takes of the runtime's bounds, from its Initial until it is
+# done. a lease of generation zero is not held
+rec HandshakeHolds {
+    # its address's share of the handshakes admitted
+    share: process_admission.Lease;
+    # its place among the clients that have proved no address
+    unproven: process_admission.Lease;
+}
+
 pub rec PendingInitial {
     next_live: usize;
     prev_live: usize;
@@ -381,9 +404,8 @@ pub rec PendingInitial {
     deferred_next: usize;
     deferred_prev: usize;
     # counted once, the first time a handshake slot was not there for it
-    counted_deferred:     bool;
-    handshake_lease:      process_admission.Lease;
-    handshake_lease_live: bool;
+    counted_deferred: bool;
+    holds:            HandshakeHolds;
     # the client's later datagrams, routed here by the connection ID it was
     # given, held in order for the connection it becomes
     generation: u64;
@@ -469,9 +491,8 @@ pub rec Connection {
     superseded: bool;
     # the handshake record this connection holds, or NO_HANDSHAKE
     handshake: usize;
-    # the peer's share of the handshake bound, held with the record
-    handshake_lease:      process_admission.Lease;
-    handshake_lease_live: bool;
+    # what the handshake takes of the runtime's bounds, held with the record
+    holds: HandshakeHolds;
     # when the handshake was promoted and when it must be done by, so a
     # completion samples the wall time a handshake takes and an early end
     # past the deadline is counted as an expiry
@@ -685,6 +706,11 @@ pub rec Runtime {
     max_handshakes:       usize;
     handshakes:           process_admission.Manager;
     handshakes_in_flight: usize;
+    # the handshakes among them whose client answered no Retry and brought no
+    # token
+    unproven: process_admission.Manager;
+    # until when every client is asked for proof
+    proof_until_ns: u64;
     # this worker's allowance of the process's handshakes in flight, from the
     # shared pool or from `own_slots` when the runtime holds the cap alone
     handshake_slots: allowance.Share;
@@ -878,8 +904,7 @@ fun reset_connection(value: *Connection) {
     value.h3_deadline_ns        = 0;
     value.memory_deadline_ns    = 0;
     value.handshake             = NO_HANDSHAKE;
-    value.handshake_lease       = process_admission.no_lease();
-    value.handshake_lease_live  = false;
+    value.holds                 = no_holds();
     value.handshake_started_ns  = 0;
     value.handshake_deadline_ns = 0;
     holding.reset(?value.held);
@@ -921,24 +946,23 @@ fun reset_connection(value: *Connection) {
 # the rest, and link_pending_live sets the live links
 fun reset_pending_initial(runtime: *Runtime, index: usize) {
     val pending: *PendingInitial = pending_at(runtime, index);
-    pending.live                 = false;
-    pending.next_live            = NO_CONNECTION;
-    pending.prev_live            = NO_CONNECTION;
-    pending.timer                = wheel.no_handle();
-    pending.timer_live           = false;
-    pending.ready                = false;
-    pending.ready_next           = NO_CONNECTION;
-    pending.ready_prev           = NO_CONNECTION;
-    pending.arrival_ns           = 0;
-    pending.deferred             = false;
-    pending.deferred_next        = NO_CONNECTION;
-    pending.deferred_prev        = NO_CONNECTION;
-    pending.counted_deferred     = false;
-    pending.handshake_lease      = process_admission.no_lease();
-    pending.handshake_lease_live = false;
-    pending.generation           = 0;
-    pending.route_live           = false;
-    pending.acceptance_live      = false;
+    pending.live             = false;
+    pending.next_live        = NO_CONNECTION;
+    pending.prev_live        = NO_CONNECTION;
+    pending.timer            = wheel.no_handle();
+    pending.timer_live       = false;
+    pending.ready            = false;
+    pending.ready_next       = NO_CONNECTION;
+    pending.ready_prev       = NO_CONNECTION;
+    pending.arrival_ns       = 0;
+    pending.deferred         = false;
+    pending.deferred_next    = NO_CONNECTION;
+    pending.deferred_prev    = NO_CONNECTION;
+    pending.counted_deferred = false;
+    pending.holds            = no_holds();
+    pending.generation       = 0;
+    pending.route_live       = false;
+    pending.acceptance_live  = false;
     holding.reset(?pending.held);
 }
 
@@ -997,13 +1021,8 @@ fun release_handshake(controls: *ControlView, runtime: *Runtime, index: usize,
     }
     value.handshake_started_ns  = 0;
     value.handshake_deadline_ns = 0;
-    if (value.handshake_lease_live) {
-        if (!process_admission.release(?runtime.handshakes, value.handshake_lease)) {
-            connection_failed(runtime);
-        }
-        value.handshake_lease_live = false;
-        value.handshake_lease      = process_admission.no_lease();
-    }
+    if (!release_holds(runtime, ?value.holds)) { connection_failed(runtime); }
+    value.holds = no_holds();
     ret true;
 }
 
@@ -1012,6 +1031,53 @@ fun release_handshake(controls: *ControlView, runtime: *Runtime, index: usize,
 fun leave_slots(runtime: *Runtime) bool {
     allowance.leave(?runtime.handshake_slots);
     ret true;
+}
+
+# the handshakes that unproven addresses may hold together, out of a bound of
+# `max_handshakes`
+pub fun unproven_cap(max_handshakes: usize) usize {
+    if (max_handshakes < UNPROVEN_PART) { ret 1; }
+    ret max_handshakes / UNPROVEN_PART;
+}
+
+# how many of those one address may hold
+pub fun unproven_per_peer(max_handshakes: usize) usize {
+    val cap: usize = unproven_cap(max_handshakes);
+    if (cap < UNPROVEN_PEER_PART) { ret 1; }
+    ret cap / UNPROVEN_PEER_PART;
+}
+
+fun no_holds() HandshakeHolds {
+    ret HandshakeHolds{share: process_admission.no_lease(),
+        unproven: process_admission.no_lease()};
+}
+
+# give back what a handshake holds. false when a lease was refused, which is
+# then still held
+fun release_holds(runtime: *Runtime, holds: *HandshakeHolds) bool {
+    if (holds.share.generation != 0
+        && process_admission.release(?runtime.handshakes, holds.share)) {
+        holds.share = process_admission.no_lease();
+    }
+    if (holds.unproven.generation != 0
+        && process_admission.release(?runtime.unproven, holds.unproven)) {
+        holds.unproven = process_admission.no_lease();
+    }
+    ret holds.share.generation == 0 && holds.unproven.generation == 0;
+}
+
+# take room for a client that has proved no address, or say that it must prove
+# it first. a server short of anything asks for proof, so that what is left goes
+# to clients that are there, and goes on asking for PROOF_HOLD_NS
+fun admit_unproven(runtime: *Runtime, pump: *Pump, peer: *ip.Endpoint,
+    now_ns: u64, holds: *HandshakeHolds) bool {
+    if (pump.config.require_retry || runtime.max_handshakes < UNPROVEN_PART
+        || now_ns < runtime.proof_until_ns) { ret false; }
+    if (handshake_room(runtime) && within_limits(runtime, pump)
+        && memory.room(runtime.memory, pump.config.memory_budgets.reserve)
+        && process_admission.acquire(?runtime.unproven, peer, ?holds.unproven)) { ret true; }
+    runtime.proof_until_ns = saturated_add(now_ns, PROOF_HOLD_NS);
+    ret false;
 }
 
 fun handshake_room(runtime: *Runtime) bool {
@@ -1386,6 +1452,13 @@ pub fun make(controls: *ControlView, runtime: *Runtime, config: RuntimeConfig) b
     }
     or (!process_admission.make(?runtime.handshakes, config.backing,
         opt[usize].none{}, opt[usize].none{})) { ret false; }
+    if (config.unproven != nil) {
+        if (!process_admission.join(?runtime.unproven, config.backing,
+            config.unproven, config.worker)) { ret false; }
+    }
+    or (!process_admission.make(?runtime.unproven, config.backing,
+        opt[usize].some{unproven_cap(schema.DEFAULT_MAX_HANDSHAKES)},
+        opt[usize].some{unproven_per_peer(schema.DEFAULT_MAX_HANDSHAKES)})) { ret false; }
     runtime.owns_slots = config.handshake_slots == nil;
     if (runtime.owns_slots) {
         allowance.make_pool(?runtime.own_slots,
@@ -1934,6 +2007,9 @@ fun apply_pump_config(runtime: *Runtime, pump: *Pump, config: *PumpConfig) {
         allowance.retune(?runtime.own_slots, config.max_handshakes);
         process_admission.retune(?runtime.handshakes, opt[usize].none{},
             config.max_handshakes_per_peer);
+        process_admission.retune(?runtime.unproven,
+            opt[usize].some{unproven_cap(config.max_handshakes)},
+            opt[usize].some{unproven_per_peer(config.max_handshakes)});
     }
     pump.config                   = @config;
     pump.tls_policy               = config.tls_policy;
@@ -3039,8 +3115,7 @@ fun enqueue_initial(controls: *ControlView, runtime: *Runtime, pump_index: usize
     bank_index: usize, acceptance: quic_listener.Acceptance,
     key: routing.Key, received: *net_types.Packet, config_snapshot: PumpConfig,
     named_charge: *budget.Charge, lease: process_admission.Lease,
-    deferred: bool, handshake_lease: process_admission.Lease,
-    arrival_ns: u64) bool {
+    deferred: bool, holds: *HandshakeHolds, arrival_ns: u64) bool {
     val pump: *Pump = pump_at(controls, pump_index);
     if (pump == nil) { ret false; }
     val index: usize = free_pending_initial(runtime);
@@ -3069,9 +3144,9 @@ fun enqueue_initial(controls: *ControlView, runtime: *Runtime, pump_index: usize
     pending.cleanup_only       = false;
     pending.superseded         = false;
     pending.live               = true;
+    pending.holds              = @holds;
+    @holds                     = no_holds();
     if (deferred) {
-        pending.handshake_lease      = handshake_lease;
-        pending.handshake_lease_live = true;
         link_deferred(runtime, index);
         if (!handshake_room(runtime) || runtime.deferred_count > 1) {
             hold_deferred(runtime, pending);
@@ -3160,8 +3235,7 @@ fun take_pending_initial(controls: *ControlView, runtime: *Runtime, index: usize
     pending.lease_live                 = false;
     pending.cleanup_only               = false;
     pending.length                     = 0;
-    pending.handshake_lease            = process_admission.no_lease();
-    pending.handshake_lease_live       = false;
+    pending.holds                      = no_holds();
     pending.counted_deferred           = false;
     unpublish_pending_route(runtime, index);
     holding.release(?runtime.held, ?pending.held);
@@ -3204,12 +3278,9 @@ fun release_pending_initial(controls: *ControlView, runtime: *Runtime, index: us
     if (pending.lease_live && runtime.admission != nil
         && process_admission.release(runtime.admission,
         pending.lease)) { pending.lease_live = false; }
-    if (pending.handshake_lease_live
-        && process_admission.release(?runtime.handshakes,
-        pending.handshake_lease)) { pending.handshake_lease_live = false; }
-    val success: bool = !pending.budget_charge_live
+    val success: bool = release_holds(runtime, ?pending.holds) && !pending.budget_charge_live
         && !pending.q_charge_live && !pending.acceptance_live
-        && !pending.lease_live && !pending.handshake_lease_live;
+        && !pending.lease_live;
     if (!success) { ret false; }
     take_pending_initial(controls, runtime, index);
     if (bank.retiring && bank.active_connections == 0
@@ -3281,13 +3352,12 @@ fun transfer_pending_ownership(pending: *PendingInitial,
     value.charge      = accepted.charge;
     value.charge_live = true;
     budget.relocate(pending.config.budgets, ?value.budget_charge, ?pending.budget_charge);
-    value.budget_charge_live     = pending.budget_charge_live;
-    value.handshake_lease        = pending.handshake_lease;
-    value.handshake_lease_live   = pending.handshake_lease_live;
-    pending.lease_live           = false;
-    pending.q_charge_live        = false;
-    pending.budget_charge_live   = false;
-    pending.handshake_lease_live = false;
+    value.budget_charge_live   = pending.budget_charge_live;
+    value.holds                = pending.holds;
+    pending.lease_live         = false;
+    pending.q_charge_live      = false;
+    pending.budget_charge_live = false;
+    pending.holds              = no_holds();
     ret true;
 }
 
@@ -3442,6 +3512,14 @@ fun handle_unknown(controls: *ControlView, runtime: *Runtime, pump_index: usize,
     request.output                   = ?pump.storage.preflight_output[0];
     request.output_capacity          = assembly.MAX_UDP_PAYLOAD;
     if (!retry_identity(pump, ?request)) { ret FAILED; }
+
+    # held until an Initial takes it along, whichever way this one goes
+    var holds: HandshakeHolds = no_holds();
+    fin {
+        if (!release_holds(runtime, ?holds)) { connection_failed(runtime); }
+    }
+    request.require_retry = !admit_unproven(runtime, pump, ?received.peer,
+        now_ns, ?holds);
     val result: quic_listener.Result =
         quic_listener.preflight(?bank.listener, ?request);
     if (result.action == quic_listener.ACTION_RETRY
@@ -3458,7 +3536,8 @@ fun handle_unknown(controls: *ControlView, runtime: *Runtime, pump_index: usize,
         }
         ret BLOCKED;
     }
-    if (result.action != quic_listener.ACTION_ACCEPT) { ret FAILED; }
+    if (result.action != quic_listener.ACTION_ACCEPT)             { ret FAILED; }
+    if (result.peer_validated && !release_holds(runtime, ?holds)) { ret FAILED; }
     if (!within_limits(runtime, pump)) {
         refuse_initial(controls, runtime, pump_index, bank_index, received, now_ns);
         if (!cancel_acceptance(bank, result.acceptance)) { ret FAILED; }
@@ -3488,7 +3567,6 @@ fun handle_unknown(controls: *ControlView, runtime: *Runtime, pump_index: usize,
         ret abandon_admission(controls, runtime, pump_index, bank_index,
             result.acceptance, ?named_charge, lease);
     }
-    var handshake_lease: process_admission.Lease = process_admission.no_lease();
     if (outcome == budget.ADMITTED) {
         # the ceiling: an Initial the queue ahead of it would carry past its
         # own deadline is turned away now rather than promoted with no time
@@ -3496,7 +3574,7 @@ fun handle_unknown(controls: *ControlView, runtime: *Runtime, pump_index: usize,
         if (!deadline_allows(runtime, arrival_ns, pump.config.handshake_timeout_ns,
             now_ns, runtime.deferred_count)
             || !process_admission.acquire(?runtime.handshakes, ?received.peer,
-            ?handshake_lease)) {
+            ?holds.share)) {
             refuse_initial(controls, runtime, pump_index, bank_index, received, now_ns);
             ret abandon_admission(controls, runtime, pump_index, bank_index,
                 result.acceptance, ?named_charge, lease);
@@ -3504,21 +3582,12 @@ fun handle_unknown(controls: *ControlView, runtime: *Runtime, pump_index: usize,
     }
     if (!enqueue_initial(controls, runtime, pump_index, bank_index,
         result.acceptance, key, received, pump.config, ?named_charge, lease,
-        outcome == budget.ADMITTED, handshake_lease, arrival_ns)) {
-        release_handshake_lease(runtime, ?handshake_lease);
+        outcome == budget.ADMITTED, ?holds, arrival_ns)) {
         if (abandon_admission(controls, runtime, pump_index, bank_index,
             result.acceptance, ?named_charge, lease) != OK) { ret FAILED; }
         ret BLOCKED;
     }
     ret OK;
-}
-
-fun release_handshake_lease(runtime: *Runtime, lease: *process_admission.Lease) {
-    if (lease.generation == 0) { ret; }
-    if (!process_admission.release(?runtime.handshakes, @lease)) {
-        connection_failed(runtime);
-    }
-    @lease = process_admission.no_lease();
 }
 
 # an acceptance that goes no further: its budget charge, process lease and
@@ -4397,11 +4466,10 @@ fun defer_admitted(controls: *ControlView, runtime: *Runtime, index: usize,
     if (!deadline_allows(runtime, pending.arrival_ns,
         pending.config.handshake_timeout_ns, now_ns, runtime.deferred_count)
         || !process_admission.acquire(?runtime.handshakes, ?pending.peer,
-        ?pending.handshake_lease)) {
+        ?pending.holds.share)) {
         refuse_pending(controls, runtime, pending, now_ns);
         ret false;
     }
-    pending.handshake_lease_live = true;
     link_deferred(runtime, index);
     arm_deferred(runtime, pending);
     if (!handshake_room(runtime) || runtime.deferred_count > 1) {
@@ -5130,6 +5198,8 @@ pub fun release(controls: *ControlView, runtime: *Runtime) Status {
         || !h3_session.destroy_pool(?runtime.sessions)
         || (runtime.handshakes.initialized
         && !process_admission.destroy(?runtime.handshakes))
+        || (runtime.unproven.initialized
+        && !process_admission.destroy(?runtime.unproven))
         || !leave_slots(runtime)
         || !holding.destroy(?runtime.held)
         || !sends_api.destroy[sends_api.Batch, CompletionContext](?runtime.batches)) {
@@ -7354,6 +7424,61 @@ test arrivals__eviction_by_class {
         || arrival_queue.at(?pump.arrivals, pump.arrivals.heads[arrival_queue.TOKEN]).data[0] != 5) { ret 9; }
     if (arrivals_dropped_total(?runtime) != 6)  { ret 10; }
     if (!arrival_queue.destroy(?pump.arrivals)) { ret 92; }
+    ret 0;
+}
+
+# the clients served on their word alone are bounded together and by address,
+# and once one is asked for proof every other is, until the hold is over
+test admit_unproven__bounded_and_held {
+    var fixture:      TestControls;
+    val controls:     *ControlView = test_controls(?fixture);
+    var runtime:      Runtime;
+    var pump_storage: PumpStorage;
+    var manager:      process_admission.Manager;
+    if (!process_admission.make(?manager, test_allocator(), opt[usize].none{},
+        opt[usize].none{}) || !test_make(?fixture, ?runtime, test_allocator())) { ret 90; }
+    runtime.admission = ?manager;
+    var protocol_bytes: [2]u8 = "h3";
+    var protocols:      [1]tls_config.ProtocolName;
+    var policy:         hedge_tls.Policy;
+    test_policy(?policy, ?protocols[0], ?protocol_bytes[0]);
+    var chosen: plan.Plan;
+    chosen.generation = 1;
+    chosen.sealed     = true;
+    var budgets: budget.Set;
+    var config:  PumpConfig = test_pump_config(41, ?policy, ?chosen, ?budgets);
+    config.connection_limit = opt[usize].none{};
+    # two in all, and one from an address
+    config.max_handshakes = 8;
+    val pump: *Pump = pump_at(controls, 0);
+    if (!test_prepare_pump(?runtime, pump, ?pump_storage, 1, ?config)) { ret 91; }
+
+    var near:  ip.Endpoint = ip.endpoint(192, 0, 2, 1, 5000);
+    var far:   ip.Endpoint = ip.endpoint(192, 0, 2, 2, 5000);
+    var third: ip.Endpoint = ip.endpoint(192, 0, 2, 3, 5000);
+    var holds: [4]HandshakeHolds;
+    if (!admit_unproven(?runtime, pump, ?near, 1, ?holds[0])) { ret 1; }
+    if (admit_unproven(?runtime, pump, ?near, 2, ?holds[1]))  { ret 2; }
+    if (admit_unproven(?runtime, pump, ?far, 3, ?holds[1]))   { ret 3; }
+    val after: u64 = 2 + PROOF_HOLD_NS;
+    if (!admit_unproven(?runtime, pump, ?far, after, ?holds[1]))  { ret 4; }
+    if (admit_unproven(?runtime, pump, ?third, after, ?holds[2])) { ret 5; }
+    if (process_admission.in_use(?runtime.unproven) != 2)         { ret 6; }
+
+    # what one gives back another may have
+    if (!release_holds(?runtime, ?holds[0])) { ret 7; }
+    val later: u64 = after + PROOF_HOLD_NS;
+    if (!admit_unproven(?runtime, pump, ?third, later, ?holds[2])) { ret 8; }
+
+    # a server out of handshake slots, or told to, asks everyone
+    if (!release_holds(?runtime, ?holds[1]) || !release_holds(?runtime, ?holds[2])) { ret 9; }
+    runtime.handshakes_in_flight = 8;
+    if (admit_unproven(?runtime, pump, ?near, later, ?holds[3])) { ret 10; }
+    runtime.handshakes_in_flight = 0;
+    runtime.proof_until_ns       = 0;
+    pump.config.require_retry    = true;
+    if (admit_unproven(?runtime, pump, ?near, later, ?holds[3])
+        || process_admission.in_use(?runtime.unproven) != 0) { ret 11; }
     ret 0;
 }
 

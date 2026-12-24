@@ -16,8 +16,10 @@ fi
 binary="${HEDGE_BINARY:-out/linux-x86_64/release/bin/hedge}"
 rtt_ms="${LOAD_DELAY_RTT_MS:-50}"
 runs="${LOAD_DELAY_RUNS:-10}"
+# one round trip, and what the crypto takes
+handshake_trips="${LOAD_DELAY_HANDSHAKE_TRIPS:-1.7}"
 # the most round trips a transfer may take from the first byte of the dial. the
-# handshake and the request take three of them
+# handshake and the request take two of them
 download_trips="${LOAD_DELAY_DOWNLOAD_TRIPS:-12}"
 upload_trips="${LOAD_DELAY_UPLOAD_TRIPS:-26}"
 
@@ -97,6 +99,12 @@ slowest_trips() {
 within_trips() {
     awk -v trips="$1" -v most="$2" 'BEGIN { exit !(trips != "lost" && trips + 0 <= most) }'
 }
+
+# the server's flight answers the client's first, with no Retry between (#534)
+trips="$(slowest_trips body time_appconnect)"
+echo "handshake: slowest of $runs took $trips round trips"
+within_trips "$trips" "$handshake_trips"
+report $? "a client finishes its handshake within $handshake_trips round trips"
 
 trips="$(slowest_trips body time_total)"
 echo "download: slowest of $runs took $trips round trips"

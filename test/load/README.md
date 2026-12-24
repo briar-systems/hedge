@@ -70,6 +70,7 @@ LOAD_CHURN_SECONDS=60 LOAD_CHURN_SAMPLE=5 LOAD_CHURN_CPU_TOLERANCE=50 test/load/
 LOAD_RATE_DURATION=5 LOAD_RATE_WARMUP=1 test/load/rate.sh
 LOAD_HANDOFF_WORKERS="1 4" LOAD_HANDOFF_DURATION=5 LOAD_HANDOFF_WARMUP=1 test/load/handoff.sh
 test/load/migrate.sh
+test/load/forged.sh
 test/load/delay.sh
 ```
 
@@ -618,6 +619,20 @@ handed over, from hedge's counters: 21 to 28% of the run's datagrams on the
 5800X3D, handshakes and first requests included. The lane binds ports 19170 to
 19173.
 
+## The forged lane
+
+```sh
+./test/load/forged.sh
+```
+
+`forged.sh` dials `LOAD_FORGED_RATE` QUIC handshakes a second (500) from
+loopback addresses that read nothing, which is all a server sees of a sender
+that forges its address. hedge serves new clients without a Retry while it can
+afford to (#534). The lane passes when the forged handshakes hold no more than
+their part of `max_handshakes`, and `LOAD_FORGED_CLIENTS` real clients (3000)
+are all served beside them at no less than half the rate they get alone. It
+binds ports 19190 to 19193.
+
 ## The delay lane
 
 ```sh
@@ -626,7 +641,8 @@ handed over, from hedge's counters: 21 to 28% of the run's datagrams on the
 
 `delay.sh` moves 1 MiB each way over HTTP/3 across a link with a 50 ms round
 trip, ten times each, and fails when the slowest took more round trips than a
-sender that fills its congestion window needs (#527). Every other lane runs
+sender that fills its congestion window needs (#527), or when a handshake took
+more than one (#534). Every other lane runs
 without a delay, where a server that sends one buffer for each acknowledgment
 looks fast. Before mach-quic 0.32.0 both directions took 13 s. They now take
 0.5 s and 1.1 s. The lane delays the loopback of a network namespace of its own,

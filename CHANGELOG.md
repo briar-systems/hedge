@@ -5,7 +5,12 @@
 ### Changed
 
 - A static file of 64 KiB or more is sent by the kernel over cleartext HTTP/1.1, without a copy through hedge (#521). A 1 MiB response takes about 195 microseconds of CPU where it took 730 with 64 connections, and 1,300 with 256. TLS, HTTP/2 and HTTP/3 responses are as before.
-- `mach-http` moves to `^0.29.3`.
+- A new HTTP/3 client is served without a Retry while the server can afford it, so its handshake takes one round trip where it took two (#534). Clients that proved no address hold at most a quarter of `max_handshakes`, and past that, or short of memory or connections, hedge sends Retries as before. `retry = "always"` on a listener sends one to every client.
+- `mach-http` moves to `^0.29.3` and `mach-quic` to `^0.32.2`.
+
+### Fixed
+
+- A browser that holds an HTTP/3 token from another server under the same name, or from before a restart, connects (#534). hedge never answered it.
 
 ## [0.26.0] - 2026-12-24
 
