@@ -403,13 +403,13 @@ a budget, and borrows against it as it needs memory.
 
 - `server.limits.memory_bytes` is the pool's total budget, for each worker's
   pool. It defaults to `max_connections` connections' shares, or 256 shares
-  (about 224 MiB) when `max_connections` is not set, and to no fewer than 16. A
+  (about 238 MiB) when `max_connections` is not set, and to no fewer than 16. A
   share is about 0.9 MiB
   with the default limits: what a connection's fixed lanes need and ten requests
   of the protocol that needs most for one.
 - `server.limits.connection_memory_bytes` is the most one connection may hold on
   any protocol, QUIC's own buffers included, and sets the share as well. Without
-  it a connection may hold a 16th of `memory_bytes` (about 14 MiB by default),
+  it a connection may hold a 16th of `memory_bytes` (about 15 MiB by default),
   and at least 2 MiB as far as `memory_bytes` goes. Few connections use even their
   share, and the 16th bounds what a client that takes all it is offered keeps from
   the others.
@@ -426,10 +426,12 @@ about 42 requests over HTTP/2 and 10 over HTTP/3. Set `memory_bytes` to offer mo
 
 A connection's budget is split into lanes:
 
-- the TLS lane gets 64 KiB, for record and handshake buffers.
+- the TLS lane gets 120 KiB, for record and handshake buffers: up to four records
+  written at once, and one read. On a QUIC connection it gets 65 KiB, for the
+  handshake alone.
 - the I/O lane gets 96 KiB, for the read and write buffers of whichever protocol
   engine runs, and more when the HTTP/2 streams offered need it for their
-  records (179 KiB at 100). An idle HTTP/3 connection holds about 4 KiB of it. The buffers for
+  records (226 KiB at 100). An idle HTTP/3 connection holds about 4 KiB of it. The buffers for
   the client's control and QPACK streams, and the QPACK table, are held only while
   there is something in them.
 - the request lane gets the rest, for per-request memory such as a parsed HTTP/1

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A response over TLS goes out in full records, up to four in one write, and an HTTP/2 connection sends the frames of every ready response together (#526). A 1 MiB response over HTTP/2 takes 16 writes where it took 135. With `mach-crypto` 0.31.1, which seals AES-GCM in wide groups, HTTP/2 takes 1.4 ms of CPU for 1 MiB where it took 4.3, and 88 microseconds for 1 KiB where it took 142. HTTP/1.1 over TLS takes 1.5 ms for 1 MiB where it took 2.8.
+- A connection that is sending a large response over TLS holds up to about 100 KiB more memory until the client takes it, inside the same limits (#526). One that finds no room for the larger buffers sends a record at a time. The default `memory_bytes` is about 238 MiB for each worker, from 224 MiB.
+- `mach-std` moves to `^11.6.0`, `mach-crypto` to `^0.31.1`, `mach-http` to `^0.29.2` and `mach-tls` to `^0.20.2`.
+
 ### Fixed
 
 - A client that sends `Expect: 100-continue` is told to go on when a handler first waits for the body, on HTTP/1.1, HTTP/2 and HTTP/3 (#540). hedge never answered it, so such a client waited out its own timer first, which is a second for curl. A handler that answers without reading refuses the body, so the client never sends it, and an HTTP/1.1 connection then closes. The proxy answers the expectation itself and no longer passes it upstream.
