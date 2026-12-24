@@ -318,6 +318,32 @@ else
     check "TLS http/1.1 large response is byte-identical" ok differs
 fi
 
+# four slow downloads on one connection, the second given up half way. the rest
+# must complete, each on the connection the first one made
+cancel_one() {
+    local args=() i
+    for i in 1 2 3 4; do
+        [ "$i" = 1 ] || args+=(--next)
+        args+=(-sS "--$1" --cacert "$fixtures/root.pem" --limit-rate 100k
+            --resolve api.example.com:9443:127.0.0.1 -o "$work/cancel-$i"
+            -w '%{num_connects} %{exitcode}\n')
+        [ "$i" = 2 ] && args+=(--max-time 1)
+        args+=(https://api.example.com:9443/files/large.txt)
+    done
+    rm -f "$work"/cancel-?
+    timeout 30 curl --parallel "${args[@]}" 2>/dev/null \
+        | awk '{ connects += $1; $2 == 28 ? cancelled++ : $2 ? lost++ : served++ }
+            END { printf "%d/%d/%d/%d", connects, served, cancelled, lost }'
+    for i in 1 3 4; do
+        cmp -s "$large" "$work/cancel-$i" || printf " %s differs" "$i"
+    done
+}
+
+for version in http2 http3-only; do
+    check "$version finishes the downloads beside a cancelled one" 1/3/1/0 \
+        "$(cancel_one $version)"
+done
+
 # six requests over one connection, two of them large
 codes="$(timeout 60 curl -sS --http2 --cacert $fixtures/root.pem \
     --resolve api.example.com:9443:127.0.0.1 \

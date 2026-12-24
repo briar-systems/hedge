@@ -12,8 +12,9 @@
 - `server.limits.max_concurrent_streams` is 100 by default and may be up to 1024, where 8 was both the default and the most (#520). HTTP/2 and HTTP/3 connections are offered 100 requests at once, as far as their memory goes. A request's memory is borrowed only while it lives, so an idle HTTP/3 connection takes about 20 KiB less.
 - **Breaking:** what one connection may hold no longer follows `max_concurrent_streams` (#520). `memory_bytes` counts on a share for each connection, about 0.9 MiB, and a connection may hold a 16th of `memory_bytes` by default. The default `memory_bytes` is about 224 MiB for each worker, from 239 MiB. `connection_memory_bytes` sets both numbers, as before.
 - **Breaking:** `connection_memory_bytes` is all that a connection may hold on every protocol (#527). A QUIC connection's send and receive buffers came on top of it before. They are sized from it now, and a value below 832 KiB is refused when a listener serves QUIC.
-- `mach-quic` moves to 0.32.0, which keeps as much data in flight as the path takes (#527). A 1 MiB download over HTTP/3 with 50 ms of round trip takes 0.5 s and an upload 1.1 s, where both took 13 s. One connection sends large responses about 1.6 times as fast.
+- `mach-quic` moves to 0.32.1, which keeps as much data in flight as the path takes (#527). A 1 MiB download over HTTP/3 with 50 ms of round trip takes 0.5 s and an upload 1.1 s, where both took 13 s. One connection sends large responses about 1.6 times as fast.
 - A client that opened several HTTP/3 connections for want of requests on each opens one now (#527). One worker serves a connection, so many large downloads by one such client at once share a core where they had several (#545).
+- **Breaking:** `mach-http` moves to `^0.29.0`, `mach-quic` to `^0.32.1` and `mach-acme` to `^0.19.0`. hedge's public types carry types of these.
 - A turn of an HTTP/2 or HTTP/3 connection visits the requests with something to do and not every open one (#520). HTTP/3 costs about a fifth less CPU a request with 64 in flight.
 - **Breaking:** a QUIC connection hedge has no memory for is refused with CONNECTION_REFUSED at once (#529). It waited for memory before, and at the limit most clients timed out. `hedge_quic_connection_memory_waits_total` is gone, and `hedge_connections_refused_memory_total` now counts QUIC connections as well as TCP. `telemetry.metric_series` may be 52 again.
 - An open connection that finds no memory with no request in flight is closed at once, where it waited up to `server.timeouts.header_ms` (#529). One with a request in flight still waits, so its response can finish.
@@ -25,6 +26,7 @@
 
 ### Fixed
 
+- A client that cancels one HTTP/3 download keeps the others on its connection (#547). hedge closed the connection with H3_INTERNAL_ERROR, and every other download on it failed.
 - The packets an HTTP/3 client sends right behind its handshake are no longer dropped past the eighth (#543). The client took it for congestion, and one large upload in five at 50 ms round trip took 1.8 s where the others took 1.1 s.
 - A debug build no longer stops with "a connection holds work and nothing queues it" while an HTTP/3 connection's datagrams are on their way out (#535). Release builds do not make that check.
 - A `proxy` service passes the request body to its upstream (#533). It sent the head alone, with neither the body nor the fields that frame it, so an upload arrived empty and could still be answered with success. The body streams through a fixed 8 KiB for each request, at the pace the upstream takes it.
