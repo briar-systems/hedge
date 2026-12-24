@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- The packets an HTTP/3 client sends right behind its handshake are no longer dropped past the eighth (#543). The client took it for congestion, and one large upload in five at 50 ms round trip took 1.8 s where the others took 1.1 s.
 - A debug build no longer stops with "a connection holds work and nothing queues it" while an HTTP/3 connection's datagrams are on their way out (#535). Release builds do not make that check.
 - A `proxy` service passes the request body to its upstream (#533). It sent the head alone, with neither the body nor the fields that frame it, so an upload arrived empty and could still be answered with success. The body streams through a fixed 8 KiB for each request, at the pace the upstream takes it.
 - A service that reads an HTTP/3 request body in more than one piece no longer receives a piece twice (#533).
