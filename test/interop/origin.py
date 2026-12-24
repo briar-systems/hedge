@@ -1,8 +1,10 @@
 # the interop upstream: serves a directory, and answers a request that carries a
 # body with that body, however it was framed. /framing answers how a request
-# without one was framed, and /refuse answers with the body unread and closes
+# without one was framed, /refuse answers with the body unread and closes, and
+# /slow reads nothing for two seconds
 import functools
 import sys
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -29,6 +31,9 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.endswith("/refuse"):
             self.close_connection = True
             return self.answer(b"refused", 413)
+        if self.path.endswith("/slow"):
+            time.sleep(2)
+            return self.answer(str(len(self.body())).encode())
         self.answer(self.body())
 
     def answer(self, body, status=200):

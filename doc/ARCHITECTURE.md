@@ -194,6 +194,10 @@ the same outer commit, so neither ownership nor commitment is repeated.
 
 HTTP/1.1 processes ordered exchanges while respecting pipeline bounds. HTTP/2 and HTTP/3 process independent streams subject to connection and stream flow control. The service API does not expose those differences as mutable connection operations.
 
+A request body its service is slow to read waits with its own stream, up to the window hedge gave that stream, so the connection's other streams go on. HTTP/3 keeps it in the transport and HTTP/2 in the connection's receive lane. An HTTP/2 connection too small for that lane, or that has filled it, reads nothing more until the service does.
+
+A client that still sends a body once its response has left, when nobody will read it, is told to stop without an error: with STOP_SENDING over HTTP/3 and RST_STREAM over HTTP/2.
+
 ## Service dispatch
 
 Virtual-host selection precedes route selection.

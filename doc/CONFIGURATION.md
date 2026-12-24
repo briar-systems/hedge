@@ -443,10 +443,14 @@ A connection's budget is split into lanes:
   there is something in them.
 - the request lane gets the rest, for per-request memory such as a parsed HTTP/1
   head (target, fields and trailers) or an HTTP/2 or HTTP/3 stream.
-- a QUIC connection has two more. The send lane holds what is sent and not yet
-  acknowledged, up to an eighth of the connection's memory, and the receive lane
-  what has arrived and is not yet read, up to a 16th. Each covers between 64 KiB
-  and 1 MiB of stream data, and room to keep track of every stream offered.
+- the receive lane holds what has arrived and is not yet read, up to a 16th of the
+  connection's memory: stream data on a QUIC connection, and request bodies over
+  HTTP/2. It covers between 64 KiB and 1 MiB of data. A TCP connection too small
+  for that has less, or none, and then one slow upload over HTTP/2 holds up the
+  connection's other requests.
+- a QUIC connection also has a send lane, for what is sent and not yet
+  acknowledged, up to an eighth of the connection's memory and between the same
+  bounds. Both of its lanes have room to keep track of every stream offered.
 
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
 request, which takes 832 KiB when a listener serves QUIC, when `memory_bytes` is smaller than one connection's share, or when

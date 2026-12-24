@@ -108,9 +108,9 @@ pub val RELEASE_OK:      ReleaseStatus = 1;
 pub val RELEASE_PENDING: ReleaseStatus = 2;
 pub val RELEASE_FAILED:  ReleaseStatus = 3;
 
-# the request body reader pulls the bytes the engine is holding for one stream
-# and reports pending when none have arrived, so flow control reaches the
-# service instead of being buffered behind its back
+# the request body reader pulls the bytes the engine has received for one stream
+# and reports pending when none have. a slow service's bytes wait in the engine
+# with their stream's window charged, so flow control still reaches the client
 rec Body {
     session:          *Session;
     slot:             *Slot;
@@ -120,6 +120,8 @@ rec Body {
     pending_token:    u64;
     next_token:       u64;
     expectation:      expect.Expectation;
+    # nobody will read the rest
+    discard: bool;
 }
 
 # one live stream's request. it is borrowed from the request lane when the
@@ -199,9 +201,6 @@ pub rec Session {
     outbound_storage: [TABLE_STORAGE_BYTES]u8;
     # the streams being served, by stream id. an idle connection holds none
     streams:            table.Table[Slot];
-    held_stream:        u32;
-    held_data:          *u8;
-    held_length:        usize;
     plan:               *plan.Plan;
     budgets:            *budget.Set;
     limits:             message.Limits;
@@ -263,9 +262,6 @@ pub fun acquire(sessions: *storage.Table[Session]) usize {
     session.live              = true;
     session.state             = IDLE;
     session.engine_started    = false;
-    session.held_stream       = engine_h2.NO_STREAM;
-    session.held_data         = nil;
-    session.held_length       = 0;
     session.requests          = 0;
     session.last_event        = engine_h2.EVENT_NONE;
     session.last_step         = STEP_IDLE;
@@ -480,6 +476,7 @@ pub fun config_from(limits: message.Limits, max_streams: usize,
     configured.initial_streams            = INITIAL_STREAMS;
     configured.stream_lane                = hedge_memory.LANE_REQUEST;
     configured.connection_lane            = hedge_memory.LANE_IO;
+    configured.data_lane                  = hedge_memory.LANE_RECEIVE;
     configured.header_timeout_ns          = timeouts.header_ns;
     configured.request_timeout_ns         = timeouts.request_ns;
     configured.idle_timeout_ns            = timeouts.idle_ns;
@@ -605,25 +602,15 @@ fun body_read(context: ptr, output: *u8, capacity: usize,
     }
     val session: *Session = state.session;
     val slot:    *Slot    = state.slot;
-    if (session.held_stream == slot.id && session.held_length != 0) {
-        var count: usize = session.held_length;
-        if (count > capacity) { count = capacity; }
+    if (engine_h2.arrived_data(?session.engine, slot.id) != 0) {
         # a zero-capacity read is the completion signalling that bytes are
-        # ready, not a consumption. the engine rejects a zero-byte consume, and
-        # calling one here would fail the body rather than hand it over.
-        if (count == 0) { ret body.data(0); }
-        var i: usize = 0;
-        for (i < count) {
-            output[i] = session.held_data[i];
-            i         = i + 1;
-        }
-        if (!engine_h2.consume_data(?session.engine, slot.id, count)) {
+        # ready, not a consumption
+        if (capacity == 0) { ret body.data(0); }
+        val count: usize = engine_h2.read_data(?session.engine, slot.id, output, capacity);
+        if (count == 0) {
             ret body.failed("request body consumption was refused",
                 body.REUSE_FORBIDDEN);
         }
-        session.held_length = session.held_length - count;
-        session.held_data   = ?session.held_data[count];
-        if (session.held_length == 0) { session.held_stream = engine_h2.NO_STREAM; }
         state.pending_output   = nil;
         state.pending_capacity = 0;
         ret body.data(count);
@@ -653,11 +640,8 @@ fun body_finish(context: ptr, mode: body.Mode,
     val slot:    *Slot    = state.slot;
     # an unread request body still owes the peer its flow-control window, so it
     # is consumed rather than abandoned
-    if (session.held_stream == slot.id && session.held_length != 0) {
-        engine_h2.consume_data(?session.engine, slot.id, session.held_length);
-        session.held_length = 0;
-        session.held_stream = engine_h2.NO_STREAM;
-    }
+    engine_h2.skip_data(?session.engine, slot.id);
+    state.discard = true;
     if (mode == body.REJECT)   { ret body.rejected(body.REUSE_ALLOWED); }
     if (slot.inbound_complete) { ret body.complete(body.REUSE_ALLOWED); }
     state.next_token    = state.next_token + 1;
@@ -681,11 +665,7 @@ fun body_complete(context: ptr, token: u64,
     val session: *Session = state.session;
     val slot:    *Slot    = state.slot;
     if (kind == body.OP_FINISH) {
-        if (session.held_stream == slot.id && session.held_length != 0) {
-            engine_h2.consume_data(?session.engine, slot.id, session.held_length);
-            session.held_length = 0;
-            session.held_stream = engine_h2.NO_STREAM;
-        }
+        engine_h2.skip_data(?session.engine, slot.id);
         if (!slot.inbound_complete) {
             state.next_token    = state.next_token + 1;
             state.pending_token = state.next_token;
@@ -694,7 +674,7 @@ fun body_complete(context: ptr, token: u64,
         if (mode == body.REJECT) { ret body.rejected(body.REUSE_ALLOWED); }
         ret body.complete(body.REUSE_ALLOWED);
     }
-    if (slot.inbound_complete && session.held_stream != slot.id) {
+    if (slot.inbound_complete && engine_h2.arrived_data(?session.engine, slot.id) == 0) {
         ret body.complete(body.REUSE_ALLOWED);
     }
     ret body_read(context, state.pending_output, state.pending_capacity,
@@ -1028,11 +1008,26 @@ fun settle_request_body(session: *Session, slot: *Slot) body.Progress {
         body.REUSE_FORBIDDEN);
 }
 
+# the response has left and the client still sends a body nobody reads: it is
+# told to stop, and that nothing went wrong (rfc 9113 section 8.1)
+fun stop_unread(session: *Session, slot: *Slot) Step {
+    val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine, slot.id);
+    if (stream == nil || slot.inbound_complete || !slot.body.discard
+        || stream.state != engine_h2.STREAM_HALF_CLOSED_LOCAL
+        || !engine_h2.stop_receiving(?session.engine, slot.id,
+        engine_h2.H2_NO_ERROR)) { ret STEP_BLOCKED; }
+    slot.inbound_complete = true;
+    if (slot.body.pending_token != 0) {
+        body.complete_reader(slot.request.body, slot.body.pending_token);
+    }
+    ret STEP_PROGRESS;
+}
+
 fun settle_exchange(session: *Session, slot: *Slot) Step {
     if (!slot.exchange_live) { ret STEP_IDLE; }
     if (slot.cancelling)     { ret retire_closed_stream(session, slot); }
     val request: body.Progress = settle_request_body(session, slot);
-    if (request.status == body.PENDING)                 { ret STEP_BLOCKED; }
+    if (request.status == body.PENDING)                 { ret stop_unread(session, slot); }
     if (!body.reader_terminal_state(slot.request.body)) { ret STEP_ERROR; }
     if (slot.exchange.state == exchange.RESPONDING) {
         val finished: exchange.FinishStatus = exchange.finish(?slot.exchange);
@@ -1049,7 +1044,7 @@ fun settle_exchange(session: *Session, slot: *Slot) Step {
     val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine,
         slot.id);
     if (stream == nil || stream.generation != slot.generation) { ret STEP_ERROR; }
-    if (stream.state != engine_h2.STREAM_CLOSED)               { ret STEP_BLOCKED; }
+    if (stream.state != engine_h2.STREAM_CLOSED)               { ret stop_unread(session, slot); }
     if (finish_retirement(session, slot, true) != RETIRED)     { ret STEP_ERROR; }
     ret STEP_PROGRESS;
 }
@@ -1160,9 +1155,6 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         ret open_stream(session, event, now);
     }
     if (event.kind == engine_h2.EVENT_DATA) {
-        session.held_stream = event.stream_id;
-        session.held_data   = event.data;
-        session.held_length = event.data_length;
         val slot: *Slot = slot_for(session, event.stream_id);
         if (slot != nil) {
             table.ready[Slot](?session.streams, ?slot.entry);
@@ -1171,14 +1163,10 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         }
         # bytes nobody will read still owe the peer its flow-control window. a
         # rejected body, a settled exchange and a stream we no longer hold all
-        # reach this: leaving the frame held would stall the whole connection,
-        # because the engine reads nothing more while it holds an event.
+        # reach this
         if (slot == nil || !slot.exchange_live
             || body.reader_terminal_state(slot.request.body)) {
-            engine_h2.consume_data(?session.engine, event.stream_id,
-                event.data_length);
-            session.held_stream = engine_h2.NO_STREAM;
-            session.held_length = 0;
+            engine_h2.skip_data(?session.engine, event.stream_id);
             ret STEP_PROGRESS;
         }
         complete_outstanding_body(slot);
@@ -1487,6 +1475,14 @@ pub fun step(session: *Session, now: time.Instant) Step {
             session.last_step = STEP_PROGRESS;
             ret STEP_PROGRESS;
         }
+    }
+    # a body whose service did not take it waits with its stream, and the engine
+    # reads on for the others. with no memory for that the engine waits instead,
+    # until the service takes it
+    if (session.engine.held && session.engine.held_kind == engine_h2.EVENT_DATA
+        && !engine_h2.keep_data(?session.engine, session.engine.held_stream)) {
+        session.last_step = STEP_BLOCKED;
+        ret STEP_BLOCKED;
     }
     var taken: Step = apply(session, engine_h2.process(?session.engine, now), now);
     # what the event readied has its turn before the connection waits
