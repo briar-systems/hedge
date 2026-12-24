@@ -6,6 +6,7 @@ machine is a different number.
 
 | run | hedge | notes |
 | --- | --- | --- |
+| [2026-12-24-D00](2026-12-24-D00.md) | 0.25.0 | first run with nginx, and first with CPU per request. The rates of some HTTP/1.1 TLS cells look disturbed by other work on the machine, so read those loosely |
 | [2026-09-05-D00](2026-09-05-D00.md) | 0.2.0 plus the fixes for #69, #70 and #71 | first published run |
 
 Cells are marked one of three ways. An unmarked cell served every request it was
@@ -19,5 +20,5 @@ To produce another:
 
 ```sh
 ./doc/bench/run.sh --smoke   # one short cell per protocol, writes nothing
-./doc/bench/run.sh           # the full matrix, about 16 minutes
+./doc/bench/run.sh           # the full matrix, about 9 minutes
 ```
