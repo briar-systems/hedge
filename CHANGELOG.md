@@ -4,6 +4,8 @@
 
 ### Changed
 
+- A large HTTP/3 response takes about 36% less CPU, and one connection moves about 60% more (#545). A connection sent at most nine packets a turn however fast its path was. It now sends what the path's rate allows for a millisecond, up to 43 packets in one call, and each packet costs less to build. A slow path is paced as before.
+- `mach-quic` moves to `^0.32.3`.
 - A worker keeps the memory it reuses by size and not by count, up to 1 MiB for each size (#566). A burst of small requests is served from what the one before released, where one HTTP/3 connection with 64 requests at once mapped memory for most of them. A 1 KiB response over HTTP/3 takes 12% less CPU. The most a worker keeps falls from 41 MiB to 14 MiB.
 
 ## [0.27.0] - 2026-12-24

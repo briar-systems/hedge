@@ -73,7 +73,9 @@ single-producer ring to the one that owns it; a full ring drops it and counts
 it. A connection sends through a batch of datagram buffers it borrows from its
 worker, one at a time, and returns when the socket has taken it. The completion
 generates the next, so a full socket holds back the connection rather than
-growing its memory (#512). Teardown cancels and releases QUIC operations before
+growing its memory (#512). A batch holds as many datagrams as the kernel takes in
+one call, 43 of 1,500 bytes, and the pacer decides how many of them a turn fills:
+a millisecond of the path's rate, and an initial window at least (#545). Teardown cancels and releases QUIC operations before
 closing their UDP
 sockets, then closes certificate management, TLS credentials, proxy state,
 cache storage, and static storage. Partial startup follows the same ordering for
