@@ -18,7 +18,7 @@ assertions that HTTP/3 transfers were served, leaving admission and refusal
 checked. `LOAD_CONNECTIONS` and `LOAD_TARGET` change the shape of the TCP load, `LOAD_QUIC_CONNECTIONS` and `LOAD_QUIC_RATE`
 the QUIC load. `LOAD_CACHE=memory` puts the cache in front of the content, and
 `LOAD_CACHE=disk` also keeps the large body on disk, so any lane can be run with the
-cache on. The runner binds 127.0.0.1 ports 19100 to 19106, TCP and UDP,
+cache on. The runner binds 127.0.0.1 ports 19100 to 19109, TCP and UDP,
 and releases every server and client on every exit path. The QUIC cells use the
 system `curl` when it is built with HTTP/3, and otherwise fetch a pinned static
 build into `.tools/`.
@@ -102,6 +102,15 @@ served, and the other 16 must be refused. While those 16 are open, a further
 TCP connection must be refused as well. That is what one process-wide cap
 means: whichever transport a connection arrives on, it counts against the same
 number.
+
+## The greedy client
+
+A third server runs with the default limits. Over HTTP/2 and then over HTTP/3,
+`rate -mode greedy` opens every stream it is offered on one connection and reads
+no body, with receive windows far below the body, so hedge holds every response.
+Each stream must be answered, 100 over HTTP/2 and 10 over HTTP/3, a second
+connection must be served while they are held, and every body must complete once
+the client reads (#520).
 
 ## `h3load`
 

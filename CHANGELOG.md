@@ -2,8 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- The load lane has a client that opens every stream it is offered on one connection and reads nothing, over HTTP/2 and HTTP/3 (#520).
+
 ### Changed
 
+- `server.limits.max_concurrent_streams` is 100 by default and may be up to 1024, where 8 was both the default and the most (#520). HTTP/2 connections are offered 100 requests at once, and HTTP/3 connections 10, the most the QUIC engine has room for. A request's memory is borrowed only while it lives, so an idle HTTP/3 connection takes about 20 KiB less.
+- **Breaking:** what one connection may hold no longer follows `max_concurrent_streams` (#520). `memory_bytes` counts on a share for each connection, about 0.9 MiB, and a connection may hold a 32nd of `memory_bytes` by default. The default `memory_bytes` is about 224 MiB for each worker, from 239 MiB. `connection_memory_bytes` sets both numbers, as before.
+- A turn of an HTTP/2 or HTTP/3 connection visits the requests with something to do and not every open one (#520). HTTP/3 costs about a fifth less CPU a request with 64 in flight.
 - **Breaking:** a QUIC connection hedge has no memory for is refused with CONNECTION_REFUSED at once (#529). It waited for memory before, and at the limit most clients timed out. `hedge_quic_connection_memory_waits_total` is gone, and `hedge_connections_refused_memory_total` now counts QUIC connections as well as TCP. `telemetry.metric_series` may be 52 again.
 - An open connection that finds no memory with no request in flight is closed at once, where it waited up to `server.timeouts.header_ms` (#529). One with a request in flight still waits, so its response can finish.
 - A QUIC connection past a connection limit or a `budget` is refused with CONNECTION_REFUSED too, where it was dropped in silence (#529).
@@ -20,6 +27,10 @@
 - A service that answers an HTTP/2 request before its body has ended no longer stalls the connection until the response is complete (#533).
 - An HTTP/3 request without a body is retried on another upstream like any other (#533). Its length counted as unknown, which forbids a retry.
 - A client that goes away before a proxied request is answered no longer counts as a failure of the upstream (#533). Five in a row took the upstream out of service for a while.
+- A client that sends more HTTP/2 requests at once than it was offered has the excess refused, stream by stream (#520). More than 16 while the client read slowly closed the connection.
+- The body of a refused HTTP/2 request no longer uses up the connection's receive window (#520).
+- An HTTP/3 response is sent as fast as the transport takes it (#520). A body larger than one 8 KiB buffer sent one buffer for each acknowledgment.
+- The memory an HTTP/2 stream takes was counted without all of its buffers, so a connection's budget funded fewer streams than it offered (#520).
 
 ## [0.24.0] - 2026-12-23
 

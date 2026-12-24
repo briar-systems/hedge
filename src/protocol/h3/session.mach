@@ -3,8 +3,10 @@
 use hedge.clock;
 use hedge_memory: hedge.memory;
 use hedge.protocol.h3.adapter;
+use hedge.protocol.head;
 use hedge.protocol.names;
 use hedge.protocol.pseudo;
+use table: hedge.protocol.requests;
 
 use http.core.body;
 use http.core.exchange;
@@ -14,6 +16,7 @@ use http.core.method;
 use http.core.status;
 use http.core.target;
 use h3: http.h3.connection;
+use quic.connection.assembly;
 use qt: quic.transport;
 use quic.transport.binding;
 
@@ -65,8 +68,14 @@ fun scope_timed_out(scope: *cancel.Scope) bool {
     ret sel reason.timed_out;
 }
 
-pub val NO_SESSION:  usize = (-1)::usize;
-pub val MAX_STREAMS: usize = 8;
+pub val NO_SESSION: usize = (-1)::usize;
+# the requests one connection can have open: what the transport's streams leave
+# beside each side's control and QPACK streams
+pub val MAX_REQUESTS: usize =
+    assembly.STREAM_CAPACITY - 2 * assembly.H3_CRITICAL_STREAMS_PER_PEER;
+# the peer's streams that may wait for QPACK table entries, as advertised. it is
+# no part of how many requests a peer may have
+pub val BLOCKED_STREAMS: usize = 8;
 # stream records the engine takes at init, enough for the peer's three critical
 # streams and one request before it borrows another chunk
 pub val INITIAL_STREAMS:     usize = 4;
@@ -89,19 +98,19 @@ pub val SECTION_REFERENCES: usize = 1;
 pub val CRITICAL_BYTES: usize = 1024;
 # acknowledgments that can wait for the peer. the encoder queue never outgrows
 # the engine's own bytes, since hedge inserts nothing into its outbound table
-pub val DECODER_QUEUE_BYTES:    usize = 1024;
-pub val ENCODER_QUEUE_BYTES:    usize = 64;
-pub val PENDING_RELEASES:       usize = 8;
-pub val STAGE_BYTES:            usize = 8192;
+pub val DECODER_QUEUE_BYTES: usize = 1024;
+pub val ENCODER_QUEUE_BYTES: usize = 64;
+# one offer to the engine takes all of it, with the frame header beside it in
+# the engine's output, and a request's record fits its pool class (32768)
+pub val STAGE_BYTES:            usize = 7936;
 pub val REQUEST_FIELD_SLOTS:    usize = 40;
 pub val REQUEST_TRAILER_SLOTS:  usize = FIELD_SLOTS;
 pub val REQUEST_STRING_BYTES:   usize = 4096;
 pub val REQUEST_TRAILER_BYTES:  usize = 4096;
-pub val RESPONSE_FIELD_SLOTS:   usize = 32;
-pub val RESPONSE_TRAILER_SLOTS: usize = 8;
+pub val RESPONSE_FIELD_SLOTS:   usize = head.FIELD_SLOTS;
+pub val RESPONSE_TRAILER_SLOTS: usize = head.TRAILER_SLOTS;
 pub val INFORMATIONAL_SLOTS:    usize = 4;
 pub val CAPTURE_SLOTS:          usize = 8;
-pub val HEADER_ITEM_SLOTS:      usize = RESPONSE_FIELD_SLOTS + 1;
 pub val MAX_STEPS:              usize = 64;
 pub val ENDPOINT_BYTES:         usize = 80;
 
@@ -158,23 +167,15 @@ pub rec RequestStorage {
     response_trailers:       [RESPONSE_TRAILER_SLOTS]field.Field;
     informationals:          [INFORMATIONAL_SLOTS]message.Informational;
     captures:                [CAPTURE_SLOTS]router.Capture;
-    header_items:            [HEADER_ITEM_SLOTS]field.Field;
-    # lowered field names and trailers for the one header list being offered
-    names:         names.Scratch;
-    trailer_items: [RESPONSE_TRAILER_SLOTS]field.Field;
-    status_text:   [3]u8;
-    stage:         [STAGE_BYTES]u8;
+    stage:                   [STAGE_BYTES]u8;
 }
 
+# one live request. it is borrowed from the request lane when the request
+# arrives and goes back when it retires, and never moves in between
 pub rec RequestSlot {
-    # the request's buffers, borrowed from the request lane while it is live and
-    # released when it retires; nil and unheld on an idle slot
-    storage:       *RequestStorage;
-    storage_chunk: buffers.Chunk;
-    storage_held:  bool;
-    # the slot's index in its session, which its call's wakes name it by
-    index:                         usize;
-    live:                          bool;
+    entry:                         table.Entry[RequestSlot];
+    chunk:                         buffers.Chunk;
+    storage:                       RequestStorage;
     phase:                         RequestPhase;
     id:                            u64;
     generation:                    u64;
@@ -211,11 +212,10 @@ pub rec RequestSlot {
     charge:            budget.Charge;
 }
 
-# the engine borrows every buffer from the connection's account, so an idle
-# session holds none
+# the engine borrows every buffer from the connection's account and a request
+# brings its own record, so an idle session holds neither
 pub rec SessionStorage {
     scope:              cancel.Scope;
-    pending:            [PENDING_RELEASES]h3.StreamHandle;
     plan:               *plan.Plan;
     budgets:            *budget.Set;
     limits:             message.Limits;
@@ -227,10 +227,10 @@ pub rec SessionStorage {
     request_timeout_ns: u64;
     chunks:             *hedge_storage.Chunks;
     call_memory_bytes:  usize;
-    # the QUIC connection's waker. a request's call wakes it naming the
-    # request's slot
-    waker:          hedge_wake.Waker;
-    requests_slots: [MAX_STREAMS]RequestSlot;
+    # the QUIC connection's waker. a request's call wakes it naming the request
+    waker: hedge_wake.Waker;
+    # the requests being served, by `number_of` their stream
+    live: table.Table[RequestSlot];
 }
 
 pub rec Session {
@@ -260,47 +260,48 @@ pub rec Pool {
     live: usize;
 }
 
-pub fun reset_request(slot: *RequestSlot) {
-    val storage: *RequestStorage = slot.storage;
-    val chunk:   buffers.Chunk   = slot.storage_chunk;
-    val held:    bool            = slot.storage_held;
-    val index:   usize           = slot.index;
-    var cleared: RequestSlot;
-    @slot                = cleared;
-    slot.storage         = storage;
-    slot.storage_chunk   = chunk;
-    slot.storage_held    = held;
-    slot.index           = index;
+# requests come on streams 0, 4, 8 and so on
+fun number_of(id: u64) u32 {
+    ret (id >> 2)::u32;
+}
+
+# puts a zeroed record into its first state
+fun reset_request(slot: *RequestSlot) {
     slot.phase           = REQUEST_FREE;
     slot.call_release_ok = true;
     slot.charge          = budget.no_charge();
-    if (storage != nil) { slot.body.data = ?storage.body_data[0]; }
+    slot.body.data       = ?slot.storage.body_data[0];
 }
 
-# borrow this slot's request buffers from the request lane, or false when the
-# lane cannot fund them. a refusal refuses the stream, so nothing waits for the
-# memory. a fresh chunk is zeroed so every embedded struct starts from the state
-# a first claim used to give the inline storage
-fun borrow_request_storage(session: *Session, slot: *RequestSlot) bool {
-    if (slot.storage_held) { ret true; }
+# borrow a new request's record from the request lane, or nil when the lane
+# cannot fund it. a refusal refuses the stream, so nothing waits for the memory
+fun take_request(session: *Session, id: u64) *RequestSlot {
     val got: buffers.Acquired = buffers.source_acquire(?session.source,
-        session.account, buffers.Request{bytes: $size_of(RequestStorage),
-        align:  $align_of(RequestStorage), lane: hedge_memory.LANE_REQUEST,
+        session.account, buffers.Request{bytes: $size_of(RequestSlot),
+        align:  $align_of(RequestSlot), lane: hedge_memory.LANE_REQUEST,
         secret: false}, false);
-    if (!(sel got.status.ok)) { ret false; }
-    slot.storage_chunk = got.chunk;
-    slot.storage_held  = true;
-    slot.storage       = (got.chunk.data)::*RequestStorage;
-    memory.raw_zero((slot.storage)::ptr, $size_of(RequestStorage));
-    ret true;
+    if (!(sel got.status.ok)) { ret nil; }
+    val slot: *RequestSlot = (got.chunk.data)::*RequestSlot;
+    # a fresh chunk is uninitialized, and every embedded struct starts from zero
+    memory.raw_zero((slot)::ptr, $size_of(RequestSlot));
+    reset_request(slot);
+    slot.chunk = got.chunk;
+    slot.id    = id;
+    table.add[RequestSlot](?session.storage.live, ?slot.entry, slot, number_of(id));
+    ret slot;
 }
 
-# return a retired slot's request buffers to the lane; a no-op when not held
-fun release_request_storage(session: *Session, slot: *RequestSlot) {
-    if (!slot.storage_held) { ret; }
-    buffers.source_release(?session.source, session.account, slot.storage_chunk);
-    slot.storage_held = false;
-    slot.storage      = nil;
+# a retired request's record goes back to the request lane and is not touched
+# after this
+fun drop_request(session: *Session, slot: *RequestSlot) {
+    val chunk: buffers.Chunk = slot.chunk;
+    table.remove[RequestSlot](?session.storage.live, ?slot.entry);
+    buffers.source_release(?session.source, session.account, chunk);
+}
+
+# the request may be able to move, so it has a turn on the next step
+fun wake_request(session: *Session, slot: *RequestSlot) {
+    table.ready[RequestSlot](?session.storage.live, ?slot.entry);
 }
 
 # a pool claims no storage until a session is taken. the sessions live in the
@@ -321,8 +322,7 @@ pub fun destroy_pool(pool: *Pool) bool {
 # zeroed here or on release: its secrecy is the welded chunk's, which
 # crypto.secret wipes whole when the table releases it. what a session reads
 # before writing is set here, its engine is zero (h3.destroy leaves it so, and
-# return_session clears one a refused start wrote), and a request slot is reset
-# when free_request claims it, so an idle slot needs only to read as idle
+# return_session clears one a refused start wrote)
 fun arm_session(session: *Session, storage: *SessionStorage) {
     session.storage           = storage;
     session.live              = true;
@@ -336,13 +336,7 @@ fun arm_session(session: *Session, storage: *SessionStorage) {
     session.last_step         = STEP_IDLE;
     session.final_goaway_sent = false;
     session.engine_closed     = false;
-    var j: usize = 0;
-    for (j < MAX_STREAMS) {
-        storage.requests_slots[j].storage      = nil;
-        storage.requests_slots[j].storage_held = false;
-        storage.requests_slots[j].live         = false;
-        j                                      = j + 1;
-    }
+    table.reset[RequestSlot](?storage.live);
 }
 
 pub fun acquire(pool: *Pool, sessions: *hedge_storage.Pair[SessionStorage, Session]) usize {
@@ -379,12 +373,10 @@ fun return_session(pool: *Pool, sessions: *hedge_storage.Pair[SessionStorage, Se
     storage.peer_text[0]     = 0;
     storage.local            = message.unspecified_endpoint();
     storage.local_text[0]    = 0;
-    # settle_request returns each request's buffers as it retires; this releases
-    # any that a torn-down session still holds so none outlive the connection
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        release_request_storage(session, ?storage.requests_slots[i]);
-        i = i + 1;
+    # settle_request gives each request's record back as it retires. this gives
+    # back any that a torn-down session still holds so none outlive the connection
+    for (table.first[RequestSlot](?storage.live) != nil) {
+        drop_request(session, table.first[RequestSlot](?storage.live).record);
     }
     if (!engine_clear) {
         var cleared: h3.Engine[adapter.Adapter];
@@ -461,16 +453,15 @@ test retained_scope__blocks_begin_and_abandon {
 
 fun profile_valid(configured: h3.Config) bool {
     ret configured.max_requests != 0
-        && configured.max_requests <= MAX_STREAMS
+        && configured.max_requests <= MAX_REQUESTS
         && configured.max_peer_unidirectional <= 3
-        && configured.max_pending_release <= PENDING_RELEASES
         && configured.frames.max_frame_payload <= FRAME_PAYLOAD_BYTES
         && configured.frames.max_settings <= SETTING_SLOTS
         && configured.local.qpack_max_table_capacity <= TABLE_BYTES
         && configured.local.max_field_section_size <= STRING_BYTES
-        && configured.local.qpack_blocked_streams <= MAX_STREAMS
+        && configured.local.qpack_blocked_streams <= BLOCKED_STREAMS
         && configured.inbound_qpack.max_table_capacity <= TABLE_BYTES
-        && configured.inbound_qpack.max_blocked_streams <= MAX_STREAMS
+        && configured.inbound_qpack.max_blocked_streams <= BLOCKED_STREAMS
         && configured.inbound_qpack.max_field_bytes <= STRING_BYTES
         && configured.inbound_qpack.max_field_count <= FIELD_SLOTS
         && configured.inbound_qpack.max_field_count <= REFERENCE_SLOTS
@@ -480,7 +471,7 @@ fun profile_valid(configured: h3.Config) bool {
         && configured.inbound_qpack.max_outstanding_sections <= SECTION_SLOTS
         && configured.inbound_qpack.max_references <= SECTION_REFERENCES
         && configured.outbound_qpack.max_table_capacity <= TABLE_BYTES
-        && configured.outbound_qpack.max_blocked_streams <= MAX_STREAMS
+        && configured.outbound_qpack.max_blocked_streams <= BLOCKED_STREAMS
         && configured.outbound_qpack.max_field_bytes <= STRING_BYTES
         && configured.outbound_qpack.max_field_count <= FIELD_SLOTS
         && configured.outbound_qpack.max_field_count <= REFERENCE_SLOTS
@@ -494,25 +485,23 @@ fun profile_valid(configured: h3.Config) bool {
         && REQUEST_TRAILER_SLOTS >= FIELD_SLOTS
         && REQUEST_STRING_BYTES >= STRING_BYTES
         && REQUEST_TRAILER_BYTES >= STRING_BYTES
-        && RESPONSE_FIELD_SLOTS + 1 <= HEADER_ITEM_SLOTS
         && FRAME_PAYLOAD_BYTES <= READ_BYTES
-        && STAGE_BYTES != 0;
+        && STAGE_BYTES + 16 <= configured.output_bytes;
 }
 
 pub fun session_config(limits: message.Limits, max_requests: usize) h3.Config {
     var configured: h3.Config = h3.config_default();
-    if (max_requests > MAX_STREAMS) { max_requests = MAX_STREAMS; }
-    if (max_requests == 0)          { max_requests = 1; }
+    if (max_requests > MAX_REQUESTS) { max_requests = MAX_REQUESTS; }
+    if (max_requests == 0)           { max_requests = 1; }
     configured.max_requests                            = max_requests;
     configured.max_peer_unidirectional                 = 3;
-    configured.max_pending_release                     = PENDING_RELEASES;
     configured.frames.max_frame_payload                = FRAME_PAYLOAD_BYTES;
     configured.frames.max_settings                     = SETTING_SLOTS;
     configured.local.qpack_max_table_capacity          = TABLE_BYTES;
     configured.local.max_field_section_size            = STRING_BYTES;
-    configured.local.qpack_blocked_streams             = MAX_STREAMS;
+    configured.local.qpack_blocked_streams             = BLOCKED_STREAMS;
     configured.inbound_qpack.max_table_capacity        = TABLE_BYTES;
-    configured.inbound_qpack.max_blocked_streams       = MAX_STREAMS;
+    configured.inbound_qpack.max_blocked_streams       = BLOCKED_STREAMS;
     configured.inbound_qpack.max_field_bytes           = STRING_BYTES;
     configured.inbound_qpack.max_field_count           = FIELD_SLOTS;
     configured.inbound_qpack.max_field_section_bytes   = STRING_BYTES;
@@ -535,22 +524,22 @@ pub fun session_config(limits: message.Limits, max_requests: usize) h3.Config {
 }
 
 # the request-lane bytes one HTTP/3 request borrows on demand: this session's
-# RequestStorage chunk plus the engine's own per-request set, each charged at its
+# record of it plus the engine's own per-request set, each charged at its
 # pool class. the engine measures its set through a pool-free measurement source,
 # so hedge asks mach-http for the footprint rather than mirroring its chunk list.
 # the connection budget is sized from this so it moves whenever the storage or the
 # engine's per-request set changes.
 pub fun set_bytes() usize {
     var source:     buffers.Source = hedge_memory.measurement_source();
-    val configured: h3.Config      = session_config(message.limits_default(), MAX_STREAMS);
-    ret hedge_memory.charged($size_of(RequestStorage))
+    val configured: h3.Config      = session_config(message.limits_default(), MAX_REQUESTS);
+    ret hedge_memory.charged($size_of(RequestSlot))
         + h3.request_footprint(?source, configured);
 }
 
 # the most I/O-lane bytes an HTTP/3 session's engine borrows at once
 pub fun connection_bytes() usize {
     var source: buffers.Source = hedge_memory.measurement_source();
-    ret h3.connection_footprint(?source, session_config(message.limits_default(), MAX_STREAMS));
+    ret h3.connection_footprint(?source, session_config(message.limits_default(), MAX_REQUESTS));
 }
 
 # caller storage stays fixed while a pooled session is active
@@ -558,8 +547,7 @@ fun start_session(session: *Session,
     driver: *qt.Driver[binding.Binding], clock: *u64,
     role: h3.Role, configured: h3.Config) bool {
     val storage: h3.Storage = h3.Storage{
-        source:          ?session.source, account: session.account,
-        pending_release: ?session.storage.pending[0], pending_release_capacity: PENDING_RELEASES
+        source: ?session.source, account: session.account,
     };
     val transport: h3.Transport[adapter.Adapter] = adapter.bind(
         ?session.io, driver, clock);
@@ -571,38 +559,8 @@ fun poll(session: *Session) h3.Event {
     ret h3.process[adapter.Adapter](?session.engine);
 }
 
-fun tick(session: *Session) h3.Event {
-    ret h3.tick[adapter.Adapter](?session.engine);
-}
-
 fun request_for(session: *Session, id: u64) *RequestSlot {
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.storage.requests_slots[i].live && session.storage.requests_slots[i].id == id) {
-            ret ?session.storage.requests_slots[i];
-        }
-        i = i + 1;
-    }
-    ret nil;
-}
-
-# claim a free request slot and borrow its buffers from the request lane, or nil
-# when every slot is live or the lane cannot fund another. a nil return is the
-# connection's back pressure: the caller rejects the stream. the returned slot is
-# reset and its storage is a stable chunk for the request's whole life
-fun free_request(session: *Session) *RequestSlot {
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        if (!session.storage.requests_slots[i].live) {
-            val slot: *RequestSlot = ?session.storage.requests_slots[i];
-            if (!borrow_request_storage(session, slot)) { ret nil; }
-            reset_request(slot);
-            slot.index = i;
-            ret slot;
-        }
-        i = i + 1;
-    }
-    ret nil;
+    ret table.find[RequestSlot](?session.storage.live, number_of(id));
 }
 
 fun copy_listener_metadata(storage: *SessionStorage, name: str) bool {
@@ -671,7 +629,7 @@ pub fun begin(session: *Session, driver: *qt.Driver[binding.Binding],
         || session.engine_started || driver == nil
         || parent == nil || active_plan == nil || budgets == nil || chunks == nil
         || account == nil || !account.open
-        || max_requests == 0 || max_requests > MAX_STREAMS
+        || max_requests == 0 || max_requests > MAX_REQUESTS
         || !profile_valid(configured)) {
         ret false;
     }
@@ -893,14 +851,6 @@ fun copy_request_trailers(session: *Session, slot: *RequestSlot,
     ret true;
 }
 
-fun write_status(slot: *RequestSlot, code: status.Status) view.View {
-    val value: usize = code::usize;
-    slot.storage.status_text[0] = '0'::u8 + (value / 100)::u8;
-    slot.storage.status_text[1] = '0'::u8 + ((value / 10) % 10)::u8;
-    slot.storage.status_text[2] = '0'::u8 + (value % 10)::u8;
-    ret view.view(?slot.storage.status_text[0], 3);
-}
-
 fun make_exchange(session: *Session, slot: *RequestSlot, event: h3.Event,
     now: time.Instant) bool {
     slot.phase = REQUEST_BINDING;
@@ -973,7 +923,7 @@ fun make_exchange(session: *Session, slot: *RequestSlot, event: h3.Event,
         session.storage.plan.generation,
         # a QUIC listener decides no peer trust, so no HTTP/3 peer is vouched for
         (?session.storage.listener_name[0])::str, false,
-        hedge_wake.for_call(session.storage.waker, slot.index::u32))) { ret false; }
+        hedge_wake.for_call(session.storage.waker, number_of(slot.id)))) { ret false; }
     ret true;
 }
 
@@ -1008,44 +958,6 @@ fun bind_rejected_exchange(session: *Session, slot: *RequestSlot,
     slot.h3_bound      = true;
     slot.exchange_live = true;
     ret exchange.begin(?slot.exchange);
-}
-
-pub fun response_headers(slot: *RequestSlot, count: *usize) bool {
-    if (slot == nil || count == nil || slot.response.fields.len > RESPONSE_FIELD_SLOTS) {
-        ret false;
-    }
-    names.reset(?slot.storage.names);
-    slot.storage.header_items[0] = field.Field{name: view.view(":status", 7),
-        value: write_status(slot, slot.response.status), sensitive: false};
-    @count = 1;
-    var i: usize = 0;
-    for (i < slot.response.fields.len) {
-        val item: *field.Field = ?slot.response.fields.items[i];
-        if (!field.name_equal(item.name, view.view("connection", 10))
-            && !field.name_equal(item.name, view.view("transfer-encoding", 17))
-            && !field.name_equal(item.name, view.view("keep-alive", 10))
-            && !field.name_equal(item.name, view.view("upgrade", 7))
-            && !field.name_equal(item.name, view.view("proxy-connection", 16))) {
-            if (@count >= HEADER_ITEM_SLOTS
-                || !names.lower(?slot.storage.names, item,
-                ?slot.storage.header_items[@count])) { ret false; }
-            @count = @count + 1;
-        }
-        i = i + 1;
-    }
-    ret true;
-}
-
-fun response_trailers(slot: *RequestSlot) bool {
-    names.reset(?slot.storage.names);
-    if (slot.response.trailers.len > RESPONSE_TRAILER_SLOTS) { ret false; }
-    var i: usize = 0;
-    for (i < slot.response.trailers.len) {
-        if (!names.lower(?slot.storage.names, ?slot.response.trailers.items[i],
-            ?slot.storage.trailer_items[i])) { ret false; }
-        i = i + 1;
-    }
-    ret true;
 }
 
 fun has_body(slot: *RequestSlot) bool {
@@ -1090,11 +1002,11 @@ fun begin_response(session: *Session, slot: *RequestSlot) Step {
     if (slot.response.body_kind == message.BODY_WRITER) {
         ret reset_response(session, slot);
     }
-    var count: usize = 0;
-    if (!response_headers(slot, ?count)) { ret refuse_response(session, slot); }
+    var list: head.List;
+    if (!head.of_response(?list, ?slot.response)) { ret refuse_response(session, slot); }
     val final:   bool     = !has_body(slot) && slot.response.trailers.len == 0;
     val offered: h3.Offer = h3.send_headers[adapter.Adapter](?session.engine,
-        slot.id, ?slot.storage.header_items[0], count, final, true);
+        slot.id, ?list.items[0], list.count, final, true);
     if (offered.status == h3.OFFER_BLOCKED) { ret STEP_BLOCKED; }
     if (offered.status == h3.OFFER_ERROR)   { ret refuse_response(session, slot); }
     slot.headers_sent = true;
@@ -1105,10 +1017,10 @@ fun begin_response(session: *Session, slot: *RequestSlot) Step {
 
 fun send_trailers(session: *Session, slot: *RequestSlot) Step {
     if (slot.trailers_sent || slot.response.trailers.len == 0) { ret STEP_IDLE; }
-    if (!response_trailers(slot))                              { ret reset_response(session, slot); }
+    var list: head.List;
+    if (!head.of_trailers(?list, ?slot.response)) { ret reset_response(session, slot); }
     val offered: h3.Offer = h3.send_headers[adapter.Adapter](?session.engine,
-        slot.id, ?slot.storage.trailer_items[0], slot.response.trailers.len,
-        true, true);
+        slot.id, ?list.items[0], list.count, true, true);
     if (offered.status == h3.OFFER_BLOCKED) { ret STEP_BLOCKED; }
     if (offered.status == h3.OFFER_ERROR)   { ret reset_response(session, slot); }
     slot.trailers_sent     = true;
@@ -1353,10 +1265,7 @@ fun settle_request(session: *Session, slot: *RequestSlot) Step {
         slot.scope_live = false;
     }
     val ownership_ok: bool = slot.call_release_ok;
-    reset_request(slot);
-    # the request is fully retired; its buffers return to the request lane so an
-    # idle connection holds none of them
-    release_request_storage(session, slot);
+    drop_request(session, slot);
     if (!ownership_ok) { ret STEP_ERROR; }
     ret STEP_PROGRESS;
 }
@@ -1387,7 +1296,8 @@ fun advance_request(session: *Session, slot: *RequestSlot,
     now: time.Instant) Step {
     cancel.expire(?slot.storage.scope, now);
     var cancellation: Step = STEP_IDLE;
-    if (slot.exchange_live && !scope_active(?slot.storage.scope)) {
+    val ended:        bool = slot.exchange_live && !scope_active(?slot.storage.scope);
+    if (ended) {
         cancellation = progress_cancellation(slot,
             slot.cancellation_started);
         if (cancellation == STEP_ERROR) { ret STEP_ERROR; }
@@ -1400,6 +1310,10 @@ fun advance_request(session: *Session, slot: *RequestSlot,
     if (stream == nil || stream.generation != slot.generation) {
         ret STEP_ERROR;
     }
+    # its stream ends with it, whatever of the response has yet to leave
+    if (ended && stream.state != h3.STREAM_CLOSED
+        && !h3.cancel_stream[adapter.Adapter](?session.engine, slot.id,
+        h3.H3_REQUEST_CANCELLED)) { ret STEP_ERROR; }
     if (slot.cancellation_started || terminal_exchange(slot)) {
         if (!terminal_exchange(slot)) {
             if (cancellation == STEP_PROGRESS) { ret STEP_PROGRESS; }
@@ -1460,49 +1374,97 @@ fun advance_request(session: *Session, slot: *RequestSlot,
     ret settle_request(session, slot);
 }
 
-# one request's turn. what a service or a drain took from the body goes back to
-# the engine on either side of it, because the engine presents again whatever it
-# was not told is consumed
-fun pump_request(session: *Session, slot: *RequestSlot,
-    now: time.Instant) Step {
-    if (!slot.live) { ret STEP_IDLE; }
+# one ready request's turn, and where the request waits after it. a request that
+# moved has another turn, and any other is readied by what it waits on: an
+# engine event or a moved stream that names it, its call's wake, or its deadline
+#
+# what a service or a drain took from the body goes back to the engine on either
+# side of the turn, because the engine presents again whatever it was not told is
+# consumed: a parked read left some before it, and the turn itself takes more
+fun take_turn(session: *Session, slot: *RequestSlot, now: time.Instant) Step {
+    val id:     u64  = slot.id;
     val before: Step = flush_body_credit(session, slot);
     if (before == STEP_ERROR) { ret STEP_ERROR; }
-    val stepped: Step = advance_request(session, slot, now);
-    if (stepped == STEP_ERROR) { ret STEP_ERROR; }
+    var stepped: Step = advance_request(session, slot, now);
+    if (stepped == STEP_ERROR)   { ret STEP_ERROR; }
+    if (before == STEP_PROGRESS) { stepped = STEP_PROGRESS; }
+    # the record went back when the request retired
+    if (request_for(session, id) == nil) { ret stepped; }
     val after: Step = flush_body_credit(session, slot);
-    if (after == STEP_ERROR)                               { ret STEP_ERROR; }
-    if (before == STEP_PROGRESS || after == STEP_PROGRESS) { ret STEP_PROGRESS; }
+    if (after == STEP_ERROR)    { ret STEP_ERROR; }
+    if (after == STEP_PROGRESS) { stepped = STEP_PROGRESS; }
+    table.set_due[RequestSlot](?session.storage.live, ?slot.entry, due_of(slot));
+    # a release that was refused is tried again on every step
+    if (stepped == STEP_PROGRESS || slot.phase == REQUEST_RELEASING) {
+        wake_request(session, slot);
+    }
     ret stepped;
 }
 
+# when the request must have a turn for a deadline alone, zero for never: its
+# own, or a parked service's
+fun due_of(slot: *RequestSlot) u64 {
+    if (!slot.exchange_live || !slot.scope_live || slot.cancellation_started) { ret 0; }
+    var due:      u64               = 0;
+    var waited:   u64               = 0;
+    val deadline: opt[time.Instant] = scope_deadline(?slot.storage.scope);
+    if (sel deadline.some) { due = clock.to_ns(deadline.some); }
+    if (slot.service_pending && call.wait_deadline(?slot.active_call, ?waited)
+        && (due == 0 || waited < due)) { due = waited; }
+    ret due;
+}
+
 fun pump_requests(session: *Session, now: time.Instant) Step {
+    val live: *table.Table[RequestSlot] = ?session.storage.live;
+    table.expire[RequestSlot](live, session.now_ns);
     var progressed: bool  = false;
-    var i:          usize = 0;
-    for (i < MAX_STREAMS) {
-        val stepped: Step = pump_request(session, ?session.storage.requests_slots[i], now);
+    var turns:      usize = live.waiting;
+    for (turns != 0) {
+        val slot: *RequestSlot = table.take_ready[RequestSlot](live);
+        if (slot == nil) { brk; }
+        val stepped: Step = take_turn(session, slot, now);
         if (stepped == STEP_ERROR)    { ret STEP_ERROR; }
         if (stepped == STEP_PROGRESS) { progressed = true; }
-        i = i + 1;
+        turns = turns - 1;
     }
     if (progressed) { ret STEP_PROGRESS; }
     ret STEP_BLOCKED;
 }
 
+# the engine names the requests whose output left or whose stream closed, which
+# no event reports
+fun wake_moved(session: *Session) {
+    var moved: u64 = h3.moved_stream[adapter.Adapter](?session.engine);
+    for (moved != h3.NO_STREAM) {
+        val slot: *RequestSlot = request_for(session, moved);
+        if (slot != nil) { wake_request(session, slot); }
+        moved = h3.moved_stream[adapter.Adapter](?session.engine);
+    }
+}
+
+# the connection has failed, and every request with it
+fun cancel_requests(session: *Session) {
+    var entry: *table.Entry[RequestSlot] = table.first[RequestSlot](?session.storage.live);
+    for (entry != nil) {
+        progress_cancellation(entry.record, true);
+        entry = table.next[RequestSlot](entry);
+    }
+    table.ready_all[RequestSlot](?session.storage.live);
+}
+
 fun open_request(session: *Session, event: h3.Event,
     now: time.Instant) Step {
-    val slot: *RequestSlot = free_request(session);
+    val slot: *RequestSlot = take_request(session, event.stream_id);
     if (slot == nil) {
-        # the request lane cannot fund this request's buffers; reject just this
-        # stream so the peer may retry, rather than failing the whole connection
+        # the request lane cannot fund this request, and counts that it did not.
+        # reject just this stream so the peer may retry, rather than failing the
+        # whole connection
         if (!h3.release_event[adapter.Adapter](?session.engine, event.stream_id,
             event.generation)
             || !h3.cancel_stream[adapter.Adapter](?session.engine, event.stream_id,
             h3.H3_REQUEST_REJECTED)) { ret STEP_ERROR; }
         ret STEP_PROGRESS;
     }
-    slot.live             = true;
-    slot.id               = event.stream_id;
     slot.generation       = event.generation;
     slot.inbound_complete = event.end_stream;
     if (!make_exchange(session, slot, event, now)) {
@@ -1547,6 +1509,7 @@ fun fail_data_event(session: *Session, slot: *RequestSlot,
 
 fun apply_data(session: *Session, event: h3.Event) Step {
     val slot: *RequestSlot = request_for(session, event.stream_id);
+    if (slot != nil) { wake_request(session, slot); }
     if (slot == nil || !slot.exchange_live || slot.body.discard
         || body.reader_terminal_state(slot.request.body)) {
         if (!h3.consume_data[adapter.Adapter](?session.engine,
@@ -1593,8 +1556,12 @@ fun apply_event(session: *Session, event: h3.Event,
         || event.kind == h3.EVENT_MEMORY_BLOCKED) {
         ret STEP_BLOCKED;
     }
-    if (event.kind == h3.EVENT_PENDING)  { ret STEP_PROGRESS; }
-    if (event.kind == h3.EVENT_SETTINGS) { ret STEP_PROGRESS; }
+    if (event.kind == h3.EVENT_PENDING) { ret STEP_PROGRESS; }
+    if (event.kind == h3.EVENT_SETTINGS) {
+        # no response can start before the peer's settings
+        table.ready_all[RequestSlot](?session.storage.live);
+        ret STEP_PROGRESS;
+    }
     if (event.kind == h3.EVENT_REQUEST_HEADERS) {
         ret open_request(session, event, now);
     }
@@ -1605,6 +1572,7 @@ fun apply_event(session: *Session, event: h3.Event,
             && copy_request_trailers(session, slot, event.headers);
         if (!h3.release_event[adapter.Adapter](?session.engine,
             event.stream_id, event.generation)) { ret STEP_ERROR; }
+        if (slot != nil) { wake_request(session, slot); }
         if (!copied) {
             if (slot != nil) {
                 if (!h3.cancel_stream[adapter.Adapter](?session.engine,
@@ -1617,6 +1585,7 @@ fun apply_event(session: *Session, event: h3.Event,
     }
     if (event.kind == h3.EVENT_STREAM_END) {
         val slot: *RequestSlot = request_for(session, event.stream_id);
+        if (slot != nil)                          { wake_request(session, slot); }
         if (slot != nil && !finish_inbound(slot)) { ret STEP_ERROR; }
         ret STEP_PROGRESS;
     }
@@ -1625,6 +1594,7 @@ fun apply_event(session: *Session, event: h3.Event,
         || event.kind == h3.EVENT_STREAM_ERROR) {
         val slot: *RequestSlot = request_for(session, event.stream_id);
         if (slot != nil) {
+            wake_request(session, slot);
             slot.body.inbound_complete = true;
             slot.inbound_complete      = true;
             ret progress_cancellation(slot, true);
@@ -1634,7 +1604,8 @@ fun apply_event(session: *Session, event: h3.Event,
     if (event.kind == h3.EVENT_GOAWAY) { ret STEP_PROGRESS; }
     if (event.kind == h3.EVENT_CLOSED) {
         session.engine_closed = true;
-        if (active_requests(session) == 0) {
+        table.ready_all[RequestSlot](?session.storage.live);
+        if (session.storage.live.count == 0) {
             session.state = CLOSED;
             ret STEP_DONE;
         }
@@ -1642,13 +1613,7 @@ fun apply_event(session: *Session, event: h3.Event,
     }
     if (event.kind == h3.EVENT_CANCELLED || event.kind == h3.EVENT_ERROR) {
         session.state = FAILED;
-        var i: usize = 0;
-        for (i < MAX_STREAMS) {
-            if (session.storage.requests_slots[i].live) {
-                progress_cancellation(?session.storage.requests_slots[i], true);
-            }
-            i = i + 1;
-        }
+        cancel_requests(session);
         ret STEP_PROGRESS;
     }
     h3.cancel_connection[adapter.Adapter](?session.engine);
@@ -1666,13 +1631,7 @@ pub fun step(session: *Session, now: time.Instant,
     if (pumped == STEP_ERROR) {
         h3.cancel_connection[adapter.Adapter](?session.engine);
         session.state = FAILED;
-        var failed_index: usize = 0;
-        for (failed_index < MAX_STREAMS) {
-            if (session.storage.requests_slots[failed_index].live) {
-                progress_cancellation(?session.storage.requests_slots[failed_index], true);
-            }
-            failed_index = failed_index + 1;
-        }
+        cancel_requests(session);
         session.last_step = STEP_ERROR;
         ret STEP_ERROR;
     }
@@ -1680,13 +1639,13 @@ pub fun step(session: *Session, now: time.Instant,
         session.last_step = STEP_PROGRESS;
         ret STEP_PROGRESS;
     }
-    if (active_requests(session) == 0 && session.engine_closed) {
+    if (session.storage.live.count == 0 && session.engine_closed) {
         session.state     = CLOSED;
         session.last_step = STEP_DONE;
         ret STEP_DONE;
     }
     if (session.state == FAILED) {
-        if (active_requests(session) == 0
+        if (session.storage.live.count == 0
             && h3.progress_close[adapter.Adapter](?session.engine)) {
             session.engine_closed = session.engine.state == h3.CLOSED;
             session.last_step     = STEP_PROGRESS;
@@ -1696,7 +1655,7 @@ pub fun step(session: *Session, now: time.Instant,
         ret STEP_BLOCKED;
     }
     if (session.state == CLOSING) {
-        if (!session.final_goaway_sent && active_requests(session) == 0
+        if (!session.final_goaway_sent && session.storage.live.count == 0
             && h3.finish_graceful[adapter.Adapter](?session.engine)) {
             session.final_goaway_sent = true;
             session.last_step         = STEP_PROGRESS;
@@ -1708,15 +1667,10 @@ pub fun step(session: *Session, now: time.Instant,
             ret STEP_PROGRESS;
         }
     }
-    val timed: h3.Event = tick(session);
-    if (timed.kind != h3.EVENT_NONE) {
-        val applied_timed: Step = apply_event(session, timed, now);
-        if (applied_timed != STEP_BLOCKED) {
-            session.last_step = applied_timed;
-            ret applied_timed;
-        }
-    }
-    val applied: Step = apply_event(session, poll(session), now);
+    var applied: Step = apply_event(session, poll(session), now);
+    wake_moved(session);
+    # what the event readied has its turn before the connection waits
+    if (applied == STEP_BLOCKED && has_ready(session)) { applied = STEP_PROGRESS; }
     session.last_step = applied;
     ret applied;
 }
@@ -1726,6 +1680,9 @@ pub fun step(session: *Session, now: time.Instant,
 pub fun advance(session: *Session, now: time.Instant,
     monotonic_ns: u64) Step {
     if (session == nil || !session.live) { ret STEP_ERROR; }
+    # a failed engine is no longer polled, so nothing names the request whose
+    # stream it closes
+    if (session.state == FAILED) { table.ready_all[RequestSlot](?session.storage.live); }
     var count: usize = 0;
     for (count < MAX_STEPS) {
         val progress: Step = step(session, now, monotonic_ns);
@@ -1749,54 +1706,15 @@ pub fun cancel_session(session: *Session) bool {
     if (session == nil || !session.live || session.state == CLOSED) { ret false; }
     val cancelled: bool = h3.cancel_connection[adapter.Adapter](?session.engine);
     session.state = FAILED;
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.storage.requests_slots[i].live) {
-            progress_cancellation(?session.storage.requests_slots[i], true);
-        }
-        i = i + 1;
-    }
+    cancel_requests(session);
     ret cancelled;
-}
-
-fun active_requests(session: *Session) usize {
-    var count: usize = 0;
-    var i:     usize = 0;
-    for (i < MAX_STREAMS) {
-        if (session.storage.requests_slots[i].live) { count = count + 1; }
-        i = i + 1;
-    }
-    ret count;
-}
-
-# the session has work no transport event announces: a request an exchange is
-# serving, or a finished session waiting to be released
-fun earliest(found: bool, candidate: u64, output: *u64) bool {
-    if (!found || candidate < @output) { @output = candidate; }
-    ret true;
 }
 
 # the earliest monotonic instant a request of this session must be stepped for a
 # deadline alone: its request deadline, or a pending service's wait deadline
 pub fun next_deadline(session: *Session, output: *u64) bool {
     if (session == nil || session.storage == nil || output == nil) { ret false; }
-    var found: bool  = false;
-    var i:     usize = 0;
-    for (i < MAX_STREAMS) {
-        val slot: *RequestSlot = ?session.storage.requests_slots[i];
-        if (slot.live && slot.exchange_live && slot.scope_live) {
-            val deadline: opt[time.Instant] = scope_deadline(?slot.storage.scope);
-            if (sel deadline.some) {
-                found = earliest(found, clock.to_ns(deadline.some), output);
-            }
-            var waited: u64 = 0;
-            if (slot.service_pending && call.wait_deadline(?slot.active_call, ?waited)) {
-                found = earliest(found, waited, output);
-            }
-        }
-        i = i + 1;
-    }
-    ret found;
+    ret table.next_due[RequestSlot](?session.storage.live, output);
 }
 
 # whether the session polls its engine, which takes every stream the transport
@@ -1806,26 +1724,27 @@ pub fun takes_news(session: *Session) bool {
         && (session.state == ACTIVE || session.state == CLOSING);
 }
 
-# a wake named the call of the request in slot `index`: its parked service is
-# re-entered on the next step, and no other request's is
-pub fun stir(session: *Session, index: u32) {
-    if (session == nil || session.storage == nil || !session.live
-        || index::usize >= MAX_STREAMS) { ret; }
-    val slot: *RequestSlot = ?session.storage.requests_slots[index::usize];
-    if (!slot.live || !slot.exchange_live || !slot.service_pending) { ret; }
-    call.stir(?slot.active_call, call.WAIT_WAKE);
+# a wake named the call of request `number`: the request has its turn on the
+# next step, with its service re-entered if it is parked, and no other request
+# does. a request that has gone is not found, whoever holds its memory now
+pub fun stir(session: *Session, number: u32) {
+    if (session == nil || session.storage == nil || !session.live) { ret; }
+    val slot: *RequestSlot = table.find[RequestSlot](?session.storage.live, number);
+    if (slot == nil || !slot.exchange_live) { ret; }
+    if (slot.service_pending)               { call.stir(?slot.active_call, call.WAIT_WAKE); }
+    wake_request(session, slot);
 }
 
-# whether a parked service of this session has had its named wait move, which
-# the next step re-enters
-pub fun stirred(session: *Session) bool {
-    if (session == nil || session.storage == nil || !session.live) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        val slot: *RequestSlot = ?session.storage.requests_slots[i];
-        if (slot.live && slot.exchange_live && slot.service_pending
-            && call.stirred(?slot.active_call)) { ret true; }
-        i = i + 1;
+# whether a request of this session is ready for a turn that would move it, or
+# the engine moved one that has yet to be told. one whose release was refused is
+# only tried again when something else runs the session
+pub fun has_ready(session: *Session) bool {
+    if (session == nil || session.storage == nil || !session.live)             { ret false; }
+    if (takes_news(session) && h3.has_moved[adapter.Adapter](?session.engine)) { ret true; }
+    var entry: *table.Entry[RequestSlot] = table.first_ready[RequestSlot](?session.storage.live);
+    for (entry != nil) {
+        if (entry.record.phase != REQUEST_RELEASING) { ret true; }
+        entry = table.next_ready[RequestSlot](entry);
     }
     ret false;
 }
@@ -1840,7 +1759,7 @@ pub fun release_status(pool: *Pool, sessions: *hedge_storage.Pair[SessionStorage
     index: usize) ReleaseStatus {
     val session: *Session = session_at(pool, sessions, index);
     if (session == nil || session.state != CLOSED
-        || active_requests(session) != 0) { ret RELEASE_FAILED; }
+        || session.storage.live.count != 0) { ret RELEASE_FAILED; }
     val engine_clear: bool = session.engine_started;
     if (session.engine_started) {
         if (!h3.destroy[adapter.Adapter](?session.engine)) {
@@ -1888,7 +1807,7 @@ pub fun snapshot(session: *Session) Snapshot {
     value.last_event      = session.last_event;
     value.last_step       = session.last_step;
     value.requests        = session.requests;
-    value.active_requests = active_requests(session);
+    value.active_requests = session.storage.live.count;
     ret value;
 }
 
@@ -1946,37 +1865,13 @@ test pool__grows_compacts_and_pins_records {
     ret 0;
 }
 
-#[testing]
-fun test_request_slot(slot: *RequestSlot,
-    storage: *RequestStorage) {
-    slot.storage = storage;
-    reset_request(slot);
-}
-
-test reset_request__clears_all_but_backing {
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    slot.storage              = ?storage;
-    slot.active_call.exchange = ?slot.exchange;
-    slot.active_call.listener = "stale";
-    slot.exchange.valid       = true;
-    slot.body.pending_output  = ?storage.stage[0];
-    reset_request(?slot);
-    if (slot.storage != ?storage || slot.body.data != ?storage.body_data[0]
-        || slot.active_call.exchange != nil || slot.active_call.listener != nil
-        || slot.exchange.valid || slot.body.pending_output != nil
-        || !slot.call_release_ok || slot.phase != REQUEST_FREE) { ret 1; }
-    ret 0;
-}
-
 test complete_pending_body__service_owns_pending_read {
     var scope: cancel.Scope;
     if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) {
         ret 1;
     }
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     slot.body.reader = body.init_reader((?slot.body)::ptr, body_read, body_finish,
         body_complete, body_release, body.OWNER_APPLICATION, 1, false, 0,
         body.limits(32, 8, 8), nil, ?scope);
@@ -2099,9 +1994,8 @@ test fill_response_stage__pending_read_completes {
         test_response_read, test_response_finish, test_response_complete,
         test_response_release, body.OWNER_APPLICATION, 1, false, 0,
         body.limits(16, 8, 8), nil, ?scope);
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     slot.response.body_kind   = message.BODY_READER;
     slot.response.body_reader = ?reader;
     if (fill_response_stage(?slot) != STEP_BLOCKED
@@ -2149,7 +2043,6 @@ fun test_exchange_slot(slot: *RequestSlot, scope: *cancel.Scope,
         ret false;
     }
     slot.exchange_live = true;
-    slot.live          = true;
     slot.phase         = REQUEST_SERVING;
     ret true;
 }
@@ -2165,9 +2058,8 @@ test progress_cancellation__starts_once_retries_finish {
         test_response_read, test_response_finish, test_response_complete,
         test_response_release, body.OWNER_APPLICATION, 1, false, 0,
         body.limits(16, 8, 8), nil, ?scope);
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     if (!test_exchange_slot(?slot, ?scope, ?reader, true)) { ret 2; }
     slot.service_pending = true;
     if (progress_cancellation(?slot, false) != STEP_BLOCKED
@@ -2195,9 +2087,8 @@ test regression__finished_request_deadline_skips_released_body {
         test_response_read, test_response_finish, test_response_complete,
         test_response_release, body.OWNER_APPLICATION, 1, false, 0,
         body.limits(16, 8, 8), nil, ?scope);
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     if (!test_exchange_slot(?slot, ?scope, ?reader, true)) { ret 2; }
     slot.headers_sent = true;
     if (fill_response_stage(?slot) != STEP_PROGRESS || !slot.body_done
@@ -2228,9 +2119,8 @@ test progress_cancellation__expiry_is_timeout {
         opt[time.Instant].some{time.Instant{sec: 1, nsec: 0}}))) {
         ret 1;
     }
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     if (!test_exchange_slot(?slot, ?scope, nil, true)) { ret 2; }
     cancel.expire(?scope, time.Instant{sec: 2, nsec: 0});
     if (!scope_timed_out(?scope)
@@ -2244,9 +2134,8 @@ test progress_cancellation__expiry_is_timeout {
 test progress_request_body__each_disposition {
     var deliver_scope: cancel.Scope;
     if (!operation_ok(cancel.make_root(?deliver_scope, opt[time.Instant].none{}))) { ret 1; }
-    var deliver_storage: RequestStorage;
-    var deliver:         RequestSlot;
-    test_request_slot(?deliver, ?deliver_storage);
+    var deliver: RequestSlot;
+    reset_request(?deliver);
     deliver.body.reader = body.init_reader((?deliver.body)::ptr,
         body_read, body_finish, body_complete, body_release,
         body.OWNER_APPLICATION, 1, false, 0, body.limits(16, 8, 8),
@@ -2265,9 +2154,8 @@ test progress_request_body__each_disposition {
 
     var reject_scope: cancel.Scope;
     if (!operation_ok(cancel.make_root(?reject_scope, opt[time.Instant].none{}))) { ret 6; }
-    var reject_storage: RequestStorage;
-    var reject:         RequestSlot;
-    test_request_slot(?reject, ?reject_storage);
+    var reject: RequestSlot;
+    reset_request(?reject);
     reject.body.reader = body.init_reader((?reject.body)::ptr,
         body_read, body_finish, body_complete, body_release,
         body.OWNER_APPLICATION, 1, false, 0, body.limits(16, 8, 8),
@@ -2281,9 +2169,8 @@ test progress_request_body__each_disposition {
 
     var drain_scope: cancel.Scope;
     if (!operation_ok(cancel.make_root(?drain_scope, opt[time.Instant].none{}))) { ret 8; }
-    var drain_storage: RequestStorage;
-    var drain:         RequestSlot;
-    test_request_slot(?drain, ?drain_storage);
+    var drain: RequestSlot;
+    reset_request(?drain);
     drain.body.reader = body.init_reader((?drain.body)::ptr,
         body_read, body_finish, body_complete, body_release,
         body.OWNER_APPLICATION, 1, false, 0, body.limits(16, 8, 8),
@@ -2363,9 +2250,8 @@ test finalize_call__runs_once_after_intercept {
     if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) {
         ret 1;
     }
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     var heap: A.Allocator;
     page.make(?heap);
     var test_wakes: hedge_wake.Queue;
@@ -2409,22 +2295,22 @@ test finalize_call__runs_once_after_intercept {
     ret 0;
 }
 
-# binds the call of the session's request slot `index` and parks its service on
-# `wait`, as a pending service leaves it
+# a live request on stream `id`, its service parked on `wait` as a pending
+# service leaves it
 #[testing]
-fun test_parked_request(session: *Session, index: usize, storage: *RequestStorage,
+fun test_parked_request(session: *Session, slot: *RequestSlot, id: u64,
     scope: *cancel.Scope, chunks: *hedge_storage.Chunks, wakes: *hedge_wake.Queue,
     wait: call.Wait) bool {
-    val slot: *RequestSlot = ?session.storage.requests_slots[index];
-    test_request_slot(slot, storage);
-    slot.index = index;
+    reset_request(slot);
+    slot.id = id;
+    table.add[RequestSlot](?session.storage.live, ?slot.entry, slot, number_of(id));
+    table.take_ready[RequestSlot](?session.storage.live);
     if (!test_exchange_slot(slot, scope, nil, false)
         || !call.make_memory(?slot.memory, chunks, hedge_storage.MIN_CHUNK)
         || !telemetry_trace.make_root(?slot.trace, false)
         || !call.bind(?slot.active_call, ?slot.exchange, ?slot.memory,
         ?slot.trace, 1, "test", false, hedge_wake.for_call(hedge_wake.waker(wakes, 1),
-        index::u32))) { ret false; }
-    slot.live            = true;
+        number_of(id)))) { ret false; }
     slot.exchange_live   = true;
     slot.service_pending = true;
     ret call.park(?slot.active_call, wait, 0) == exchange.SERVICE_PENDING;
@@ -2445,35 +2331,65 @@ test stir__only_matching_wait {
     var session:         Session;
     session.storage = ?session_storage;
     session.live    = true;
-    var i: usize = 0;
-    for (i < MAX_STREAMS) {
-        session_storage.requests_slots[i].live = false;
-        i                                      = i + 1;
-    }
-    var woken_storage: RequestStorage;
-    var body_storage:  RequestStorage;
-    if (!test_parked_request(?session, 0, ?woken_storage, ?scope, ?chunks, ?wakes,
-        call.WAIT_WAKE)
-        || !test_parked_request(?session, 1, ?body_storage, ?scope, ?chunks, ?wakes,
+    val live: *table.Table[RequestSlot] = ?session_storage.live;
+    table.reset[RequestSlot](live);
+    var woken:  RequestSlot;
+    var reader: RequestSlot;
+    if (!test_parked_request(?session, ?woken, 0, ?scope, ?chunks, ?wakes, call.WAIT_WAKE)
+        || !test_parked_request(?session, ?reader, 4, ?scope, ?chunks, ?wakes,
         call.WAIT_BODY)) { ret 3; }
-    val woken:  *RequestSlot = ?session_storage.requests_slots[0];
-    val reader: *RequestSlot = ?session_storage.requests_slots[1];
     # body bytes for the request waiting on a wake leave it parked
-    if (!complete_pending_body(woken) || stirred(?session)) { ret 4; }
-    # a wake naming the request waiting on its body leaves it parked, and one
-    # naming no request of this session stirs nothing
-    stir(?session, 1);
+    if (!complete_pending_body(?woken) || call.stirred(?woken.active_call)
+        || has_ready(?session)) { ret 4; }
+    # a wake naming no request of this session readies nothing, and one naming
+    # the request waiting on its body leaves its service parked
     stir(?session, 5);
-    if (stirred(?session)) { ret 5; }
+    if (has_ready(?session)) { ret 5; }
+    stir(?session, 1);
+    if (call.stirred(?reader.active_call)
+        || table.take_ready[RequestSlot](live) != ?reader) { ret 6; }
     # the wake its call names re-enters the request waiting on a wake, alone
     stir(?session, 0);
-    if (!call.stirred(?woken.active_call) || call.stirred(?reader.active_call)) { ret 6; }
+    if (!call.stirred(?woken.active_call) || call.stirred(?reader.active_call)
+        || live.waiting != 1 || table.take_ready[RequestSlot](live) != ?woken) { ret 7; }
     # and body bytes re-enter the request waiting on its body
-    if (!complete_pending_body(reader) || !call.stirred(?reader.active_call)
-        || !call.due(?reader.active_call, 1)) { ret 7; }
-    call.unpark(?woken.active_call);
-    call.unpark(?reader.active_call);
-    if (stirred(?session) || !operation_ok(cancel.dnit(?scope))) { ret 8; }
+    if (!complete_pending_body(?reader) || !call.stirred(?reader.active_call)
+        || !call.due(?reader.active_call, 1)) { ret 8; }
+    if (!operation_ok(cancel.dnit(?scope))) { ret 9; }
+    ret 0;
+}
+
+# a late wake names a request that has gone, and its memory may hold another
+test stir__stale_wake_does_no_harm {
+    var scope: cancel.Scope;
+    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 1; }
+    var heap: A.Allocator;
+    page.make(?heap);
+    var wakes:  hedge_wake.Queue;
+    var chunks: hedge_storage.Chunks;
+    if (!hedge_storage.make_chunks(?chunks, ?heap)
+        || !hedge_wake.make(?wakes, ?heap)) { ret 2; }
+    var session_storage: SessionStorage;
+    var session:         Session;
+    session.storage = ?session_storage;
+    session.live    = true;
+    val live: *table.Table[RequestSlot] = ?session_storage.live;
+    table.reset[RequestSlot](live);
+    var slot: RequestSlot;
+    if (!test_parked_request(?session, ?slot, 0, ?scope, ?chunks, ?wakes,
+        call.WAIT_WAKE)) { ret 3; }
+    table.remove[RequestSlot](live, ?slot.entry);
+    memory.raw_zero((?slot)::ptr, $size_of(RequestSlot));
+    if (!test_parked_request(?session, ?slot, 4, ?scope, ?chunks, ?wakes,
+        call.WAIT_WAKE)) { ret 4; }
+    stir(?session, 0);
+    if (has_ready(?session) || call.stirred(?slot.active_call)) { ret 5; }
+    stir(?session, 1);
+    if (!has_ready(?session) || !call.stirred(?slot.active_call)) { ret 6; }
+    # nor does one that finds the session gone
+    session.live = false;
+    stir(?session, 1);
+    if (!operation_ok(cancel.dnit(?scope))) { ret 7; }
     ret 0;
 }
 
@@ -2482,9 +2398,8 @@ test finalize_call__failure_marks_session {
     if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) {
         ret 1;
     }
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     var heap: A.Allocator;
     page.make(?heap);
     var test_wakes: hedge_wake.Queue;
@@ -2520,9 +2435,8 @@ test request_headers__connect_and_profile_bounds {
         authority:          view.view("example.test:443", 16),
         protocol:           view.view(nil, 0), status: 0,
         has_content_length: false, content_length: 0};
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
+    var slot: RequestSlot;
+    reset_request(?slot);
     var method_name: view.View;
     var raw_target:  view.View;
     if (!request_headers_supported(block)
@@ -2536,118 +2450,19 @@ test request_headers__connect_and_profile_bounds {
     extended.protocol = view.view("webtransport", 12);
     if (request_headers_supported(extended)) { ret 3; }
     val limits:     message.Limits = message.limits_default();
-    var configured: h3.Config      = session_config(limits, MAX_STREAMS);
+    var configured: h3.Config      = session_config(limits, MAX_REQUESTS);
     if (!profile_valid(configured)) { ret 4; }
     configured.inbound_qpack.max_field_count = FIELD_SLOTS + 1;
     if (profile_valid(configured)) { ret 5; }
     ret 0;
 }
 
-test response_headers__refuse_overflow {
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
-    val limits: message.Limits = message.limits_default();
-    if (!message.init_response(?slot.response, ?slot.storage.response_fields[0],
-        RESPONSE_FIELD_SLOTS, ?slot.storage.response_trailers[0],
-        RESPONSE_TRAILER_SLOTS, 1, limits)) { ret 1; }
-    var i: usize = 0;
-    for (i < RESPONSE_FIELD_SLOTS) {
-        if (message.add_field(?slot.response, field.Field{
-            name:      view.view("x-value", 7), value: view.view("ok", 2),
-            sensitive: false
-        }) != field.ADD_OK) { ret 2; }
-        i = i + 1;
-    }
-    var count: usize = 0;
-    if (!response_headers(?slot, ?count)
-        || count != RESPONSE_FIELD_SLOTS + 1) { ret 3; }
-    slot.response.fields.len = RESPONSE_FIELD_SLOTS + 1;
-    if (response_headers(?slot, ?count)) { ret 4; }
-    ret 0;
-}
-
-test response_headers__lowercase_names {
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
-    val limits: message.Limits = message.limits_default();
-    if (!message.init_response(?slot.response, ?slot.storage.response_fields[0],
-        RESPONSE_FIELD_SLOTS, ?slot.storage.response_trailers[0],
-        RESPONSE_TRAILER_SLOTS, 1, limits)) { ret 1; }
-    if (message.add_field(?slot.response, field.Field{
-        name:      view.view("Last-Modified", 13), value: view.view("x", 1),
-        sensitive: false
-    }) != field.ADD_OK) { ret 2; }
-    var count: usize = 0;
-    if (!response_headers(?slot, ?count) || count != 2) { ret 3; }
-    if (slot.storage.header_items[1].name.len != 13
-        || slot.storage.header_items[1].name.data[0] != 'l'
-        || slot.storage.header_items[1].name.data[5] != 'm') { ret 4; }
-    slot.response.trailers.items[0] = field.Field{name: view.view("Grpc-Status", 11),
-        value: view.view("0", 1), sensitive: false};
-    slot.response.trailers.len = 1;
-    if (!response_trailers(?slot)
-        || slot.storage.trailer_items[0].name.data[0] != 'g') { ret 5; }
-    ret 0;
-}
-
-test response_headers__name_scratch_boundary {
-    # the lowered names of one list fill the scratch at most exactly. a list
-    # whose names need one byte more, such as 32 uppercase names of the 256
-    # bytes a response field name may take (#376), is refused whole, with
-    # nothing written past the scratch. the session's field section limit, which
-    # counts every name, refuses such a list as well
+test session_config__sections_fit_name_scratch {
+    # the section limit counts every name, so a list that passes it has names
+    # the scratch can hold
     val configured: h3.Config = session_config(message.limits_default(), 1);
     if (!profile_valid(configured)
         || configured.outbound_qpack.max_field_section_bytes > names.NAME_BYTES) { ret 1; }
-    var storage: RequestStorage;
-    var slot:    RequestSlot;
-    test_request_slot(?slot, ?storage);
-    val limits: message.Limits = message.limits_default();
-    val length: usize          = limits.response_fields.max_name_bytes;
-    var text:   [RESPONSE_FIELD_SLOTS * 256]u8;
-    if (length != 256 || names.NAME_BYTES % length != 0) { ret 2; }
-    var i: usize = 0;
-    for (i < RESPONSE_FIELD_SLOTS * length) {
-        text[i] = 'A' + (i % 26)::u8;
-        i       = i + 1;
-    }
-    val fit:   usize = names.NAME_BYTES / length;
-    var round: usize = 0;
-    for (round < 3) {
-        # the scratch filled exactly, one name more, then every slot
-        var fields: usize = fit;
-        if (round == 1) { fields = fit + 1; }
-        or (round == 2) { fields = RESPONSE_FIELD_SLOTS; }
-        if (!message.init_response(?slot.response, ?slot.storage.response_fields[0],
-            RESPONSE_FIELD_SLOTS, ?slot.storage.response_trailers[0],
-            RESPONSE_TRAILER_SLOTS, 1, limits)) { ret 3; }
-        i = 0;
-        for (i < fields) {
-            if (message.add_field(?slot.response, field.Field{
-                name:  view.view(?text[i * length], length),
-                value: view.view("v", 1), sensitive: false
-            }) != field.ADD_OK) { ret 4; }
-            i = i + 1;
-        }
-        var count:   usize = 0;
-        val lowered: bool  = response_headers(?slot, ?count);
-        if (slot.storage.names.used > names.NAME_BYTES) { ret 5; }
-        if (round == 0) {
-            if (!lowered || count != fit + 1 || slot.storage.names.used != names.NAME_BYTES) {
-                ret 6;
-            }
-            i = 1;
-            for (i < count) {
-                val name: view.View = slot.storage.header_items[i].name;
-                if (name.len != length || name.data[0] != text[(i - 1) * length] + 32) { ret 7; }
-                i = i + 1;
-            }
-        }
-        or (lowered) { ret 8; }
-        round = round + 1;
-    }
     ret 0;
 }
 
@@ -2663,7 +2478,13 @@ test scratch__holds_two_max_fields {
     ret 0;
 }
 
-test request_storage__borrowed_and_released {
+test request_record__fills_its_pool_class {
+    # a byte more and each request costs the next class, twice this one
+    if (hedge_memory.charged($size_of(RequestSlot)) != 32768) { ret 1; }
+    ret 0;
+}
+
+test request_record__borrowed_and_released {
     var pages: A.Allocator;
     page.make(?pages);
     var pool: hedge_memory.Memory;
@@ -2678,28 +2499,31 @@ test request_storage__borrowed_and_released {
     session.storage = ?session_storage;
     session.source  = hedge_memory.borrowed_source(?lender);
     session.account = ?account;
-    # an idle session borrows no request storage
+    table.reset[RequestSlot](?session_storage.live);
+    # an idle session borrows no request's record
     val idle_start: hedge_memory.Snapshot = hedge_memory.snapshot(?pool);
     if (idle_start.lanes[hedge_memory.LANE_REQUEST::usize].held != 0) { ret 3; }
-    # each claimed request borrows its buffers from the request lane
-    val first: *RequestSlot = free_request(?session);
-    if (first == nil || !first.storage_held || first.storage == nil) { ret 4; }
-    first.live = true;
-    val second: *RequestSlot = free_request(?session);
-    if (second == nil || second == first || !second.storage_held) { ret 5; }
-    second.live = true;
+    # each request borrows its own from the request lane
+    val first:  *RequestSlot = take_request(?session, 0);
+    val second: *RequestSlot = take_request(?session, 4);
+    if (first == nil || second == nil || second == first
+        || request_for(?session, 0) != first || request_for(?session, 4) != second) { ret 4; }
     val active: hedge_memory.Snapshot = hedge_memory.snapshot(?pool);
     if (active.lanes[hedge_memory.LANE_REQUEST::usize].held
-        < 2 * $size_of(RequestStorage)) { ret 6; }
-    # retiring each request returns its buffers, so an idle connection holds none
-    release_request_storage(?session, first);
-    first.live = false;
-    release_request_storage(?session, second);
-    second.live = false;
+        < 2 * $size_of(RequestSlot)) { ret 6; }
+    # and past the lane's budget one is refused at once, with nothing taken
+    var taken: usize = 2;
+    for (taken < 64 && take_request(?session, taken::u64 * 4) != nil) { taken = taken + 1; }
+    if (taken == 64 || session_storage.live.count != taken) { ret 5; }
+    # retiring each gives it back, so an idle connection holds none
+    for (table.first[RequestSlot](?session_storage.live) != nil) {
+        drop_request(?session, table.first[RequestSlot](?session_storage.live).record);
+    }
+    if (request_for(?session, 0) != nil) { ret 6; }
     val idle_end: hedge_memory.Snapshot = hedge_memory.snapshot(?pool);
     if (idle_end.lanes[hedge_memory.LANE_REQUEST::usize].held != 0) { ret 7; }
     if (idle_end.lanes[hedge_memory.LANE_REQUEST::usize].peak
-        < $size_of(RequestStorage)) { ret 8; }
+        < $size_of(RequestSlot)) { ret 8; }
     if (!hedge_memory.close(?pool, ?account) || !hedge_memory.destroy(?pool)) { ret 9; }
     ret 0;
 }
