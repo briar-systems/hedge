@@ -1,8 +1,9 @@
 # hedge, Caddy and nginx
 
 Caddy does the same job as hedge from one static binary, so it is the closest
-comparison. nginx is the bar for speed. This is where hedge 0.25.0 stands beside
-both, from the run in [`results/2026-12-24-D00.md`](results/2026-12-24-D00.md).
+comparison. nginx is the bar for speed. This is where hedge 0.27.0 stands beside
+both, from the run in
+[`results/2026-12-24-D00-0.27.0.md`](results/2026-12-24-D00-0.27.0.md).
 
 ## Speed
 
@@ -13,33 +14,30 @@ at 64 and 256 connections, in microseconds:
 
 | protocol | hedge | Caddy | nginx | hedge to Caddy | hedge to nginx |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| HTTP/1.1, cleartext | 170 | 132 | 44 | 1.3x | 3.9x |
-| HTTP/1.1 over TLS 1.3 | 395 | 264 | 148 | 1.5x | 2.7x |
-| HTTP/2 over TLS 1.3 | 593 | 432 | 172 | 1.4x | 3.4x |
-| HTTP/3 over QUIC | 589 | 512 | 264 | 1.2x | 2.2x |
+| HTTP/1.1, cleartext | 89 | 131 | 44 | 0.7x | 2.0x |
+| HTTP/1.1 over TLS 1.3 | 271 | 254 | 145 | 1.1x | 1.9x |
+| HTTP/2 over TLS 1.3 | 266 | 431 | 173 | 0.6x | 1.5x |
+| HTTP/3 over QUIC | 548 | 491 | 258 | 1.1x | 2.1x |
 
 The means hide a split by size. At 64 connections:
 
 | protocol | 1 KiB: hedge | Caddy | nginx | 1 MiB: hedge | Caddy | nginx |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| HTTP/1.1, cleartext | 54 | 96 | 22 | 727 | 223 | 140 |
-| HTTP/1.1 over TLS 1.3 | 84 | 98 | 29 | 2,844 | 1,093 | 1,197 |
-| HTTP/2 over TLS 1.3 | 140 | 151 | 32 | 4,402 | 1,870 | 1,405 |
-| HTTP/3 over QUIC | 49 | 155 | 28 | 7,547 | 2,478 | 2,790 |
+| HTTP/1.1, cleartext | 55 | 96 | 21 | 193 | 222 | 140 |
+| HTTP/1.1 over TLS 1.3 | 83 | 94 | 27 | 1,468 | 1,099 | 1,202 |
+| HTTP/2 over TLS 1.3 | 87 | 150 | 32 | 1,313 | 1,906 | 1,384 |
+| HTTP/3 over QUIC | 46 | 144 | 26 | 5,853 | 2,690 | 2,812 |
 
 **Small responses.** hedge costs less than Caddy on every protocol, from slightly
-less on HTTP/2 to a third on HTTP/3. nginx costs less than half of hedge except on
-HTTP/3.
+less on HTTP/1.1 over TLS to a third on HTTP/3. nginx costs less than half of hedge
+except on HTTP/3.
 
-**Large responses.** hedge costs 2.4 to 3.3 times what Caddy does. Profiles put
-most of it in three places:
+**Large responses.** hedge costs less than Caddy over cleartext and HTTP/2, and is
+near nginx on HTTP/2. Two gaps remain:
 
-- Cleartext files are read into memory and written out again. Caddy and nginx
-  hand the file to the kernel with `sendfile`.
-- AES-GCM takes three passes over each record, to encrypt, combine and
-  authenticate. OpenSSL and Go do it in one.
-- HTTP/2 fills its TLS records only half, so it seals and writes twice as many. In
-  HTTP/3 the work done for each packet is spread over many small steps.
+- HTTP/1.1 over TLS costs 1.3 times what Caddy does.
+- HTTP/3 costs 2.2 times what Caddy does. The work done for each packet is spread
+  over many small steps.
 
 An HTTP/3 connection is also served by one worker, so it moves what one core can.
 The HTTP/3 rates of all three servers are floors, as [the README](README.md)
@@ -51,9 +49,9 @@ Peaks over the whole matrix, with every listener open, QUIC included:
 
 | server | lowest cell | highest cell |
 | --- | ---: | ---: |
-| hedge | 53 MiB | 165 MiB |
-| Caddy | 50 MiB | 101 MiB |
-| nginx | 77 MiB | 458 MiB |
+| hedge | 85 MiB | 165 MiB |
+| Caddy | 67 MiB | 119 MiB |
+| nginx | 77 MiB | 459 MiB |
 
 nginx is seventeen processes here, and pages they share are counted once for each,
 so its figures are high. hedge's bounds are declared: connections, requests and
@@ -101,4 +99,4 @@ certificate handling are all Mach.
 Use nginx when throughput for each core decides it, and Caddy when a site should
 work with the least configuration. Both have years of production use that hedge
 doesn't. hedge suits a deployment that wants bounded memory, checked configuration
-and a stack without C, and serves mostly small responses.
+and a stack without C.

@@ -63,12 +63,11 @@ cpu_tolerance="${LOAD_SCALE_CPU_TOLERANCE:-50}"
 quic_keepalive="${LOAD_SCALE_QUIC_KEEPALIVE:-15}"
 per_client="${LOAD_SCALE_PER_CLIENT:-10000}"
 timers_per="${LOAD_SCALE_TIMERS_PER:-1}"
-# bytes per connection achieved on dev for 0.7.0 (#214), release build on
-# linux-x86_64, 1000 to 10000 connections, transparent huge pages off. the
-# measured run is in test/load/README.md.
-pin_tcp="${LOAD_SCALE_PIN_TCP:-13956}"
-pin_tls="${LOAD_SCALE_PIN_TLS:-29591}"
-pin_quic="${LOAD_SCALE_PIN_QUIC:-111857}"
+# bytes per connection achieved for 0.27.0, mach 8.24.6 release build on
+# linux-x86_64, 1000 to 10000 connections, transparent huge pages off
+pin_tcp="${LOAD_SCALE_PIN_TCP:-13342}"
+pin_tls="${LOAD_SCALE_PIN_TLS:-17920}"
+pin_quic="${LOAD_SCALE_PIN_QUIC:-37116}"
 
 # what a TCP or TLS server keeps after its connections leave, above its idle
 # baseline, term by term. measured page by page on std 7.4.0, release build,
