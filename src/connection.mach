@@ -51,6 +51,7 @@ use std.chrono.time;
 use io_error:     std.io.error;
 use io_lifecycle: std.io.lifecycle;
 use io_runtime:   std.io.runtime;
+use io_stream:    std.io.stream;
 use std.memory.buffers;
 use std.net.ip;
 use std.sync.cancel;
@@ -76,10 +77,12 @@ fun runtime_ok(outcome: err[io_error.Error]) bool {
     ret sel outcome.ok;
 }
 
-pub val PIPELINE_DEPTH:         usize = schema.MAX_PIPELINE_DEPTH;
-pub val TRANSPORT_SLOTS:        usize = 4;
-pub val READ_BYTES:             usize = 8192;
-pub val WRITE_BYTES:            usize = 32768;
+pub val PIPELINE_DEPTH:  usize = schema.MAX_PIPELINE_DEPTH;
+pub val TRANSPORT_SLOTS: usize = 4;
+pub val READ_BYTES:      usize = 8192;
+pub val WRITE_BYTES:     usize = 32768;
+# the most one write takes from a file, so a fast client does not keep its worker
+pub val FILE_SEND_BYTES:        usize = 1048576;
 pub val RESPONSE_FIELD_SLOTS:   usize = 32;
 pub val RESPONSE_TRAILER_SLOTS: usize = 8;
 pub val INFORMATIONAL_SLOTS:    usize = 4;
@@ -125,6 +128,7 @@ pub val CLOSE_HTTP2:    CloseWait = 2;
 pub val CLOSE_HTTP1:    CloseWait = 3;
 pub val CLOSE_PROLOGUE: CloseWait = 4;
 pub val CLOSE_TLS:      CloseWait = 5;
+pub val CLOSE_FILE:     CloseWait = 6;
 
 pub fun close_wait_text(wait: CloseWait) str {
     if (wait == CLOSE_BODY)     { ret "its exchange's request body to be released"; }
@@ -132,6 +136,7 @@ pub fun close_wait_text(wait: CloseWait) str {
     if (wait == CLOSE_HTTP1)    { ret "the HTTP/1 engine's transport close"; }
     if (wait == CLOSE_PROLOGUE) { ret "its prologue read"; }
     if (wait == CLOSE_TLS)      { ret "the TLS session's operations to settle"; }
+    if (wait == CLOSE_FILE)     { ret "a file on its way to the client"; }
     ret "nothing";
 }
 
@@ -296,6 +301,7 @@ pub rec Connection {
     stage_offset:       usize;
     body_done:          bool;
     body_chunks:        u64;
+    file_sends:         u64;
     request_body:       RequestBody;
     request:            message.Request;
     response:           message.Response;
@@ -481,6 +487,17 @@ fun submit_write(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
         ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_WRITE)};
     }
     ret hedge_socket.submit_write(?owner.socket, scope, buffer, length,
+        (?owner.contexts[index])::usize);
+}
+
+fun submit_file(context: ptr, scope: *cancel.Scope, file: io_stream.File, offset: u64,
+    length: usize, token_context: usize) res[io_runtime.Token, io_error.Error] {
+    val owner: *Connection = context::*Connection;
+    val index: usize       = operation_for(owner, token_context);
+    if (index >= TRANSPORT_SLOTS) {
+        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_WRITE)};
+    }
+    ret hedge_socket.submit_send_file(?owner.socket, scope, file, offset, length,
         (?owner.contexts[index])::usize);
 }
 
@@ -816,6 +833,7 @@ pub fun make(
         submit_write:          submit_write,
         submit_shutdown_write: submit_shutdown,
         submit_close:          submit_close,
+        submit_file:           submit_file,
     };
     if (!transport.make_runtime_adapter(?owner.adapter, ?owner.runtime_stream, transport.PLAINTEXT)) {
         ret false;
@@ -1454,6 +1472,7 @@ fun make_exchange(owner: *Connection, slot: usize, now: time.Instant) u8 {
     owner.stage_offset           = 0;
     owner.body_done              = false;
     owner.body_chunks            = 0;
+    owner.file_sends             = 0;
     owner.service_pending        = false;
     ret SETUP_OK;
 }
@@ -1627,6 +1646,19 @@ fun release_stage(owner: *Connection) {
     owner.stage_offset = 0;
 }
 
+# let the kernel send the body from its file. idle when its bytes have to be read:
+# the body is no file, the connection is encrypted, or a recorder takes a copy
+fun send_from_file(owner: *Connection) Step {
+    if (call.records_body(?owner.active_call)) { ret STEP_IDLE; }
+    val offered: connection.Offer = connection.offer_file(?owner.engine, owner.active_slot,
+        owner.response.body_reader, FILE_SEND_BYTES);
+    if (offered.status == connection.OFFER_BODY)    { ret STEP_IDLE; }
+    if (offered.status == connection.OFFER_ERROR)   { ret STEP_ERROR; }
+    if (offered.status == connection.OFFER_BLOCKED) { ret STEP_BLOCKED; }
+    if (connection.file_pending(?owner.engine))     { owner.file_sends = owner.file_sends + 1; }
+    ret STEP_PROGRESS;
+}
+
 # pull from the response body into the staging buffer and hand it to the
 # serializer
 #
@@ -1641,6 +1673,8 @@ fun advance_response(owner: *Connection, now: time.Instant) Step {
         owner.stage_length = 0;
         if (!owner.body_done) {
             if (owner.response.body_kind == message.BODY_READER) {
+                val sent: Step = send_from_file(owner);
+                if (sent != STEP_IDLE)    { ret sent; }
                 if (!ensure_stage(owner)) { ret STEP_BLOCKED; }
                 val reader:   *body.Reader  = owner.response.body_reader;
                 val progress: body.Progress = response_body_progress(reader,
@@ -2399,6 +2433,13 @@ pub fun close(owner: *Connection) bool {
     # a live exchange must settle before the connection goes away, or a service
     # holding a resource in its body reader never gets its release call
     if (owner.exchange_live) {
+        # settling closes the body's file, which a send still under way reads. the
+        # cancellation above ends it, and its completion brings the close back
+        if (owner.engine_live && owner.h2_session == h2.NO_SESSION
+            && connection.file_pending(?owner.engine) && owner.engine.write_pending) {
+            owner.close_wait = CLOSE_FILE;
+            ret false;
+        }
         val settled: exchange.FinishStatus = settle_exchange_close(owner);
         if (settled == exchange.FINISH_BODY_PENDING) {
             owner.close_wait = CLOSE_BODY;
@@ -2500,6 +2541,7 @@ pub rec Snapshot {
     setup_failure:    Setup;
     request_failure:  message.RequestStatus;
     body_chunks:      u64;
+    file_sends:       u64;
     requests:         u64;
     exchange_live:    bool;
     response_started: bool;
@@ -2513,7 +2555,7 @@ pub fun snapshot(owner: *Connection) Snapshot {
         ret Snapshot{state: CLOSED, protocol: selection.NONE,
             refusal:         prologue.REFUSED_NONE, secure: false, forwarded_peer: false,
             engine_state:    0, engine_error: 0,
-            last_event:      connection.EVENT_NONE, last_step: STEP_IDLE, setup_failure: SETUP_OK, request_failure: 0, body_chunks: 0, requests: 0,
+            last_event:      connection.EVENT_NONE, last_step: STEP_IDLE, setup_failure: SETUP_OK, request_failure: 0, body_chunks: 0, file_sends: 0, requests: 0,
             exchange_live:   false, response_started: false, service_pending: false,
             response_status: 0, stage_held: false};
     }
@@ -2530,6 +2572,7 @@ pub fun snapshot(owner: *Connection) Snapshot {
         setup_failure:    owner.setup_failure,
         request_failure:  owner.request_failure,
         body_chunks:      owner.body_chunks,
+        file_sends:       owner.file_sends,
         requests:         owner.requests,
         exchange_live:    owner.exchange_live,
         response_started: owner.response_started,

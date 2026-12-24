@@ -226,7 +226,7 @@ The static service owns path normalization, root confinement, index selection, m
 
 Filesystem paths are never constructed by concatenating an untrusted request target. Resolution works from normalized decoded segments against an opened root. Symlink policy is explicit. File identity is revalidated when required by the platform.
 
-Small files may use bounded memory reads. Large files use platform transfer or asynchronous file I/O when available. TLS and QUIC paths use bounded buffers because kernel file-to-socket transfer cannot cross encrypted userspace records directly.
+A body of 64 KiB or more is lent to the HTTP/1.1 engine as a range of its open file. Over cleartext the kernel sends it to the socket, at most 1 MiB at a time so one client does not keep its worker. The file stays open until a send has settled, which a closing connection waits for. Everything else is read through a bounded buffer: a smaller body, a response a recorder copies for the cache, HTTP/2, TLS and QUIC, which encrypt or frame the bytes in userspace, and a file system that cannot send this way.
 
 ## Reverse proxy
 

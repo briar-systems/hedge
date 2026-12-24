@@ -12,6 +12,7 @@ use static_files: hedge.service.static;
 use hedge.test.runtime.wire;
 use hedge.testing;
 use http.core.status;
+use http_connection: http.h1.connection;
 use http.router.router;
 use heap_allocator: std.allocator;
 use std.allocator.page;
@@ -80,6 +81,22 @@ fun write_text(path: str, text: str) bool {
     ret write_file(path, text::*u8, str_len(text));
 }
 
+# a file of `length` bytes that repeats `data`
+fun write_repeated(path: str, data: *u8, size: usize, length: usize) bool {
+    val created: res[stream.File, io_error.Error] = filesystem.create(path, 420);
+    if (sel created.err) { ret false; }
+    var handle:  stream.File = created.ok;
+    var written: usize       = 0;
+    for (written < length) {
+        val wrote: res[usize, io_error.Error] = file.write_at(handle, data, size, written::u64);
+        if (sel wrote.err) { brk; }
+        if (wrote.ok == 0) { brk; }
+        written = written + wrote.ok;
+    }
+    stream.close(?handle);
+    ret written == length;
+}
+
 # truncating in place keeps the inode, so a descriptor already open for a
 # response sees the representation shrink underneath it
 fun truncate_in_place(path: str) bool {
@@ -98,8 +115,9 @@ fun fill(buffer: *u8, length: usize) {
     }
 }
 
-val LARGE_BYTES:    usize = 131072;
-val VOLATILE_BYTES: usize = 65536;
+val LARGE_BYTES: usize = 131072;
+# past what one send takes, so part of it is still to come when it shrinks
+val VOLATILE_BYTES: usize = 8 * connection.FILE_SEND_BYTES;
 
 # tests run as parallel processes, so every one owns a private tree
 val PATH_ROOT:     usize = 0;
@@ -177,8 +195,8 @@ fun build_tree(harness: *Harness) bool {
     if (!write_file(path_of(harness, PATH_LARGE), ?large[0], LARGE_BYTES)) { ret false; }
     if (!sized(path_of(harness, PATH_LARGE), LARGE_BYTES))                 { ret false; }
     # the shrink test damages its own copy, so the shared one stays trustworthy
-    if (!write_file(path_of(harness, PATH_VOLATILE), ?large[0], VOLATILE_BYTES)) { ret false; }
-    if (!sized(path_of(harness, PATH_VOLATILE), VOLATILE_BYTES))                 { ret false; }
+    if (!write_repeated(path_of(harness, PATH_VOLATILE), ?large[0], LARGE_BYTES, VOLATILE_BYTES)) { ret false; }
+    if (!sized(path_of(harness, PATH_VOLATILE), VOLATILE_BYTES))                                  { ret false; }
     # a relative symlink that climbs out of the root, and one that leaves by absolute path
     var escape:   [256]u8;
     var absolute: [256]u8;
@@ -681,11 +699,11 @@ test body__shrink_mid_response_fails {
         shutdown(harness);
         ret 3;
     }
-    # let the head and the first buffer go out, then shrink the same inode. the
+    # let the head and the first part go out, then shrink the same inode. the
     # server takes several turns to get there, so the response is watched
     # rather than given a fixed number of them
     var rounds: usize = 0;
-    for (connection.snapshot(serve.slot_connection(?harness.runtime, 0)).body_chunks == 0
+    for (connection.snapshot(serve.slot_connection(?harness.runtime, 0)).file_sends == 0
         && rounds < 1000) {
         serve.poll(?quic_controls, ?harness.runtime, 2);
         rounds = rounds + 1;
@@ -695,25 +713,25 @@ test body__shrink_mid_response_fails {
         shutdown(harness);
         ret 4;
     }
-    var received:   [LARGE_BYTES + 4096]u8;
-    val total:      usize               = wire.drain(?harness.runtime, ?client, ?received[0], LARGE_BYTES + 4096);
+    var received:   [LARGE_BYTES]u8;
+    var scratch:    [LARGE_BYTES]u8;
+    val first:      usize               = wire.drain(?harness.runtime, ?client, ?received[0], LARGE_BYTES);
+    var total:      usize               = first;
     var view_state: connection.Snapshot = connection.snapshot(serve.slot_connection(?harness.runtime, 0));
-    # drain stops at the first quiet stretch, which a slow host can reach before
-    # the server has read the shrunken file. the client stays open meanwhile, so
-    # only the server can end the connection.
+    # the client stays open and reads on, so only the server can end the connection
     var settle: usize = 0;
     for (view_state.state == connection.ACTIVE && settle < 1000) {
-        serve.poll(?quic_controls, ?harness.runtime, 2);
+        total      = total + wire.drain(?harness.runtime, ?client, ?scratch[0], LARGE_BYTES);
         view_state = connection.snapshot(serve.slot_connection(?harness.runtime, 0));
         settle     = settle + 1;
     }
     tcp.stream_close(?client);
     shutdown(harness);
-    if (total == 0 || !status_is(?received[0], total, "HTTP/1.1 200 OK\r\n")) { ret 5; }
-    val head: usize = wire.body_offset(?received[0], total);
+    if (total == 0 || !status_is(?received[0], first, "HTTP/1.1 200 OK\r\n")) { ret 5; }
+    val head: usize = wire.body_offset(?received[0], first);
     if (head == 0) { ret 6; }
     # the client must never see a complete, silently short representation
-    if (total - head == LARGE_BYTES)           { ret 7; }
+    if (total - head >= VOLATILE_BYTES)        { ret 7; }
     if (view_state.state == connection.ACTIVE) { ret 8; }
     # the response staging buffer is borrowed only while a body is in flight, so
     # a settled connection holds none of it
@@ -759,9 +777,81 @@ test body__large_file_streams_bounded_and_intact {
         if (received[head + i] != expected[i]) { ret 8; }
         i = i + 1;
     }
-    # the body reached the wire in many bounded reads rather than one whole-file
-    # read, so the memory a response costs does not scale with the file
-    val minimum: u64 = (LARGE_BYTES / connection.WRITE_BYTES)::u64;
-    if (view_state.body_chunks < minimum) { ret 9; }
+    # the kernel sent it from the file, so the response held none of its bytes
+    if (view_state.file_sends == 0 || view_state.body_chunks != 0) { ret 9; }
+    ret 0;
+}
+
+test body__range_of_large_file_is_sent_from_it {
+    val harness: *Harness = testing.heap[Harness](1);
+    if (!boot(harness, 12, false, "out/fixture-range-send")) {
+        shutdown(harness);
+        ret 1;
+    }
+    var received: [LARGE_BYTES + 4096]u8;
+    var expected: [LARGE_BYTES]u8;
+    var client:   tcp.Stream;
+    if (!wire.connect(harness.endpoint, ?client)
+        || !wire.send(?client, "GET /assets/large.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=1001-90000\r\n\r\n")) {
+        shutdown(harness);
+        ret 2;
+    }
+    val total:      usize               = wire.drain(?harness.runtime, ?client, ?received[0], LARGE_BYTES + 4096);
+    val view_state: connection.Snapshot = connection.snapshot(serve.slot_connection(?harness.runtime, 0));
+    # the same connection answers a small file with one buffer, as before
+    var again: [RESPONSE_BYTES]u8;
+    val sent:  bool  = wire.send(?client, "GET /assets/data.txt HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    val small: usize = wire.collect(?harness.runtime, ?client, ?again[0], RESPONSE_BYTES, "plain representation");
+    tcp.stream_close(?client);
+    shutdown(harness);
+    if (!status_is(?received[0], total, "HTTP/1.1 206")) { ret 3; }
+    val head: usize = wire.body_offset(?received[0], total);
+    if (head == 0 || total - head != 89000)                        { ret 4; }
+    if (view_state.file_sends == 0 || view_state.body_chunks != 0) { ret 5; }
+    fill(?expected[0], LARGE_BYTES);
+    var i: usize = 0;
+    for (i < 89000) {
+        if (received[head + i] != expected[1001 + i]) { ret 6; }
+        i = i + 1;
+    }
+    if (!sent || small == 0) { ret 7; }
+    ret 0;
+}
+
+test stop__waits_for_a_file_on_its_way {
+    var quic_controls: quic_runtime.ControlView;
+    val harness:       *Harness = testing.heap[Harness](1);
+    if (!boot(harness, 13, false, "out/fixture-stop-send")) {
+        shutdown(harness);
+        ret 1;
+    }
+    var client: tcp.Stream;
+    # a client that asks again and again and reads nothing fills the socket, so a
+    # send stays under way
+    if (!wire.connect(harness.endpoint, ?client) || !wire.shrink_receive_buffer(?client, 2048)) {
+        shutdown(harness);
+        ret 2;
+    }
+    var owner:  *connection.Connection = nil;
+    var rounds: usize                  = 0;
+    var asked:  usize                  = 0;
+    for (rounds < 2000 && !(asked == 200 && owner.engine.write_pending
+        && http_connection.file_pending(?owner.engine))) {
+        if (asked < 200 && wire.send(?client, "GET /assets/large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")) {
+            asked = asked + 1;
+        }
+        serve.poll(?quic_controls, ?harness.runtime, 1);
+        owner  = serve.slot_connection(?harness.runtime, 0);
+        rounds = rounds + 1;
+    }
+    val pending: bool = http_connection.file_pending(?owner.engine);
+    # the file is closed once the send has settled, never under it
+    val held: bool = !connection.close(owner) && connection.close_wait(owner) == connection.CLOSE_FILE;
+    val lent: bool = owner.exchange_live;
+    shutdown(harness);
+    tcp.stream_close(?client);
+    if (!pending)                                                { ret 3; }
+    if (!held || !lent)                                          { ret 4; }
+    if (owner.state != connection.CLOSED || owner.exchange_live) { ret 5; }
     ret 0;
 }
