@@ -12,6 +12,10 @@
 - `mach-std` 11.4.0 is taken too, which sends a batch of datagrams with one system call on Linux. HTTP/3 responses of 64 KB and up cost about a tenth less CPU.
 - An idle HTTP/3 connection takes about 38 KiB less memory (#528). The buffers for the client's control and QPACK streams, the QPACK tables and the instruction queues are borrowed from the connection's memory budget while they are in use, where every connection kept them for life.
 
+### Fixed
+
+- A debug build no longer stops with "a connection holds work and nothing queues it" while an HTTP/3 connection's datagrams are on their way out (#535). Release builds do not make that check.
+
 ## [0.24.0] - 2026-12-23
 
 ### Changed
