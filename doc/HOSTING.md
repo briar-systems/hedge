@@ -123,7 +123,7 @@ hedge calls `serve(ctx, active)` for each request routed to the handler. `active
 
 **Waiting.** A handler never blocks the worker it runs on. It parks instead, naming what it waits for:
 
-- `WAIT_BODY`: the request body. hedge enters the handler again when more of the body has arrived.
+- `WAIT_BODY`: the request body. hedge enters the handler again when more of the body has arrived. A client that sent `Expect: 100-continue` is told to go on when a handler first waits this way, so check the head and refuse before reading.
 - `WAIT_WAKE`: something the handler handed `call.waker(active)` to. hedge enters the handler again once that waker is woken.
 - `deadline_ns`: a monotonic instant on `hedge.clock`. hedge enters the handler again once it passes, whether or not anything else moved.
 

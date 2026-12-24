@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A client that sends `Expect: 100-continue` is told to go on when a handler first waits for the body, on HTTP/1.1, HTTP/2 and HTTP/3 (#540). hedge never answered it, so such a client waited out its own timer first, which is a second for curl. A handler that answers without reading refuses the body, so the client never sends it, and an HTTP/1.1 connection then closes. The proxy answers the expectation itself and no longer passes it upstream.
+
 ## [0.25.0] - 2026-12-24
 
 ### Added

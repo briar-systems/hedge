@@ -18,6 +18,7 @@ use http_date: hedge.http.date;
 use hedge.listener;
 use hedge.memory;
 use hedge.operation;
+use hedge.protocol.expect;
 use hedge.protocol.h2;
 use hedge.protocol.prologue;
 use hedge.protocol.proxy_protocol;
@@ -246,6 +247,7 @@ rec RequestBody {
     next_token:       u64;
     pending_output:   *u8;
     pending_capacity: usize;
+    expectation:      expect.Expectation;
 }
 
 pub rec Connection {
@@ -876,6 +878,9 @@ pub fun pending_work(owner: *Connection) bool {
     if (owner.rejecting && !owner.engine.write_pending && !owner.engine.memory_blocked) {
         ret true;
     }
+    # a client waiting to be told to send its body
+    if (owner.exchange_live && !owner.response_started && go_ahead_pending(owner)
+        && !owner.engine.write_pending && !owner.engine.memory_blocked) { ret true; }
     # a parked service whose named wait moved is re-entered by the next step
     ret owner.exchange_live && owner.service_pending && call.stirred(?owner.active_call);
 }
@@ -1275,6 +1280,13 @@ fun settle_prologue(context: ptr, token_context: usize,
 
 # --- request body: engine-held bytes surfaced through the exchange contract ---
 
+# whether the client still holds its body back: it said it might, and nothing past
+# the head has come
+fun body_held(owner: *Connection) bool {
+    ret owner.request_body.expectation == expect.HELD
+        && owner.engine.input_offset == owner.engine.input_length;
+}
+
 fun body_read(context: ptr, output: *u8, capacity: usize, trailers: *field.Fields) body.Progress {
     val state: *RequestBody = context::*RequestBody;
     if (state == nil || state.owner == nil) { ret body.failed("request body has no owner", body.REUSE_FORBIDDEN); }
@@ -1299,6 +1311,7 @@ fun body_read(context: ptr, output: *u8, capacity: usize, trailers: *field.Field
         state.pending_capacity = 0;
         ret body.complete(body.REUSE_ALLOWED);
     }
+    if (body_held(state.owner)) { state.expectation = expect.wanted(state.expectation); }
     state.pending_output   = output;
     state.pending_capacity = capacity;
     state.next_token       = state.next_token + 1;
@@ -1382,6 +1395,8 @@ fun make_exchange(owner: *Connection, slot: usize, now: time.Instant) u8 {
         || parsed.plan.mode == framing.FRAME_LENGTH;
     var declared: u64 = 0;
     if (parsed.plan.mode == framing.FRAME_LENGTH) { declared = parsed.plan.length; }
+    owner.request_body.expectation = expect.of_request(parsed.version, ?parsed.fields,
+        !length_known || declared != 0);
     owner.request_body.reader = body.init_reader(
         (?owner.request_body)::ptr,
         body_read,
@@ -1497,9 +1512,66 @@ fun reason_for(code: status.Status) view.View {
     ret view.view(nil, 0);
 }
 
+# the go-ahead is owed, or is on its way out. the response waits for it to leave
+fun go_ahead_pending(owner: *Connection) bool {
+    val slot: *connection.Slot = ?owner.engine_slots[owner.active_slot];
+    ret owner.request_body.expectation == expect.OWED
+        || (slot.serializer_active && !slot.final_prepared);
+}
+
+# `100 Continue` for a client that holds its body back, once the service waits for
+# that body
+fun pump_go_ahead(owner: *Connection, now: time.Instant) Step {
+    if (owner.response_started || !go_ahead_pending(owner)) { ret STEP_IDLE; }
+    val engine: *connection.Engine = ?owner.engine;
+    if (engine.write_pending) { ret STEP_BLOCKED; }
+    if (owner.request_body.expectation == expect.OWED) {
+        var fields: field.Fields = field.init(nil, 0, owner.limits.informational_fields);
+        if (!connection.prepare_informational(engine, owner.active_slot, status.CONTINUE,
+            reason_for(status.CONTINUE), ?fields, now)) {
+            owner.state = FAILED;
+            ret STEP_ERROR;
+        }
+        owner.request_body.expectation = expect.NONE;
+    }
+    if (engine.write_length == 0) {
+        val offered: connection.Offer = connection.offer(engine, owner.active_slot, nil, 0, true);
+        if (offered.status == connection.OFFER_ERROR) {
+            owner.state = FAILED;
+            ret STEP_ERROR;
+        }
+        if (offered.status == connection.OFFER_BLOCKED) { ret STEP_BLOCKED; }
+    }
+    if (engine.write_length != 0) { connection.submit_write(engine); }
+    ret STEP_PROGRESS;
+}
+
+# a client still holding its body back when the response is ready learns the status
+# instead of being told to go on. it may then send the body or not, and nothing in
+# HTTP/1.1 says which, so what follows could not be told from the next request: the
+# body is refused and the connection closes behind the response. a service that
+# reads the body while it responds wants it sent
+fun settle_expectation(owner: *Connection) {
+    if (!body_held(owner)) { ret; }
+    if (call.disposition(?owner.active_call) == call.BODY_DELIVER) {
+        owner.request_body.expectation = expect.OWED;
+        ret;
+    }
+    owner.request_body.expectation = expect.NONE;
+    connection.set_disposition(?owner.engine, owner.active_slot, connection.BODY_REJECT);
+    # with no room left for the field, the close itself still tells the client
+    field.append(?owner.response.fields, field.Field{
+        name:  view.view("connection", 10),
+        value: view.view("close", 5), sensitive: false
+    });
+}
+
+# a response that has to wait for the go-ahead is begun by `pump_response`
 fun begin_response(owner: *Connection, now: time.Instant) bool {
     if (owner.response_started)    { ret true; }
     if (!owner.response.committed) { ret false; }
+    settle_expectation(owner);
+    if (go_ahead_pending(owner)) { ret true; }
     var trailers: *field.Fields = nil;
     if (owner.response.trailers.len != 0) { trailers = ?owner.response.trailers; }
     if (!connection.prepare_response(?owner.engine, owner.active_slot, owner.response.status,
@@ -1637,7 +1709,13 @@ fun fail_exchange(owner: *Connection, code: status.Status, now: time.Instant) bo
 # response progress is the connection's own work: it owns the serializer and the
 # write buffer, and the service supplies only the body reader
 fun pump_response(owner: *Connection, now: time.Instant) Step {
-    if (!owner.response_started) { ret STEP_IDLE; }
+    if (!owner.response_started) {
+        if (!owner.response.committed || go_ahead_pending(owner)) { ret STEP_IDLE; }
+        if (!begin_response(owner, now)) {
+            owner.state = FAILED;
+            ret STEP_ERROR;
+        }
+    }
     if (!response_complete(owner)) {
         val advanced: Step = advance_response(owner, now);
         if (advanced == STEP_ERROR) {
@@ -1864,6 +1942,7 @@ fun apply(owner: *Connection, event: connection.Event, now: time.Instant) Step {
     # so the host only completes what was left outstanding after the service returned
     if (event.kind == connection.EVENT_REQUEST_BODY
         || event.kind == connection.EVENT_REQUEST_COMPLETE) {
+        owner.request_body.expectation = expect.NONE;
         if (owner.exchange_live && owner.service_pending) {
             call.stir(?owner.active_call, call.WAIT_BODY);
         }
@@ -2054,11 +2133,22 @@ pub fun step(owner: *Connection, now: time.Instant) Step {
         owner.last_step = driven;
         ret driven;
     }
+    if (owner.exchange_live) {
+        val told: Step = pump_go_ahead(owner, now);
+        if (told == STEP_PROGRESS || told == STEP_ERROR) {
+            owner.last_step = told;
+            ret told;
+        }
+    }
     # a parked service is entered again only once what it waits on has moved;
     # until then the connection only keeps its inbound side going
     if (owner.exchange_live && owner.service_pending) {
         if (call.due(?owner.active_call, clock.to_ns(now))) {
-            val resumed: Step = resume_service(owner, now);
+            var resumed: Step = resume_service(owner, now);
+            # a read this turn started may owe the client its go-ahead
+            if (resumed == STEP_BLOCKED && owner.request_body.expectation == expect.OWED) {
+                resumed = STEP_PROGRESS;
+            }
             owner.last_step = resumed;
             if (resumed != STEP_BLOCKED) { ret resumed; }
         }
