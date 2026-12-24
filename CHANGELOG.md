@@ -10,6 +10,7 @@
 - A worker that refuses connections or requests for want of memory logs a `memory_exhausted` error, at most once a second, with how many it refused (#529).
 - Nothing hedge holds is locked in memory any more (#522). `mach-std` moves to 11.5.0, which locks secret storage only for a program that asks. The host's locked memory limit, 8 MiB by default on Linux, held a server to a few hundred QUIC connections, and it no longer applies. The start of the log no longer prints it.
 - `mach-std` 11.4.0 is taken too, which sends a batch of datagrams with one system call on Linux. HTTP/3 responses of 64 KB and up cost about a tenth less CPU.
+- An idle HTTP/3 connection takes about 38 KiB less memory (#528). The buffers for the client's control and QPACK streams, the QPACK tables and the instruction queues are borrowed from the connection's memory budget while they are in use, where every connection kept them for life.
 
 ## [0.24.0] - 2026-12-23
 
