@@ -25,10 +25,10 @@ worker, so a single HTTP/3 connection moves what one core can. A
 and hands each connection to the least loaded worker, and no load lane measures
 that handoff yet.
 
-[`doc/bench`](doc/bench/COMPARISON.md) measures hedge 0.27.0 beside Caddy and
+[`doc/bench`](doc/bench/COMPARISON.md) measures hedge 0.28.0 beside Caddy and
 nginx. For 1 KiB responses hedge costs less CPU per request than Caddy on every
-protocol. For 1 MiB ones it costs less over cleartext HTTP/1.1 and HTTP/2, 1.3 times
-as much over HTTP/1.1 with TLS, and 2.2 times as much over HTTP/3. nginx costs less
+protocol. For 1 MiB ones it costs less over cleartext HTTP/1.1 and HTTP/2, and 1.4 times
+as much over HTTP/1.1 with TLS and over HTTP/3. nginx costs less
 than both nearly everywhere.
 
 ## Product goals
