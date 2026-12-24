@@ -19,6 +19,7 @@ use std.allocator;
 use std.allocator.fixed;
 use std.log.record;
 use std.log.sink;
+use std.sync.atomic;
 use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -79,7 +80,6 @@ pub rec Recorder {
     handshakes_in_flight:      telemetry_metrics.Token;
     handshake_service_ns:      telemetry_metrics.Token;
     handshakes_deferred:       telemetry_metrics.Token;
-    room_waits:                telemetry_metrics.Token;
     handshakes_promoted:       telemetry_metrics.Token;
     handshakes_completed:      telemetry_metrics.Token;
     handshakes_dropped:        telemetry_metrics.Token;
@@ -89,7 +89,6 @@ pub rec Recorder {
     retries_dropped:           telemetry_metrics.Token;
     arrivals_dropped:          [ARRIVAL_CLASSES]telemetry_metrics.Token;
     handshakes_deferred_seen:  u64;
-    room_waits_seen:           u64;
     handshakes_promoted_seen:  u64;
     handshakes_completed_seen: u64;
     handshakes_dropped_seen:   u64;
@@ -117,6 +116,8 @@ pub rec Recorder {
     refused_connections: telemetry_metrics.Token;
     memory_seen:         [5]hedge_memory.LaneCounters;
     refused_memory_seen: u64;
+    # what this worker has told the process it refused
+    refusals_told: Refusals;
     # the timer wheel: entries claimed by a connection or plane, and those armed
     timers_claimed: telemetry_metrics.Token;
     timers_armed:   telemetry_metrics.Token;
@@ -169,7 +170,12 @@ pub rec Runtime {
     collectors:      [MAX_COLLECTORS]telemetry_metrics.Collector;
     collector_count: usize;
     recorders_lock:  mutex.Mutex;
-    initialized:     bool;
+    # what every worker refused for want of memory and no line has said yet, and
+    # when the last line was written
+    refused_connections: i64;
+    refused_requests:    i64;
+    refusals_logged_ns:  i64;
+    initialized:         bool;
 }
 
 pub rec Access {
@@ -424,7 +430,6 @@ fun built_in_state(context: ptr, output: *u8, capacity: usize) usize {
 fun reset_seen(recorder: *Recorder) {
     recorder.replay_full_seen          = 0;
     recorder.handshakes_deferred_seen  = 0;
-    recorder.room_waits_seen           = 0;
     recorder.handshakes_promoted_seen  = 0;
     recorder.handshakes_completed_seen = 0;
     recorder.handshakes_dropped_seen   = 0;
@@ -448,6 +453,7 @@ fun reset_seen(recorder: *Recorder) {
         reason                                = reason + 1;
     }
     recorder.refused_memory_seen    = 0;
+    recorder.refusals_told          = Refusals{};
     recorder.tunnels_opened_seen    = 0;
     recorder.tunnels_abandoned_seen = 0;
     recorder.served_seen            = 0;
@@ -503,9 +509,6 @@ fun register_built_ins(recorder: *Recorder, storage: *telemetry_metrics.Series) 
         && telemetry_metrics.register(?recorder.metrics,
         telemetry_metrics.COUNTER, "hedge_quic_handshakes_deferred_total", nil, 0,
         nil, 0, ?recorder.handshakes_deferred)
-        && telemetry_metrics.register(?recorder.metrics,
-        telemetry_metrics.COUNTER, "hedge_quic_connection_memory_waits_total", nil, 0,
-        nil, 0, ?recorder.room_waits)
         && telemetry_metrics.register(?recorder.metrics,
         telemetry_metrics.COUNTER, "hedge_quic_handshakes_promoted_total", nil, 0,
         nil, 0, ?recorder.handshakes_promoted)
@@ -953,12 +956,10 @@ fun report_rise(recorder: *Recorder, token: telemetry_metrics.Token, total: u64,
 # the QUIC runtime's handshake admission: what holds a slot now and the running
 # totals since it was made
 pub rec HandshakeReport {
-    in_flight:   usize;
-    connections: usize;
-    service_ns:  u64;
-    deferred:    u64;
-    # promotions put off because the host had no memory for the connection
-    room_waits:       u64;
+    in_flight:        usize;
+    connections:      usize;
+    service_ns:       u64;
+    deferred:         u64;
     promoted:         u64;
     completed:        u64;
     dropped:          u64;
@@ -1012,8 +1013,6 @@ pub fun quic_handshakes(recorder: *Recorder, report: HandshakeReport) {
     }
     report_rise(recorder, recorder.handshakes_deferred, report.deferred,
         ?recorder.handshakes_deferred_seen);
-    report_rise(recorder, recorder.room_waits, report.room_waits,
-        ?recorder.room_waits_seen);
     report_rise(recorder, recorder.handshakes_promoted, report.promoted,
         ?recorder.handshakes_promoted_seen);
     report_rise(recorder, recorder.handshakes_completed, report.completed,
@@ -1187,10 +1186,59 @@ pub fun tunnels(recorder: *Recorder, opened: u64, ended: u64, abandoned: u64) {
         ?recorder.tunnels_abandoned_seen);
 }
 
+# how often the process may log that it is refusing for want of memory
+val REFUSAL_LOG_NS: u64 = 1000000000;
+
+# what a worker has turned away for want of memory since it started
+# ---
+# connections: connections refused
+# requests:    times the request lane refused a request its memory
+rec Refusals {
+    connections: u64;
+    requests:    u64;
+}
+
+# one line for every worker's refusals since the last, at most once a second, so
+# a server at its cap says so without a line for each client it turns away
+fun log_refusals(recorder: *Recorder, pool: *hedge_memory.Snapshot, now_ns: u64) {
+    if (!recorder.runtime.logs_enabled) { ret; }
+    val lane:  hedge_memory.LaneCounters = pool.lanes[hedge_memory.LANE_REQUEST::usize];
+    val total: Refusals                  = Refusals{connections: pool.refused,
+        requests: lane.refusals + lane.exhausted};
+    val told:    Refusals = recorder.refusals_told;
+    val runtime: *Runtime = recorder.runtime;
+    recorder.refusals_told = total;
+    if (total.connections != told.connections) {
+        atomic.fetch_add(?runtime.refused_connections,
+            rise(total.connections, told.connections)::i64);
+    }
+    if (total.requests != told.requests) {
+        atomic.fetch_add(?runtime.refused_requests, rise(total.requests, told.requests)::i64);
+    }
+    if (atomic.load(?runtime.refused_connections) == 0
+        && atomic.load(?runtime.refused_requests) == 0) { ret; }
+    # the worker that moves the time on is the one that writes the line
+    var last: i64 = atomic.load(?runtime.refusals_logged_ns);
+    if ((last != 0 && now_ns::i64 - last < REFUSAL_LOG_NS::i64)
+        || !atomic.cas(?runtime.refusals_logged_ns, ?last, now_ns::i64)) { ret; }
+    var fields: [6]record.Field;
+    fields[0] = record.field_string("kind", "error");
+    fields[1] = record.field_string("component", "memory");
+    fields[2] = record.field_string("code", "memory_exhausted");
+    fields[3] = record.field_u64("connections",
+        atomic.exchange(?runtime.refused_connections, 0)::u64);
+    fields[4] = record.field_u64("requests",
+        atomic.exchange(?runtime.refused_requests, 0)::u64);
+    fields[5] = record.field_u64("memory_bytes", pool.budget::u64);
+    telemetry_log.emit(?runtime.logger, record.ERROR,
+        "refused for want of memory", ?fields[0], 6);
+}
+
 # report a worker pool's running totals, so each report adds only the rise.
 # a refusal is any acquire the lane could not fund, whether or not it waited
-pub fun memory(recorder: *Recorder, pool: hedge_memory.Snapshot, refused_connections: u64) {
+pub fun memory(recorder: *Recorder, pool: hedge_memory.Snapshot, now_ns: u64) {
     if (recorder == nil) { ret; }
+    log_refusals(recorder, ?pool, now_ns);
     if (recorder.runtime.metrics_enabled) {
         var lane: usize = 0;
         for (lane < LANE_COUNT) {
@@ -1211,16 +1259,14 @@ pub fun memory(recorder: *Recorder, pool: hedge_memory.Snapshot, refused_connect
             }
             lane = lane + 1;
         }
-        val connections: u64 = rise(refused_connections, recorder.refused_memory_seen);
+        val connections: u64 = rise(pool.refused, recorder.refused_memory_seen);
         if (connections != 0) {
             telemetry_metrics.counter_add(?recorder.metrics, recorder.refused_connections,
                 connections);
         }
     }
-    recorder.memory_seen = pool.lanes;
-    if (refused_connections > recorder.refused_memory_seen) {
-        recorder.refused_memory_seen = refused_connections;
-    }
+    recorder.memory_seen         = pool.lanes;
+    recorder.refused_memory_seen = pool.refused;
 }
 
 pub fun observer(recorder: *Recorder) call.Observer {
@@ -1586,11 +1632,13 @@ test recorder__running_totals_add_only_rise {
     pool.lanes[io].refusals  = 1;
     pool.lanes[io].exhausted = 2;
     pool.lanes[io].timeouts  = 1;
-    memory(?runtime.own, pool, 2);
-    memory(?runtime.own, pool, 2);
+    pool.refused             = 2;
+    memory(?runtime.own, pool, 1);
+    memory(?runtime.own, pool, 1);
     pool.lanes[io].held     = 0;
     pool.lanes[io].timeouts = 3;
-    memory(?runtime.own, pool, 5);
+    pool.refused            = 5;
+    memory(?runtime.own, pool, 1);
     var sampled: telemetry_metrics.Sample;
     if (!telemetry_metrics.sample(?runtime.own.metrics, runtime.own.memory_held[io], ?sampled)
         || sampled.signed_value != 0) { ret 2; }
