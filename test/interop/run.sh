@@ -373,13 +373,14 @@ for version in http1.1 http2 http3-only; do
     done
 done
 rm "$long_file"
-# two requests on one connection: how many it opened, and what each was answered
+# two requests on one connection: how many it opened, and what each was answered. the
+# first is for $asked, /hello when it is not set
 pair() {
     local version="$1"
     shift
     timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
         --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
-        -w '%{num_connects} %{http_code}\n' "$@" https://api.example.com:9443/hello \
+        -w '%{num_connects} %{http_code}\n' "$@" "https://api.example.com:9443${asked:-/hello}" \
         --next -sS --$version --cacert $fixtures/root.pem \
         --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
         -w '%{num_connects} %{http_code}\n' https://api.example.com:9443/hello 2>/dev/null \
@@ -415,6 +416,28 @@ for version in http1.1 http2 http3-only; do
     check "$version answers a head of too many fields with 431" "$opened 431 200" \
         "$(pair $version -H @- <<< "$many_fields")"
 done
+# what an upstream answers with has limits of its own, the same over every version
+for version in http1.1 http2 http3-only; do
+    check "$version passes a response's 20 KB field on" "200 20000" \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+            -w '%{http_code} %header{x-part-0}' \
+            https://api.example.com:9443/public/head/1/20000 2>/dev/null \
+            | awk '{ print $1, length($2) }')"
+    check "$version passes a response's 100 fields on" "100" \
+        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+            --resolve api.example.com:9443:127.0.0.1 -o /dev/null -D - \
+            https://api.example.com:9443/public/head/100/100 2>/dev/null \
+            | grep -c '^x-part-')"
+    check "$version answers a response head past the limit with 502" "1 502 200" \
+        "$(asked=/public/head/1/40000 pair $version)"
+    check "$version answers a response of too many fields with 502" "1 502 200" \
+        "$(asked=/public/head/140/1 pair $version)"
+done
+sleep 0.5
+check "the log names the limit each response head was past" "3 3" \
+    "$(grep -c 'limit="server.limits.max_response_header_bytes"' "$work/server.log") $(
+        grep -c 'limit="server.limits.max_response_header_count"' "$work/server.log")"
 # a method longer than any may be
 for version in http1.1 http2 http3-only; do
     opened=1

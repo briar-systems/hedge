@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `server.limits.max_response_header_bytes` and `max_response_header_count` say how long a response's head may be, 32768 bytes and 128 fields by default (#597). A head past one is answered with 502, and the log has an error with `code = "response_head_refused"` that names the limit.
+
 ### Changed
 
+- A response's head has the same limits over HTTP/1.1, HTTP/2 and HTTP/3, and takes more memory than most need only when it is long (#597). An HTTP/1.1 request holds 12 KiB less.
+- `connection_memory_bytes` must fund a request with the longest head allowed and a response with the longest one (#597). With the default limits that takes 523 KiB, and 956 KiB where a listener serves QUIC, which was 397 KiB and 885. A configuration below that no longer loads. A connection that may hold 2 MiB offers 9 HTTP/3 requests, which was 10.
+- `memory_bytes` is about 197 MiB by default and was about 228 (#597). It follows what a request takes, which is less.
 - A worker reads its memory counters where they are for each report, and no longer copies its whole pool's on every turn of its loop (#594).
+
+### Fixed
+
+- A response with a long head reaches the client over every version (#597). One of more than 4 KiB or 32 fields was answered with 502 over HTTP/2 and HTTP/3, and one of more than 8 KiB in a field, 16 KiB or 32 fields over HTTP/1.1 as well, though the upstream had answered.
 
 ## [0.30.1] - 2026-12-24
 
