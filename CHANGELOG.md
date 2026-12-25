@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **The cache holds what its configuration says (#628).** `cache.entries` stopped at 128 whatever was configured, and it is now used as given. The default of 256 also takes effect for the first time. `memory_bytes`, `disk_bytes` and `entries` were divided between the workers, so on a host with many CPUs a response well below `max_entry_bytes` was not stored, and one worker's share evicted while the rest stood empty. Every entry may now use all of each budget.
+- A server with more than 64 workers starts with the cache enabled. It stopped with "cache could not be constructed" (#628).
+- Making room in memory no longer evicts entries on disk, nor the other way round, and an entry that is being sent is no longer evicted, which freed nothing (#628).
+
+### Changed
+
+- **Workers no longer wait for each other while the cache moves or copies bodies (#292).** Bodies in memory are kept in 1 KiB pieces that never move, so freeing one moves nothing and a hit is read without a lock. A body counts against `memory_bytes` as its length rounded up to the next KiB.
+- A cache lookup goes to its entry directly. It compared the key with every entry of its shard.
+
 ## [0.34.1] - 2026-12-25
 
 ### Fixed

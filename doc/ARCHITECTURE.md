@@ -265,6 +265,22 @@ Retries are allowed only when request replay safety is known. Body buffering is 
 
 Caching is an optional service layer with independent memory and disk stores. It implements HTTP cache semantics rather than path-based object reuse. Cache keys include the selected representation dimensions. Revalidation, stale policies, range handling, and authorization behavior are explicit.
 
+One store (`hedge.cache.store`) serves every worker, and its three budgets
+(entries, memory and disk) are the store's own. The index is divided into shards,
+one for each worker, and a shard is a lock over part of the index and nothing
+else, so their number decides how often workers wait for each other and changes
+no limit. Only an entry nobody is reading can be evicted. Each shard keeps those
+in the order they were last read and publishes how old its oldest is, so the
+store evicts the oldest entry it has, whichever shard that is in. Memory is made
+by evicting bodies in memory, and disk by evicting bodies on disk.
+
+A body in memory is a chain of equal pieces (`hedge.cache.arena`). Pieces never
+move, any free pieces make up a body, and freeing a body is one splice of its
+chain. A recording therefore writes its body without a lock, and a reader needs
+only its pin on the entry. No thread holds two of the store's locks at once, and
+none is held while a body is copied, an entry is freed or the disk is asked for
+anything.
+
 A stale stored response with a validator adds a conditional field only for the
 origin attempt and only when the client supplied no precondition. The field is
 removed before response policy or recording observes the request. An origin 304

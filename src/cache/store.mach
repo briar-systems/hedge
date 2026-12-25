@@ -1,34 +1,44 @@
 # the bounded cache store, shared by every worker
 #
-# Memory and disk have separate, exact byte budgets. An entry is admitted only
+# The store has three budgets: entries, memory and disk. All three are exact and
+# belong to the store, so any key may use all of them. An entry is admitted only
 # when its whole representation fits, and a partially written entry is never
 # visible: a reader can only ever see an entry that was completed. Eviction is
-# least-recently-used and runs before admission, so the budget is a bound rather
+# least-recently-used and runs before admission, so a budget is a bound rather
 # than a target the store drifts above.
 #
-# The store is split into shards by the keyed hash of the cache key, so a
-# client choosing request targets cannot pile them onto one shard. A shard owns its
-# slots, its share of the body arena and of each budget, and one lock. The lock
-# is held only across index and arena work, never across disk I/O: every disk
-# operation is a request (hedge.cache.disk) submitted after the lock is let go.
-# One shard is exactly the store as it was before sharding.
+# A shard is one lock over the part of the index whose keys hash to it, under a
+# secret key, so a client choosing request targets cannot pile them onto one
+# shard. How many there are changes how often workers wait for each other and
+# nothing else. A shard's lock is held only for work on its index: no body byte is
+# copied, no disk request is made and nothing is freed under it.
 #
-# A reader pins an entry before it streams from it. Eviction, replacement or
-# invalidation of a pinned entry unlinks it from the index at once, so no new
-# reader finds it, and its bytes are freed only when the last pin is released.
+# An entry nobody reads is idle, and only an idle entry can be evicted: taking
+# one that is being read would free nothing until its reader is done. Each shard
+# keeps its idle entries in the order their last readers let them go and
+# publishes when that was for the first of them, so the entry to evict is found
+# by looking at one number per shard.
+#
+# A reader pins an entry before it streams from it. Replacement or invalidation
+# of a pinned entry takes it out of the index at once, so no new reader finds it,
+# and its bytes are freed only when the last pin is released. Until then neither
+# the bytes nor the file change, so a pinned body is read without a lock.
 #
 # A key has at most one fill in flight. An entry being written cannot be
-# evicted, so concurrent fills of one hot key would crowd the shard's slots and
-# budget, evict other keys and refuse later fills. A miss that finds its key
-# already filling goes to the origin without a writer (#341).
+# evicted, so concurrent fills of one hot key would crowd the store, evict other
+# keys and refuse later fills. A miss that finds its key already filling goes to
+# the origin without a writer (#341).
 #
 # Locking contract: a function taking a `*Shard` requires that shard's lock to
 # be held (`acquire` takes it, `release` lets it go). A function taking the
-# store, a pin or a writer takes whatever lock it needs itself.
+# store, a pin or a writer takes whatever lock it needs itself. The shards, the
+# room and the arena each have their own, and no thread ever holds two of them.
 
+use hedge.cache.arena;
 use hedge.cache.disk;
 use hedge.cache.key;
 use hedge.cache.policy;
+use hedge.clock;
 use http.core.field;
 use http.core.status;
 use std.allocator;
@@ -51,54 +61,44 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
 
-#[testing]
-fun io_ok(outcome: err[io_error.Error]) bool {
-    ret sel outcome.ok;
-}
-
-#[testing]
-fun page_ok(outcome: err[allocator.Error]) bool {
-    ret sel outcome.ok;
-}
-
-#[testing]
-fun present(outcome: res[bool, io_error.Error]) bool {
-    ret (sel outcome.ok) && outcome.ok;
-}
-
-#[testing]
-fun fs_ok(outcome: err[filesystem.FsError]) bool {
-    ret sel outcome.ok;
-}
-
-pub val MAX_ENTRIES:       usize = 256;
-pub val MAX_SHARDS:        usize = 64;
 pub val MAX_STORED_FIELDS: usize = 32;
 pub val MAX_FIELD_BYTES:   usize = 4096;
-pub val NO_ENTRY:          usize = 0xffffffffffffffff;
 
-# what freed arena bytes hold in debug builds, so a read of bytes that no longer
-# belong to the entry being read shows up as a wrong body rather than a quiet one
-pub val POISON: u8 = 0xdb;
-
+# where an entry's body is kept
 pub def Placement: u8;
-pub val IN_MEMORY: Placement = 1;
-pub val ON_DISK:   Placement = 2;
+pub val IN_MEMORY: Placement = 0;
+pub val ON_DISK:   Placement = 1;
 
+val PLACEMENTS: usize = 2;
+
+# what an entry is, which also says which chain its `next` is in
 pub def State: u8;
-pub val EMPTY:   State = 0;
+# a free slot, in the room's free chain
+pub val EMPTY: State = 0;
+# being recorded: in the index so its key is not filled twice, and found by no
+# lookup
 pub val WRITING: State = 1;
-pub val READY:   State = 2;
+# in the index for lookups to find
+pub val READY: State = 2;
+# out of the index, in no chain while it has readers left, and then in its
+# shard's chain of entries to free
 pub val RETIRED: State = 3;
-# a reclaimed disk entry whose file is being removed. the slot and its disk
-# charge come back only once the removal is done
+# a disk entry let go whose file is being removed, in one of the room's removal
+# chains. its slot and its disk charge come back only once the file is gone
 pub val UNLINKING: State = 4;
 
+# ---
+# memory_bytes:    what bodies in memory may take together, counted in pieces
+# disk_bytes:      what bodies on disk may take together, or 0 for no disk
+# max_entry_bytes: the longest body stored
+# entries:         how many entries there may be, wherever their bodies are
+# piece_bytes:     the size of the arena's pieces
 pub rec Limits {
     memory_bytes:    usize;
     disk_bytes:      usize;
     max_entry_bytes: usize;
     entries:         usize;
+    piece_bytes:     usize;
 }
 
 pub fun default_limits() Limits {
@@ -106,15 +106,46 @@ pub fun default_limits() Limits {
         memory_bytes:    8388608,
         disk_bytes:      0,
         max_entry_bytes: 1048576,
-        entries:         MAX_ENTRIES,
+        entries:         256,
+        piece_bytes:     arena.PIECE_BYTES,
     };
 }
 
 # one stored representation
+# ---
+# state:               what the entry is. see `State`
+# placement:           where its body is
+# identity:            the key it is filed under
+# hash:                the key's hash, which picks the shard and the bucket
+# dimensions:          the selecting values it was negotiated for
+# metadata:            what decides how long it may be served
+# status:              the status it is served with
+# field_names:         where each field's name begins in `field_bytes`
+# field_name_lengths:  how long each name is
+# field_values:        where each field's value begins in `field_bytes`
+# field_value_lengths: how long each value is
+# field_count:         how many fields there are
+# field_bytes:         the names and values
+# field_length:        how much of `field_bytes` is used
+# body:                the body of an entry in memory
+# body_length:         the length of the published body
+# reserved:            the declared length, which is what a disk entry is charged
+# disk_name:           the file of an entry on disk
+# disk_name_length:    how long that name is
+# stored_at:           the order this shard's entries were stored or refreshed in
+# idle_since:          when the last reader let it go, in monotonic nanoseconds
+# revalidating:        whether a request is asking the origin about it
+# readers:             the pins on it
+# unlink:              the request that removes its file
+# next:                the next entry of the chain its state puts it in
+# older:               its neighbour in the idle list, let go before it
+# newer:               its neighbour in the idle list, let go after it
+# refresh_next:        the next entry one validation response refreshes
 pub rec Entry {
     state:               State;
     placement:           Placement;
     identity:            key.Key;
+    hash:                u64;
     dimensions:          key.Dimensions;
     metadata:            policy.Metadata;
     status:              status.Status;
@@ -125,32 +156,69 @@ pub rec Entry {
     field_count:         usize;
     field_bytes:         [MAX_FIELD_BYTES]u8;
     field_length:        usize;
-    body_offset:         usize;
+    body:                arena.Body;
     body_length:         usize;
     reserved:            usize;
     disk_name:           [64]u8;
     disk_name_length:    usize;
-    used_at:             u64;
     stored_at:           u64;
+    idle_since:          i64;
     revalidating:        bool;
     readers:             usize;
-    discard_pending:     bool;
-    # the removal of this entry's file, and whether it still has to be submitted
-    unlink:         disk.Request;
-    unlink_waiting: bool;
+    unlink:              disk.Request;
+    next:                *Entry;
+    older:               *Entry;
+    newer:               *Entry;
+    refresh_next:        *Entry;
 }
 
+# a shard's entries of one placement that nobody reads, in the order they were
+# let go
+# ---
+# oldest: the first to evict
+# newest: the last let go
+# since:  when `oldest` was let go, or NOTHING_IDLE. it is written under the
+#         shard's lock and read without it
+rec Idle {
+    oldest: *Entry;
+    newest: *Entry;
+    since:  i64;
+}
+
+val NOTHING_IDLE: i64 = 0x7fffffffffffffff;
+
+# one lock's part of the index. it is aligned so that two shards never share a
+# cache line
+# ---
+# lock:             the shard's lock
+# store:            the store it is part of
+# buckets:          the first entry of each chain of READY and WRITING entries
+# bucket_count:     how many chains there are
+# idle:             the idle entries, by placement
+# dropped:          the chain of entries to free once the lock is let go
+# ready:            the READY entries
+# pins:             the pins on the shard's entries
+# fills:            the WRITING entries
+# sequence:         counts what is stored and refreshed, for `Entry.stored_at`
+# hits:             lookups answered from the store
+# misses:           lookups that were not
+# stores:           entries published
+# evictions:        entries evicted
+# rejections:       fills refused
+# skipped_fills:    fills not begun as their key was already filling
+# partial_discards: fills begun and not published
+#[align(64)]
 pub rec Shard {
     lock:             mutex.Mutex;
     store:            *Store;
-    number:           usize;
-    entries:          *Entry;
-    capacity:         usize;
-    body:             *u8;
-    body_capacity:    usize;
-    body_used:        usize;
-    disk_used:        usize;
-    clock:            u64;
+    buckets:          **Entry;
+    bucket_count:     usize;
+    idle:             [PLACEMENTS]Idle;
+    dropped:          *Entry;
+    ready:            usize;
+    pins:             usize;
+    fills:            usize;
+    sequence:         u64;
     hits:             u64;
     misses:           u64;
     stores:           u64;
@@ -158,43 +226,85 @@ pub rec Shard {
     rejections:       u64;
     skipped_fills:    u64;
     partial_discards: u64;
-    unlinking:        usize;
-    unlinks_waiting:  usize;
 }
 
+# the slots and the disk bytes the store has left to give
+# ---
+# lock:            held for every other field but `waiting_count`'s readers
+# free:            the chain of EMPTY entries that were used before
+# fresh:           the first slot never used. it and those after it are not
+#                  initialized, so slots no entry has needed cost no memory
+# disk_used:       the bytes charged for files, those being removed included
+# waiting:         the chain of removals not yet submitted
+# waiting_count:   how many there are
+# removing:        the chain of removals submitted
+# leaving_entries: the slots both chains hold
+# leaving_bytes:   the disk bytes both chains hold
+rec Room {
+    lock:            mutex.Mutex;
+    free:            *Entry;
+    fresh:           usize;
+    disk_used:       usize;
+    waiting:         *Entry;
+    waiting_count:   i64;
+    removing:        *Entry;
+    leaving_entries: usize;
+    leaving_bytes:   usize;
+}
+
+# ---
+# source:      what the store's memory was allocated from
+# limits:      the budgets
+# shard_key:   the secret a key is hashed under
+# shards:      the shards, `shard_count` of them
+# shard_count: how many shards there are
+# entries:     the slots, `limits.entries` of them
+# buckets:     every shard's buckets
+# arena:       the bodies in memory
+# room:        the slots and disk bytes left
+# disk:        the root of the bodies on disk
+# has_root:    whether a root is attached
+# purge:       the request that empties the root at startup
+# sequence:    counts disk entries, for their file names
+# live:        whether the store may be used
 pub rec Store {
-    shards:        [MAX_SHARDS]Shard;
-    shard_count:   usize;
-    entries:       *Entry;
-    capacity:      usize;
-    body:          *u8;
-    body_capacity: usize;
-    limits:        Limits;
-    shard_key:     siphash.Key;
-    disk:          disk.Disk;
-    has_root:      bool;
-    purge:         disk.Request;
-    sequence:      i64;
-    live:          bool;
+    source:      *allocator.Allocator;
+    limits:      Limits;
+    shard_key:   siphash.Key;
+    shards:      *Shard;
+    shard_count: usize;
+    entries:     *Entry;
+    buckets:     **Entry;
+    arena:       arena.Arena;
+    room:        Room;
+    disk:        disk.Disk;
+    has_root:    bool;
+    purge:       disk.Request;
+    sequence:    i64;
+    live:        bool;
 }
 
 # a store that was never enabled owns nothing: no arrays, no root, no counters in
 # motion. `live` is the single fact every entry point checks first.
 pub fun disabled() Store {
     var store: Store;
-    store.shard_count   = 0;
-    store.entries       = nil;
-    store.capacity      = 0;
-    store.body          = nil;
-    store.body_capacity = 0;
-    store.limits        = Limits{memory_bytes: 0, disk_bytes: 0, max_entry_bytes: 0, entries: 0};
+    store.source = nil;
+    store.limits = Limits{memory_bytes: 0, disk_bytes: 0, max_entry_bytes: 0, entries: 0,
+        piece_bytes: 0};
     # a disabled store places nothing, so its key is never read
-    store.shard_key = siphash.Key{k0: 0, k1: 0};
-    store.disk      = disk.closed();
-    store.has_root  = false;
-    store.purge     = disk.idle();
-    store.sequence  = 0;
-    store.live      = false;
+    store.shard_key   = siphash.Key{k0: 0, k1: 0};
+    store.shards      = nil;
+    store.shard_count = 0;
+    store.entries     = nil;
+    store.buckets     = nil;
+    store.arena       = arena.empty();
+    store.room        = Room{lock: mutex.make(), free: nil, fresh: 0, disk_used: 0, waiting: nil,
+        waiting_count: 0, removing: nil, leaving_entries: 0, leaving_bytes: 0};
+    store.disk     = disk.closed();
+    store.has_root = false;
+    store.purge    = disk.idle();
+    store.sequence = 0;
+    store.live     = false;
     ret store;
 }
 
@@ -202,90 +312,88 @@ pub fun enabled(store: *Store) bool {
     ret store != nil && store.live;
 }
 
-# a budget's share for one shard. the shares sum to the whole, so the store-wide
-# bound is exact however many shards divide it
-fun share(total: usize, count: usize, number: usize) usize {
-    var part: usize = total / count;
-    if (number < total % count) { part = part + 1; }
-    ret part;
-}
+# make an empty store
+# ---
+# store:  where the store is made, which must not move while it is live. on
+#         failure it is a disabled one
+# source: what its memory is allocated from, and given back to by `close`
+# limits: its budgets
+# shards: how many locks the index is divided between
+# key:    the secret that decides which shard a key belongs to
+# ret:    false when a limit is out of range or the memory could not be had
+pub fun make(store: *Store, source: *allocator.Allocator, limits: Limits, shards: usize,
+    key: siphash.Key) bool {
+    if (store == nil) { ret false; }
+    @store = disabled();
+    if (source == nil || limits.entries == 0 || limits.max_entry_bytes == 0
+        || limits.piece_bytes == 0 || shards == 0) { ret false; }
+    store.source      = source;
+    store.limits      = limits;
+    store.shard_key   = key;
+    store.shard_count = shards;
 
-fun share_offset(total: usize, count: usize, number: usize) usize {
-    var offset: usize = 0;
-    var i:      usize = 0;
-    for (i < number) {
-        offset = offset + share(total, count, i);
-        i      = i + 1;
-    }
-    ret offset;
-}
-
-fun memory_budget(shard: *Shard) usize {
-    ret share(shard.store.limits.memory_bytes, shard.store.shard_count, shard.number);
-}
-
-fun disk_budget(shard: *Shard) usize {
-    ret share(shard.store.limits.disk_bytes, shard.store.shard_count, shard.number);
-}
-
-pub fun make(store: *Store, entries: *Entry, capacity: usize, body: *u8,
-    body_capacity: usize, limits: Limits, shards: usize, key: siphash.Key) bool {
-    if (store == nil || entries == nil || capacity == 0 || capacity > MAX_ENTRIES
-        || body == nil || body_capacity == 0 || limits.max_entry_bytes == 0
-        || limits.memory_bytes > body_capacity || shards == 0 || shards > MAX_SHARDS) {
+    if (!allocate_index(store)
+        || !arena.make(?store.arena, source, limits.memory_bytes, limits.piece_bytes)) {
+        free_memory(store);
         ret false;
     }
-    @store = disabled();
-    var slots: usize = capacity;
-    if (limits.entries != 0 && limits.entries < capacity) { slots = limits.entries; }
-    if (slots < shards || body_capacity < shards)         { ret false; }
-    store.entries       = entries;
-    store.capacity      = slots;
-    store.body          = body;
-    store.body_capacity = body_capacity;
-    store.limits        = limits;
-    store.shard_count   = shards;
-    store.shard_key     = key;
-    var i: usize = 0;
-    for (i < capacity) {
-        entries[i].state           = EMPTY;
-        entries[i].body_length     = 0;
-        entries[i].reserved        = 0;
-        entries[i].used_at         = 0;
-        entries[i].stored_at       = 0;
-        entries[i].revalidating    = false;
-        entries[i].readers         = 0;
-        entries[i].discard_pending = false;
-        entries[i].unlink          = disk.idle();
-        entries[i].unlink_waiting  = false;
-        i                          = i + 1;
+
+    val per_shard: usize = buckets_per_shard(store);
+    var i:         usize = 0;
+    for (i < per_shard * shards) {
+        store.buckets[i] = nil;
+        i                = i + 1;
     }
-    var s: usize = 0;
-    for (s < shards) {
-        val shard: *Shard = ?store.shards[s];
-        shard.lock             = mutex.make();
-        shard.store            = store;
-        shard.number           = s;
-        shard.entries          = ?entries[share_offset(slots, shards, s)];
-        shard.capacity         = share(slots, shards, s);
-        shard.body             = ?body[share_offset(body_capacity, shards, s)];
-        shard.body_capacity    = share(body_capacity, shards, s);
-        shard.body_used        = 0;
-        shard.disk_used        = 0;
-        shard.clock            = 0;
-        shard.hits             = 0;
-        shard.misses           = 0;
-        shard.stores           = 0;
-        shard.evictions        = 0;
-        shard.rejections       = 0;
-        shard.skipped_fills    = 0;
-        shard.partial_discards = 0;
-        shard.unlinking        = 0;
-        shard.unlinks_waiting  = 0;
-        s                      = s + 1;
+    i = 0;
+    for (i < shards) {
+        val none: Idle = Idle{oldest: nil, newest: nil, since: NOTHING_IDLE};
+        store.shards[i] = Shard{lock: mutex.make(), store: store,
+            buckets:          ?store.buckets[i * per_shard], bucket_count: per_shard,
+            idle:             [PLACEMENTS]Idle{none, none}, dropped: nil, ready: 0, pins: 0, fills: 0, sequence: 0, hits: 0,
+            misses:           0, stores: 0, evictions: 0, rejections: 0, skipped_fills: 0,
+            partial_discards: 0};
+        i = i + 1;
     }
     store.live = true;
     ret true;
+}
+
+# one bucket for each entry, or one a shard when there are more shards
+fun buckets_per_shard(store: *Store) usize {
+    ret (store.limits.entries - 1) / store.shard_count + 1;
+}
+
+# allocate the shards, the buckets and the slots
+fun allocate_index(store: *Store) bool {
+    val shards: res[*Shard, allocator.Error] =
+        allocator.allocate[Shard](store.source, store.shard_count);
+    if (sel shards.err) { ret false; }
+    store.shards = shards.ok;
+    val buckets: res[**Entry, allocator.Error] =
+        allocator.allocate[*Entry](store.source, buckets_per_shard(store) * store.shard_count);
+    if (sel buckets.err) { ret false; }
+    store.buckets = buckets.ok;
+    val entries: res[*Entry, allocator.Error] =
+        allocator.allocate[Entry](store.source, store.limits.entries);
+    if (sel entries.err) { ret false; }
+    store.entries = entries.ok;
+    ret true;
+}
+
+# give back whatever `make` allocated, and leave the store disabled
+fun free_memory(store: *Store) {
+    arena.close(?store.arena);
+    if (store.entries != nil) {
+        allocator.deallocate[Entry](store.source, store.entries, store.limits.entries);
+    }
+    if (store.buckets != nil) {
+        allocator.deallocate[*Entry](store.source, store.buckets,
+            buckets_per_shard(store) * store.shard_count);
+    }
+    if (store.shards != nil) {
+        allocator.deallocate[Shard](store.source, store.shards, store.shard_count);
+    }
+    @store = disabled();
 }
 
 # a disk-backed store keeps large representations outside the memory budget.
@@ -319,24 +427,34 @@ pub fun disk_ready(store: *Store) bool {
     ret store != nil && store.has_root && disk.done(?store.purge) && store.purge.ok;
 }
 
-# the shard a key belongs to: SipHash of the key's bytes under the store's key
-pub fun shard_of(store: *Store, identity: *key.Key) *Shard {
-    if (!enabled(store) || identity == nil || !identity.valid) { ret nil; }
-    val hash: u64 = siphash.bytes(store.shard_key, ?identity.bytes[0], identity.length);
+# --- the index ---
+
+# SipHash of the key's bytes under the store's key
+fun hash_of(store: *Store, identity: *key.Key) u64 {
+    ret siphash.bytes(store.shard_key, ?identity.bytes[0], identity.length);
+}
+
+fun shard_for(store: *Store, hash: u64) *Shard {
     ret ?store.shards[(hash % store.shard_count::u64)::usize];
 }
 
-#[testing]
-pub fun shard_at(store: *Store, number: usize) *Shard {
-    if (!enabled(store) || number >= store.shard_count) { ret nil; }
-    ret ?store.shards[number];
+# the bucket a hash belongs to, chosen by what the choice of shard left over
+fun bucket_for(shard: *Shard, hash: u64) **Entry {
+    val rest: u64 = hash / shard.store.shard_count::u64;
+    ret ?shard.buckets[(rest % shard.bucket_count::u64)::usize];
+}
+
+# the shard a key belongs to
+pub fun shard_of(store: *Store, identity: *key.Key) *Shard {
+    if (!enabled(store) || identity == nil || !identity.valid) { ret nil; }
+    ret shard_for(store, hash_of(store, identity));
 }
 
 # take the lock of the shard a key belongs to
 pub fun acquire(store: *Store, identity: *key.Key) *Shard {
     val shard: *Shard = shard_of(store, identity);
     if (shard == nil) { ret nil; }
-    mutex.lock(?shard.lock);
+    lock(shard);
     ret shard;
 }
 
@@ -344,55 +462,387 @@ pub fun lock(shard: *Shard) {
     mutex.lock(?shard.lock);
 }
 
-# let a shard's lock go, then submit the file removals its reclaims queued. the
-# removals are submitted here rather than where the reclaim happened so that no
-# disk request is ever made with the lock held
+# let a shard's lock go, then free the entries dropped under it and submit the
+# file removals that wait. both happen here rather than where an entry is dropped
+# so that a shard's lock is never held for them
 pub fun release(shard: *Shard) {
-    if (shard.unlinks_waiting == 0) {
-        mutex.unlock(?shard.lock);
+    val store:   *Store = shard.store;
+    var dropped: *Entry = shard.dropped;
+    shard.dropped = nil;
+    mutex.unlock(?shard.lock);
+
+    for (dropped != nil) {
+        val next: *Entry = dropped.next;
+        give_back(store, dropped);
+        dropped = next;
+    }
+    if (atomic.load(?store.room.waiting_count) != 0) { submit_removals(store); }
+}
+
+fun next_sequence(shard: *Shard) u64 {
+    shard.sequence = shard.sequence + 1;
+    ret shard.sequence;
+}
+
+fun index_add(shard: *Shard, entry: *Entry) {
+    val bucket: **Entry = bucket_for(shard, entry.hash);
+    entry.next = @bucket;
+    @bucket    = entry;
+}
+
+fun index_remove(shard: *Shard, entry: *Entry) {
+    var link: **Entry = bucket_for(shard, entry.hash);
+    for (@link != entry) { link = ?(@link).next; }
+    @link      = entry.next;
+    entry.next = nil;
+}
+
+# the first entry from `from` on, along its bucket, that is READY under this key
+fun match_from(from: *Entry, hash: u64, identity: *key.Key) *Entry {
+    var entry: *Entry = from;
+    for (entry != nil) {
+        if (entry.hash == hash && entry.state == READY && key.equal(?entry.identity, identity)) {
+            ret entry;
+        }
+        entry = entry.next;
+    }
+    ret nil;
+}
+
+# the first entry filed under a key
+#
+# one key names one target, and a target may hold several representations. the
+# store hands back every candidate, `next_match` giving the rest, because only
+# the caller knows which selecting values the current request negotiates to, and
+# answering with the first is how a client is served someone else's
+# representation.
+pub fun first_match(shard: *Shard, identity: *key.Key) *Entry {
+    if (shard == nil || identity == nil || !identity.valid) { ret nil; }
+    val hash: u64 = hash_of(shard.store, identity);
+    ret match_from(@bucket_for(shard, hash), hash, identity);
+}
+
+# the entry after this one that is filed under the same key. the entry must still
+# be in the index, so read what comes next before letting an entry go
+pub fun next_match(entry: *Entry) *Entry {
+    if (entry == nil) { ret nil; }
+    ret match_from(entry.next, entry.hash, ?entry.identity);
+}
+
+# whether an entry is still in the index. a pinned one may have been taken out
+# since it was pinned
+pub fun current(entry: *Entry) bool {
+    ret entry != nil && entry.state == READY;
+}
+
+# whether this key already has an entry being written
+fun filling(shard: *Shard, hash: u64, identity: *key.Key) bool {
+    var entry: *Entry = @bucket_for(shard, hash);
+    for (entry != nil) {
+        if (entry.state == WRITING && entry.hash == hash
+            && key.equal(?entry.identity, identity)) { ret true; }
+        entry = entry.next;
+    }
+    ret false;
+}
+
+pub fun record_hit(shard: *Shard) {
+    if (shard != nil) { shard.hits = shard.hits + 1; }
+}
+
+pub fun record_miss(shard: *Shard) {
+    if (shard != nil) { shard.misses = shard.misses + 1; }
+}
+
+# --- idle entries ---
+
+# publish when the first of an idle list was let go
+fun publish_oldest(list: *Idle) {
+    var since: i64 = NOTHING_IDLE;
+    if (list.oldest != nil) { since = list.oldest.idle_since; }
+    atomic.store(?list.since, since);
+}
+
+# put an entry nobody reads last in line for eviction
+fun idle_add(shard: *Shard, entry: *Entry) {
+    val list: *Idle = ?shard.idle[entry.placement];
+    entry.idle_since = clock.monotonic_ns()::i64;
+    entry.older      = list.newest;
+    entry.newer      = nil;
+    if (list.newest != nil) { list.newest.newer = entry; }
+    or                      { list.oldest = entry; }
+    list.newest = entry;
+    publish_oldest(list);
+}
+
+fun idle_remove(shard: *Shard, entry: *Entry) {
+    val list: *Idle = ?shard.idle[entry.placement];
+    if (entry.older != nil) { entry.older.newer = entry.newer; }
+    or                      { list.oldest = entry.newer; }
+    if (entry.newer != nil) { entry.newer.older = entry.older; }
+    or                      { list.newest = entry.older; }
+    entry.older = nil;
+    entry.newer = nil;
+    publish_oldest(list);
+}
+
+# note that a validation response refreshed an entry
+pub fun mark_refreshed(shard: *Shard, entry: *Entry) bool {
+    if (!current(entry)) { ret false; }
+    entry.stored_at = next_sequence(shard);
+    if (entry.readers == 0) {
+        idle_remove(shard, entry);
+        idle_add(shard, entry);
+    }
+    ret true;
+}
+
+# free an entry that is out of the index and has no readers, once the shard's
+# lock is let go
+fun free_later(shard: *Shard, entry: *Entry) {
+    entry.next    = shard.dropped;
+    shard.dropped = entry;
+}
+
+# take an entry out of the index. it is freed when the shard's lock is let go, or
+# by its last reader
+fun drop(shard: *Shard, entry: *Entry) {
+    index_remove(shard, entry);
+    entry.revalidating = false;
+    if (entry.state == WRITING) { shard.fills = shard.fills - 1; }
+    or {
+        shard.ready = shard.ready - 1;
+        if (entry.readers == 0) { idle_remove(shard, entry); }
+    }
+    entry.state = RETIRED;
+    if (entry.readers == 0) { free_later(shard, entry); }
+}
+
+# discard exactly one selected representation after a matched validation makes
+# its stored metadata unusable; sibling variants remain independently valid
+pub fun discard_entry(shard: *Shard, entry: *Entry) bool {
+    if (!current(entry)) { ret false; }
+    drop(shard, entry);
+    ret true;
+}
+
+# --- room for an entry ---
+
+# what kept an entry from being given a slot and the bytes it asked for
+def Claim: u8;
+val CLAIMED: Claim = 1;
+# too few pieces of memory, disk bytes or slots, which eviction may free
+val SHORT_MEMORY:  Claim = 2;
+val SHORT_DISK:    Claim = 3;
+val SHORT_ENTRIES: Claim = 4;
+# there will be room once the files on their way out are gone
+val COMING: Claim = 5;
+
+# give a slot and the bytes an entry asks for, or neither
+fun take_room(store: *Store, placement: Placement, length: usize, output: **Entry) Claim {
+    var body: arena.Body = arena.no_body();
+    if (placement == IN_MEMORY && !arena.reserve(?store.arena, length, ?body)) {
+        ret SHORT_MEMORY;
+    }
+
+    val room:  *Room  = ?store.room;
+    var claim: Claim  = CLAIMED;
+    var entry: *Entry = nil;
+    mutex.lock(?room.lock);
+    if (placement == ON_DISK && room.disk_used + length > store.limits.disk_bytes) {
+        claim = SHORT_DISK;
+        if (room.disk_used - room.leaving_bytes + length <= store.limits.disk_bytes) {
+            claim = COMING;
+        }
+    }
+    or (room.free != nil) {
+        entry     = room.free;
+        room.free = entry.next;
+    }
+    or (room.fresh < store.limits.entries) {
+        entry      = ?store.entries[room.fresh];
+        room.fresh = room.fresh + 1;
+    }
+    or (room.leaving_entries != 0)                { claim = COMING; }
+    or                                            { claim = SHORT_ENTRIES; }
+    if (claim == CLAIMED && placement == ON_DISK) { room.disk_used = room.disk_used + length; }
+    mutex.unlock(?room.lock);
+
+    if (claim != CLAIMED) {
+        arena.release(?store.arena, ?body);
+        ret claim;
+    }
+    clear(entry);
+    entry.placement = placement;
+    entry.reserved  = length;
+    entry.body      = body;
+    @output         = entry;
+    ret CLAIMED;
+}
+
+# make a slot an entry about to be written, whatever it held before
+fun clear(entry: *Entry) {
+    entry.state            = WRITING;
+    entry.field_count      = 0;
+    entry.field_length     = 0;
+    entry.body_length      = 0;
+    entry.disk_name_length = 0;
+    entry.stored_at        = 0;
+    entry.idle_since       = 0;
+    entry.revalidating     = false;
+    entry.readers          = 0;
+    entry.unlink           = disk.idle();
+    entry.next             = nil;
+    entry.older            = nil;
+    entry.newer            = nil;
+    entry.refresh_next     = nil;
+}
+
+# find room for an entry, evicting until there is some
+# ---
+# store:     the store, with no shard's lock held
+# placement: where the entry's body goes
+# length:    its declared length, which the whole budget could hold
+# ret:       a slot of the caller's alone, for the index or `give_back`, or nil
+#            when what fills the store cannot be evicted
+fun claim_entry(store: *Store, placement: Placement, length: usize) *Entry {
+    var flushed: bool = false;
+    for {
+        var entry: *Entry = nil;
+        val claim: Claim  = take_room(store, placement, length, ?entry);
+        if (claim == CLAIMED) { ret entry; }
+        if (claim == COMING) {
+            # a file counts until it is gone, so its removal is submitted and
+            # taken back. one still in flight after that refuses the entry,
+            # rather than evict more for room that is already on its way
+            if (flushed) { ret nil; }
+            submit_removals(store);
+            reap(store);
+            flushed = true;
+        }
+        or {
+            if (!evict_oldest(store, claim)) { ret nil; }
+            flushed = false;
+        }
+    }
+}
+
+# evict the entry that has been idle the longest among those whose eviction
+# gives what a claim was short of. false when there is none
+fun evict_oldest(store: *Store, short: Claim) bool {
+    for {
+        var shard: *Shard = nil;
+        var from:  usize  = 0;
+        var since: i64    = NOTHING_IDLE;
+        var s:     usize  = 0;
+        for (s < store.shard_count) {
+            var p: usize = 0;
+            for (p < PLACEMENTS) {
+                val helps: bool = short == SHORT_ENTRIES
+                    || (short == SHORT_MEMORY && p == IN_MEMORY::usize)
+                    || (short == SHORT_DISK && p == ON_DISK::usize);
+                val stood: i64 = atomic.load(?store.shards[s].idle[p].since);
+                if (helps && stood < since) {
+                    shard = ?store.shards[s];
+                    from  = p;
+                    since = stood;
+                }
+                p = p + 1;
+            }
+            s = s + 1;
+        }
+        if (shard == nil) { ret false; }
+
+        lock(shard);
+        val oldest: *Entry = shard.idle[from].oldest;
+        if (oldest != nil) {
+            drop(shard, oldest);
+            shard.evictions = shard.evictions + 1;
+        }
+        release(shard);
+        # another worker may have taken the last one meanwhile, so look again
+        if (oldest != nil) { ret true; }
+    }
+}
+
+# return an entry that is in no index and has no readers. the bytes and slot of
+# one in memory are free at once, and those of one on disk once its file is gone
+fun give_back(store: *Store, entry: *Entry) {
+    val room: *Room = ?store.room;
+    if (entry.placement == IN_MEMORY) {
+        arena.release(?store.arena, ?entry.body);
+        entry.state = EMPTY;
+        mutex.lock(?room.lock);
+        entry.next = room.free;
+        room.free  = entry;
+        mutex.unlock(?room.lock);
         ret;
     }
-    var batch: [MAX_ENTRIES]usize;
-    var count: usize = 0;
-    var i:     usize = 0;
-    for (i < shard.capacity && count < MAX_ENTRIES) {
-        val entry: *Entry = ?shard.entries[i];
-        if (entry.state == UNLINKING && entry.unlink_waiting) {
-            entry.unlink_waiting = false;
-            batch[count]         = i;
-            count                = count + 1;
-        }
-        i = i + 1;
-    }
-    shard.unlinks_waiting = 0;
-    mutex.unlock(?shard.lock);
-    var refused: usize = 0;
-    i = 0;
-    for (i < count) {
-        if (disk.submit(?shard.store.disk, ?shard.entries[batch[i]].unlink)
-            == disk.SUBMIT_REFUSED) {
-            batch[refused] = batch[i];
-            refused        = refused + 1;
-        }
-        i = i + 1;
-    }
-    if (refused == 0) { ret; }
-    # a refused removal waits for the next release of this shard to try again
-    mutex.lock(?shard.lock);
-    i = 0;
-    for (i < refused) {
-        shard.entries[batch[i]].unlink_waiting = true;
-        i                                      = i + 1;
-    }
-    shard.unlinks_waiting = shard.unlinks_waiting + refused;
-    mutex.unlock(?shard.lock);
+    entry.unlink    = disk.idle();
+    entry.unlink.op = disk.UNLINK;
+    disk.set_name(?entry.unlink, ?entry.disk_name[0], entry.disk_name_length);
+    entry.state = UNLINKING;
+    mutex.lock(?room.lock);
+    entry.next           = room.waiting;
+    room.waiting         = entry;
+    room.leaving_entries = room.leaving_entries + 1;
+    room.leaving_bytes   = room.leaving_bytes + entry.reserved;
+    atomic.store(?room.waiting_count, room.waiting_count + 1);
+    mutex.unlock(?room.lock);
 }
 
-fun tick(shard: *Shard) u64 {
-    shard.clock = shard.clock + 1;
-    ret shard.clock;
+# submit the removals that wait, with no lock held. one the disk refuses waits
+# for the next time
+fun submit_removals(store: *Store) {
+    val room: *Room = ?store.room;
+    mutex.lock(?room.lock);
+    var entry: *Entry = room.waiting;
+    room.waiting = nil;
+    atomic.store(?room.waiting_count, 0);
+    mutex.unlock(?room.lock);
+
+    # an entry is in neither chain while it is submitted, so nothing reaps it
+    # before its place is known
+    for (entry != nil) {
+        val next:    *Entry = entry.next;
+        val refused: bool   = disk.submit(?store.disk, ?entry.unlink) == disk.SUBMIT_REFUSED;
+        mutex.lock(?room.lock);
+        if (refused) {
+            entry.next   = room.waiting;
+            room.waiting = entry;
+            atomic.store(?room.waiting_count, room.waiting_count + 1);
+        }
+        or {
+            entry.next    = room.removing;
+            room.removing = entry;
+        }
+        mutex.unlock(?room.lock);
+        entry = next;
+    }
 }
 
+# return the slots and disk charges of the files that are gone
+fun reap(store: *Store) {
+    val room: *Room = ?store.room;
+    mutex.lock(?room.lock);
+    var link: **Entry = ?room.removing;
+    for (@link != nil) {
+        val entry: *Entry = @link;
+        if (disk.done(?entry.unlink)) {
+            @link                = entry.next;
+            room.disk_used       = room.disk_used - entry.reserved;
+            room.leaving_bytes   = room.leaving_bytes - entry.reserved;
+            room.leaving_entries = room.leaving_entries - 1;
+            entry.state          = EMPTY;
+            entry.next           = room.free;
+            room.free            = entry;
+        }
+        or { link = ?entry.next; }
+    }
+    mutex.unlock(?room.lock);
+}
+
+# name a disk entry's file after how many there were before it
 fun name_for(store: *Store, entry: *Entry) {
     val sequence: u64   = (atomic.fetch_add(?store.sequence, 1) + 1)::u64;
     var digits:   usize = 1;
@@ -414,252 +864,46 @@ fun name_for(store: *Store, entry: *Entry) {
     entry.disk_name_length      = 1 + digits;
 }
 
-# return removed files' slots and disk charges. a slot is reusable only once its
-# file is gone, so the disk bound counts a file until it no longer exists
-fun reap(shard: *Shard) {
-    if (shard.unlinking == 0) { ret; }
-    var i: usize = 0;
-    for (i < shard.capacity) {
-        val entry: *Entry = ?shard.entries[i];
-        if (entry.state == UNLINKING && !entry.unlink_waiting && disk.done(?entry.unlink)) {
-            if (shard.disk_used >= entry.reserved) {
-                shard.disk_used = shard.disk_used - entry.reserved;
-            }
-            or { shard.disk_used = 0; }
-            entry.state     = EMPTY;
-            entry.reserved  = 0;
-            shard.unlinking = shard.unlinking - 1;
-        }
-        i = i + 1;
-    }
-}
-
-# reclaim exactly what was reserved for this entry, not what was written into it:
-# an abandoned partial write reserved the whole declared length
-fun reclaim(shard: *Shard, index: usize) {
-    val entry: *Entry = ?shard.entries[index];
-    if (entry.state == EMPTY || entry.state == UNLINKING) { ret; }
-    entry.body_length     = 0;
-    entry.revalidating    = false;
-    entry.readers         = 0;
-    entry.discard_pending = false;
-    if (entry.placement == IN_MEMORY) {
-        compact(shard, entry.body_offset, entry.reserved);
-        entry.state    = EMPTY;
-        entry.reserved = 0;
-        ret;
-    }
-    if (entry.disk_name_length == 0) {
-        if (shard.disk_used >= entry.reserved) { shard.disk_used = shard.disk_used - entry.reserved; }
-        or                                     { shard.disk_used = 0; }
-        entry.state    = EMPTY;
-        entry.reserved = 0;
-        ret;
-    }
-    entry.unlink    = disk.idle();
-    entry.unlink.op = disk.UNLINK;
-    disk.set_name(?entry.unlink, ?entry.disk_name[0], entry.disk_name_length);
-    entry.state           = UNLINKING;
-    entry.unlink_waiting  = true;
-    shard.unlinking       = shard.unlinking + 1;
-    shard.unlinks_waiting = shard.unlinks_waiting + 1;
-}
-
-fun discard(shard: *Shard, index: usize) {
-    val entry: *Entry = ?shard.entries[index];
-    if (entry.state == EMPTY || entry.state == UNLINKING) { ret; }
-    if ((entry.state == READY || entry.state == RETIRED) && entry.readers != 0) {
-        entry.state           = RETIRED;
-        entry.revalidating    = false;
-        entry.discard_pending = true;
-        ret;
-    }
-    reclaim(shard, index);
-}
-
-# discard exactly one selected representation after a matched validation makes
-# its stored metadata unusable; sibling variants remain independently valid
-pub fun discard_entry(shard: *Shard, index: usize) bool {
-    if (entry_at(shard, index) == nil) { ret false; }
-    discard(shard, index);
-    ret true;
-}
-
-# the memory arena is compacted on release, so the budget is exact rather than
-# a high-water mark that fragmentation would push past
-fun compact(shard: *Shard, offset: usize, length: usize) {
-    if (length == 0) { ret; }
-    val tail: usize = offset + length;
-    if (tail < shard.body_used) {
-        memory.raw_move((?shard.body[offset])::ptr, (?shard.body[tail])::ptr,
-            shard.body_used - tail);
-    }
-    shard.body_used = shard.body_used - length;
-    $if ($mach.build.mode == $mach.mode.debug) {
-        memory.raw_fill((?shard.body[shard.body_used])::ptr, POISON, length);
-    }
-    var e: usize = 0;
-    for (e < shard.capacity) {
-        val other: *Entry = ?shard.entries[e];
-        if (other.state != EMPTY && other.state != UNLINKING
-            && other.placement == IN_MEMORY && other.body_offset >= tail) {
-            other.body_offset = other.body_offset - length;
-        }
-        e = e + 1;
-    }
-}
-
-fun evict_one(shard: *Shard) bool {
-    var oldest: usize = NO_ENTRY;
-    var i:      usize = 0;
-    for (i < shard.capacity) {
-        val entry: *Entry = ?shard.entries[i];
-        if (entry.state == READY && !entry.revalidating
-            && (oldest == NO_ENTRY || entry.used_at < shard.entries[oldest].used_at)) {
-            oldest = i;
-        }
-        i = i + 1;
-    }
-    if (oldest == NO_ENTRY) { ret false; }
-    discard(shard, oldest);
-    shard.evictions = shard.evictions + 1;
-    ret true;
-}
-
-fun empty_slot(shard: *Shard) usize {
-    var i: usize = 0;
-    for (i < shard.capacity) {
-        if (shard.entries[i].state == EMPTY) { ret i; }
-        i = i + 1;
-    }
-    ret NO_ENTRY;
-}
-
-# the disk bytes of entries whose files are being removed
-fun leaving(shard: *Shard) usize {
-    if (shard.unlinking == 0) { ret 0; }
-    var total: usize = 0;
-    var i:     usize = 0;
-    for (i < shard.capacity) {
-        if (shard.entries[i].state == UNLINKING) { total = total + shard.entries[i].reserved; }
-        i = i + 1;
-    }
-    ret total;
-}
-
-# submit the removals this shard's reclaims queued and take back what has
-# finished. the lock is let go for the submissions, so the caller must look
-# again at anything it read before
-fun flush(shard: *Shard) {
-    release(shard);
-    lock(shard);
-    reap(shard);
-}
-
-fun free_slot(shard: *Shard) usize {
-    reap(shard);
-    var flushed: bool  = false;
-    var slot:    usize = empty_slot(shard);
-    for (slot == NO_ENTRY) {
-        # a slot on its way out comes back once its file is removed
-        if (shard.unlinking != 0 && !flushed) {
-            flush(shard);
-            flushed = true;
-        }
-        or {
-            if (!evict_one(shard)) { ret NO_ENTRY; }
-            flushed = false;
-        }
-        slot = empty_slot(shard);
-    }
-    ret slot;
-}
-
-# the next entry at or after `from` whose key is this one
-#
-# one key names one target, and a target may hold several representations. the
-# store hands back every candidate rather than the first, because only the caller
-# knows which selecting values the current request negotiates to, and answering
-# with the first is how a client is served someone else's representation.
-pub fun find_from(shard: *Shard, identity: *key.Key, from: usize) usize {
-    if (shard == nil || identity == nil || !identity.valid) { ret NO_ENTRY; }
-    var i: usize = from;
-    for (i < shard.capacity) {
-        val entry: *Entry = ?shard.entries[i];
-        if (entry.state == READY && key.equal(?entry.identity, identity)) { ret i; }
-        i = i + 1;
-    }
-    ret NO_ENTRY;
-}
-
-pub fun lookup(shard: *Shard, identity: *key.Key) usize {
-    ret find_from(shard, identity, 0);
-}
-
-pub fun entry_at(shard: *Shard, index: usize) *Entry {
-    if (shard == nil || index >= shard.capacity
-        || shard.entries[index].state != READY) { ret nil; }
-    ret ?shard.entries[index];
-}
-
-pub fun touch(shard: *Shard, index: usize) bool {
-    val entry: *Entry = entry_at(shard, index);
-    if (entry == nil) { ret false; }
-    entry.used_at = tick(shard);
-    ret true;
-}
-
-pub fun mark_refreshed(shard: *Shard, index: usize) bool {
-    val entry: *Entry = entry_at(shard, index);
-    if (entry == nil) { ret false; }
-    entry.used_at   = tick(shard);
-    entry.stored_at = entry.used_at;
-    ret true;
-}
-
-pub fun record_hit(shard: *Shard) {
-    if (shard != nil) { shard.hits = shard.hits + 1; }
-}
-
-pub fun record_miss(shard: *Shard) {
-    if (shard != nil) { shard.misses = shard.misses + 1; }
-}
-
 # --- pinned reading ---
 
 # one reader's hold on an entry. while it is held the entry's slot, bytes and
 # file stay what they were when it was taken, whatever happens to the index
+# ---
+# shard: the shard the entry is filed in
+# entry: the entry
+# place: where in a body in memory the reader is
+# held:  whether the pin is still to be released
 pub rec Pin {
     shard: *Shard;
-    index: usize;
+    entry: *Entry;
+    place: arena.Cursor;
     held:  bool;
 }
 
 pub fun no_pin() Pin {
-    ret Pin{shard: nil, index: NO_ENTRY, held: false};
+    ret Pin{shard: nil, entry: nil, place: arena.at_start(), held: false};
 }
 
-pub fun pin(shard: *Shard, index: usize) Pin {
-    val entry: *Entry = entry_at(shard, index);
-    if (entry == nil || entry.readers == (-1)::usize) { ret no_pin(); }
+pub fun pin(shard: *Shard, entry: *Entry) Pin {
+    if (!current(entry))    { ret no_pin(); }
+    if (entry.readers == 0) { idle_remove(shard, entry); }
     entry.readers = entry.readers + 1;
-    ret Pin{shard: shard, index: index, held: true};
+    shard.pins    = shard.pins + 1;
+    ret Pin{shard: shard, entry: entry, place: arena.at_start(), held: true};
 }
 
-# release a pin with its shard's lock held. the last pin on a discarded entry
-# frees its bytes here, once
+# release a pin with its shard's lock held. the last reader of an entry makes it
+# the last to be evicted, or frees it when the index let it go meanwhile
 pub fun unpin_locked(held: *Pin) bool {
     if (held == nil || !held.held) { ret false; }
     val shard: *Shard = held.shard;
-    val entry: *Entry = ?shard.entries[held.index];
-    held.held = false;
-    if ((entry.state != READY && entry.state != RETIRED) || entry.readers == 0) {
-        ret false;
-    }
+    val entry: *Entry = held.entry;
+    held.held     = false;
     entry.readers = entry.readers - 1;
-    if (entry.readers == 0 && entry.state == RETIRED && entry.discard_pending) {
-        reclaim(shard, held.index);
-    }
+    shard.pins    = shard.pins - 1;
+    if (entry.readers != 0)     { ret true; }
+    if (entry.state == RETIRED) { free_later(shard, entry); }
+    or                          { idle_add(shard, entry); }
     ret true;
 }
 
@@ -678,8 +922,7 @@ pub fun end_revalidation(held: *Pin) bool {
     if (held == nil || !held.held) { ret false; }
     val shard: *Shard = held.shard;
     lock(shard);
-    val entry: *Entry = ?shard.entries[held.index];
-    if (entry.state == READY) { entry.revalidating = false; }
+    if (current(held.entry)) { held.entry.revalidating = false; }
     val released: bool = unpin_locked(held);
     release(shard);
     ret released;
@@ -690,50 +933,37 @@ pub val READ_DONE:    ReadStatus = 1;
 pub val READ_PENDING: ReadStatus = 2;
 pub val READ_FAILED:  ReadStatus = 3;
 
-fun readable(entry: *Entry) bool {
-    ret entry.state == READY || (entry.state == RETIRED && entry.readers != 0);
-}
-
-# read up to `capacity` body bytes at `offset` through a pin. a memory entry is
-# copied out of the arena under the shard lock. a disk entry is read by
-# `request`, which answers READ_PENDING when it is queued: `waker` is woken
-# once it completes and `read_settled` then gives its result
+# read up to `capacity` body bytes at `offset` through a pin, which is all that
+# keeps them: no lock is taken. a disk entry is read by `request`, which answers
+# READ_PENDING when it is queued: `waker` is woken once it completes and
+# `read_settled` then gives its result
 pub fun read_body(held: *Pin, offset: usize, output: *u8, capacity: usize,
     request: *disk.Request, waker: wake.Waker, produced: *usize) ReadStatus {
     if (produced == nil) { ret READ_FAILED; }
     @produced = 0;
     if (held == nil || !held.held || (capacity != 0 && output == nil)) { ret READ_FAILED; }
-    val shard: *Shard = held.shard;
-    lock(shard);
-    val entry: *Entry = ?shard.entries[held.index];
-    if (!readable(entry) || offset > entry.body_length) {
-        release(shard);
-        ret READ_FAILED;
-    }
+    val store: *Store = held.shard.store;
+    val entry: *Entry = held.entry;
+    if (offset > entry.body_length) { ret READ_FAILED; }
     var count: usize = entry.body_length - offset;
     if (count > capacity) { count = capacity; }
-    if (count == 0) {
-        release(shard);
-        ret READ_DONE;
-    }
+    if (count == 0)       { ret READ_DONE; }
+
     if (entry.placement == IN_MEMORY) {
-        memory.raw_copy(output::ptr, (?shard.body[entry.body_offset + offset])::ptr, count);
-        release(shard);
-        @produced = count;
+        @produced = arena.read(?store.arena, ?entry.body, ?held.place, offset, output, count);
         ret READ_DONE;
     }
+
     if (request == nil || disk.in_flight(request)
         || !disk.set_name(request, ?entry.disk_name[0], entry.disk_name_length)) {
-        release(shard);
         ret READ_FAILED;
     }
-    release(shard);
     request.op     = disk.READ;
     request.data   = output;
     request.length = count;
     request.offset = offset::u64;
     request.waker  = waker;
-    val submitted: disk.Submitted = disk.submit(?shard.store.disk, request);
+    val submitted: disk.Submitted = disk.submit(?store.disk, request);
     if (submitted == disk.SUBMIT_QUEUED)  { ret READ_PENDING; }
     if (submitted == disk.SUBMIT_REFUSED) { ret READ_FAILED; }
     ret read_settled(request, produced);
@@ -798,12 +1028,22 @@ pub val WRITE_DONE:    Written = 1;
 pub val WRITE_PENDING: Written = 2;
 pub val WRITE_FAILED:  Written = 3;
 
-# one entry being recorded. it belongs to whoever records it: nothing else writes
-# its body, and it is published to its shard only by `commit`
+# one entry being recorded. it belongs to whoever records it: nothing else reads
+# or writes it until `commit` publishes it
+# ---
+# store:     the store the entry is in
+# shard:     the shard it is filed in
+# entry:     the entry
+# active:    whether the entry is still to be committed or abandoned
+# placement: where its body goes
+# reserved:  its declared length
+# written:   the body bytes written so far
+# pending:   whether a disk write is in flight
+# request:   that write
 pub rec Writer {
     store:     *Store;
     shard:     *Shard;
-    index:     usize;
+    entry:     *Entry;
     active:    bool;
     placement: Placement;
     reserved:  usize;
@@ -812,36 +1052,38 @@ pub rec Writer {
     request:   disk.Request;
 }
 
-fun no_writer() Writer {
-    ret Writer{store: nil, shard: nil, index: NO_ENTRY, active: false, placement: IN_MEMORY,
+pub fun no_writer() Writer {
+    ret Writer{store: nil, shard: nil, entry: nil, active: false, placement: IN_MEMORY,
         reserved: 0, written: 0, pending: false, request: disk.idle()};
 }
 
-fun fits_memory(shard: *Shard, length: usize) bool {
-    ret shard.body_used + length <= memory_budget(shard);
-}
-
+# count a fill that is refused
 fun reject(shard: *Shard) Writer {
+    lock(shard);
     shard.rejections = shard.rejections + 1;
     release(shard);
     ret no_writer();
 }
 
-# refuse a disk writer whose stream was already admitted
-fun reject_stream(store: *Store, shard: *Shard) Writer {
-    disk.leave(?store.disk);
-    ret reject(shard);
+# whether an entry of this length could be stored if nothing else were
+fun fits(store: *Store, placement: Placement, length: usize) bool {
+    if (length > store.limits.max_entry_bytes) { ret false; }
+    if (placement == ON_DISK)                  { ret length <= store.limits.disk_bytes; }
+    ret arena.holds(?store.arena, length);
 }
 
-# whether this key already has an entry being written
-fun filling(shard: *Shard, identity: *key.Key) bool {
-    var i: usize = 0;
-    for (i < shard.capacity) {
-        val entry: *Entry = ?shard.entries[i];
-        if (entry.state == WRITING && key.equal(?entry.identity, identity)) { ret true; }
-        i = i + 1;
+# file an entry in the index as being written, unless its key began filling
+# after the caller last looked
+fun file_entry(shard: *Shard, entry: *Entry) bool {
+    lock(shard);
+    val free: bool = !filling(shard, entry.hash, ?entry.identity);
+    if (free) {
+        index_add(shard, entry);
+        shard.fills = shard.fills + 1;
     }
-    ret false;
+    or { shard.skipped_fills = shard.skipped_fills + 1; }
+    release(shard);
+    ret free;
 }
 
 # open an entry for writing, evicting until it fits or refusing outright. a key
@@ -855,144 +1097,92 @@ pub fun begin(store: *Store, identity: *key.Key, dimensions: *key.Dimensions,
     if (chosen == ON_DISK && (!disk_ready(store) || store.limits.disk_bytes == 0)) {
         chosen = IN_MEMORY;
     }
-    val shard: *Shard = acquire(store, identity);
-    if (shard == nil) { ret no_writer(); }
-    if (filling(shard, identity)) {
-        shard.skipped_fills = shard.skipped_fills + 1;
-        release(shard);
-        ret no_writer();
-    }
-    if (declared_length > store.limits.max_entry_bytes) { ret reject(shard); }
-    if (chosen == IN_MEMORY) {
-        if (declared_length > memory_budget(shard) || declared_length > shard.body_capacity) {
-            ret reject(shard);
-        }
-        for (!fits_memory(shard, declared_length)) {
-            if (!evict_one(shard)) { ret reject(shard); }
-        }
-    }
-    or {
-        if (declared_length > disk_budget(shard)) { ret reject(shard); }
-        # the executor's bound: a disk writer is one stream of writes, and a
-        # refused stream is a response not stored (#286)
-        if (!disk.admit(?store.disk)) { ret reject(shard); }
-        reap(shard);
-        var flushed: bool = false;
-        for (shard.disk_used + declared_length > disk_budget(shard)) {
-            # a file counts until it is gone, so once what is on its way out
-            # would make room, its removal is submitted and taken back. a
-            # removal still in flight after that refuses the admission
-            if (shard.disk_used - leaving(shard) + declared_length <= disk_budget(shard)) {
-                if (flushed) { ret reject_stream(store, shard); }
-                flush(shard);
-                flushed = true;
-            }
-            or (!evict_one(shard)) { ret reject_stream(store, shard); }
-        }
-    }
-    val index: usize = free_slot(shard);
-    if (index == NO_ENTRY) {
-        if (chosen == ON_DISK) { ret reject_stream(store, shard); }
+
+    val hash:  u64    = hash_of(store, identity);
+    val shard: *Shard = shard_for(store, hash);
+    lock(shard);
+    val busy: bool = filling(shard, hash, identity);
+    if (busy) { shard.skipped_fills = shard.skipped_fills + 1; }
+    release(shard);
+    if (busy) { ret no_writer(); }
+
+    # a disk writer is one stream of writes, and the executor bounds those: a
+    # refused stream is a response not stored (#286)
+    if (!fits(store, chosen, declared_length))         { ret reject(shard); }
+    if (chosen == ON_DISK && !disk.admit(?store.disk)) { ret reject(shard); }
+    val entry: *Entry = claim_entry(store, chosen, declared_length);
+    if (entry == nil) {
+        if (chosen == ON_DISK) { disk.leave(?store.disk); }
         ret reject(shard);
     }
-    val entry: *Entry = ?shard.entries[index];
-    entry.state            = WRITING;
-    entry.placement        = chosen;
-    entry.identity         = @identity;
-    entry.dimensions       = @dimensions;
-    entry.metadata         = metadata;
-    entry.status           = code;
-    entry.field_count      = 0;
-    entry.field_length     = 0;
-    entry.body_length      = 0;
-    entry.disk_name_length = 0;
-    entry.revalidating     = false;
-    entry.readers          = 0;
-    entry.discard_pending  = false;
-    entry.unlink_waiting   = false;
-    entry.used_at          = tick(shard);
-    entry.stored_at        = entry.used_at;
-    entry.reserved         = declared_length;
+
+    entry.identity   = @identity;
+    entry.hash       = hash;
+    entry.dimensions = @dimensions;
+    entry.metadata   = metadata;
+    entry.status     = code;
     var writer: Writer = no_writer();
-    if (chosen == IN_MEMORY) {
-        entry.body_offset = shard.body_used;
-        shard.body_used   = shard.body_used + declared_length;
-    }
-    or {
-        entry.body_offset = 0;
+    if (chosen == ON_DISK) {
         name_for(store, entry);
-        shard.disk_used = shard.disk_used + declared_length;
         disk.set_name(?writer.request, ?entry.disk_name[0], entry.disk_name_length);
     }
-    release(shard);
+    if (!file_entry(shard, entry)) {
+        give_back(store, entry);
+        if (chosen == ON_DISK) { disk.leave(?store.disk); }
+        ret no_writer();
+    }
     writer.store     = store;
     writer.shard     = shard;
-    writer.index     = index;
+    writer.entry     = entry;
     writer.active    = true;
     writer.placement = chosen;
     writer.reserved  = declared_length;
-    writer.written   = 0;
     ret writer;
 }
 
 pub fun add_field(writer: *Writer, name: view.View, value: view.View) bool {
     if (writer == nil || !writer.active) { ret false; }
-    val shard: *Shard = writer.shard;
-    lock(shard);
-    val entry: *Entry = ?shard.entries[writer.index];
+    val entry: *Entry = writer.entry;
     if (entry.field_count >= MAX_STORED_FIELDS
-        || entry.field_length + name.len + value.len > MAX_FIELD_BYTES) {
-        release(shard);
-        ret false;
-    }
-    entry.field_names[entry.field_count]        = entry.field_length;
-    entry.field_name_lengths[entry.field_count] = name.len;
+        || entry.field_length + name.len + value.len > MAX_FIELD_BYTES) { ret false; }
+    entry.field_names[entry.field_count]         = entry.field_length;
+    entry.field_name_lengths[entry.field_count]  = name.len;
+    entry.field_values[entry.field_count]        = entry.field_length + name.len;
+    entry.field_value_lengths[entry.field_count] = value.len;
     var i: usize = 0;
     for (i < name.len) {
         entry.field_bytes[entry.field_length + i] = name.data[i];
         i                                         = i + 1;
     }
-    entry.field_length                           = entry.field_length + name.len;
-    entry.field_values[entry.field_count]        = entry.field_length;
-    entry.field_value_lengths[entry.field_count] = value.len;
-    i                                            = 0;
+    entry.field_length = entry.field_length + name.len;
+    i                  = 0;
     for (i < value.len) {
         entry.field_bytes[entry.field_length + i] = value.data[i];
         i                                         = i + 1;
     }
     entry.field_length = entry.field_length + value.len;
     entry.field_count  = entry.field_count + 1;
-    release(shard);
     ret true;
 }
 
-# append body bytes. a memory entry is written into its shard's arena under the
-# lock. a disk entry's bytes are written by the writer's request: `data` must
-# stay untouched until the write settles, and WRITE_PENDING means `waker` is
-# woken once it has, after which `settle_write` gives the result
+# append body bytes. a disk entry's bytes are written by the writer's request:
+# `data` must stay untouched until the write settles, and WRITE_PENDING means
+# `waker` is woken once it has, after which `settle_write` gives the result
 pub fun write_body(writer: *Writer, data: *u8, length: usize, waker: wake.Waker) Written {
     if (writer == nil || !writer.active || writer.pending || (length != 0 && data == nil)) {
         ret WRITE_FAILED;
     }
     if (length == 0) { ret WRITE_DONE; }
-    # the arena belongs to the store, so the store enforces the reservation: a
-    # writer that ran past its declared length would otherwise write over the
-    # bytes of whichever entry was admitted after it
+    # a body is charged for its declared length, so it may not grow past that
     if (length > writer.reserved - writer.written) { ret WRITE_FAILED; }
     if (writer.placement == IN_MEMORY) {
-        val shard: *Shard = writer.shard;
-        lock(shard);
-        val entry: *Entry = ?shard.entries[writer.index];
-        if (entry.state != WRITING
-            || entry.body_offset + writer.written + length > shard.body_capacity) {
-            release(shard);
+        if (!arena.append(?writer.store.arena, ?writer.entry.body, data, length)) {
             ret WRITE_FAILED;
         }
-        memory.raw_copy((?shard.body[entry.body_offset + writer.written])::ptr, data::ptr, length);
-        release(shard);
         writer.written = writer.written + length;
         ret WRITE_DONE;
     }
+
     writer.request.op       = disk.WRITE;
     writer.request.data     = data;
     writer.request.length   = length;
@@ -1027,20 +1217,22 @@ pub fun write_pending(writer: *Writer) bool {
 #
 # without this a revalidation leaves the response it refreshed in place, and a
 # later lookup can still find and serve the superseded copy.
-fun supersede(shard: *Shard, keep: usize) {
-    val fresh: *Entry = ?shard.entries[keep];
-    var i:     usize  = 0;
-    for (i < shard.capacity) {
-        if (i != keep) {
-            val other: *Entry = ?shard.entries[i];
-            if (other.state == READY && !other.revalidating
-                && key.equal(?other.identity, ?fresh.identity)
-                && key.dimensions_equal(?other.dimensions, ?fresh.dimensions)) {
-                discard(shard, i);
-            }
+fun supersede(shard: *Shard, fresh: *Entry) {
+    var other: *Entry = first_match(shard, ?fresh.identity);
+    for (other != nil) {
+        val next: *Entry = next_match(other);
+        if (other != fresh && !other.revalidating
+            && key.dimensions_equal(?other.dimensions, ?fresh.dimensions)) {
+            drop(shard, other);
         }
-        i = i + 1;
+        other = next;
     }
+}
+
+# end a fill without publishing it
+fun drop_partial(shard: *Shard, entry: *Entry) {
+    drop(shard, entry);
+    shard.partial_discards = shard.partial_discards + 1;
 }
 
 # an entry becomes visible only here, and only when its length is exactly what
@@ -1049,22 +1241,24 @@ fun supersede(shard: *Shard, keep: usize) {
 pub fun commit(writer: *Writer) bool {
     if (writer == nil || !writer.active || writer.pending) { ret false; }
     val shard: *Shard = writer.shard;
+    val entry: *Entry = writer.entry;
+    val whole: bool   = writer.written == writer.reserved;
     writer.active = false;
     if (writer.placement == ON_DISK) { disk.leave(?writer.store.disk); }
     lock(shard);
-    val entry: *Entry = ?shard.entries[writer.index];
-    entry.body_length = writer.written;
-    if (writer.written != writer.reserved) {
-        discard(shard, writer.index);
-        shard.partial_discards = shard.partial_discards + 1;
-        release(shard);
-        ret false;
+    if (whole) {
+        entry.state       = READY;
+        entry.body_length = writer.written;
+        entry.stored_at   = next_sequence(shard);
+        shard.fills       = shard.fills - 1;
+        shard.ready       = shard.ready + 1;
+        shard.stores      = shard.stores + 1;
+        idle_add(shard, entry);
+        supersede(shard, entry);
     }
-    entry.state = READY;
-    supersede(shard, writer.index);
-    shard.stores = shard.stores + 1;
+    or { drop_partial(shard, entry); }
     release(shard);
-    ret true;
+    ret whole;
 }
 
 pub fun abandon(writer: *Writer) bool {
@@ -1073,8 +1267,7 @@ pub fun abandon(writer: *Writer) bool {
     writer.active = false;
     if (writer.placement == ON_DISK) { disk.leave(?writer.store.disk); }
     lock(shard);
-    discard(shard, writer.index);
-    shard.partial_discards = shard.partial_discards + 1;
+    drop_partial(shard, writer.entry);
     release(shard);
     ret true;
 }
@@ -1082,15 +1275,13 @@ pub fun abandon(writer: *Writer) bool {
 pub fun invalidate(store: *Store, identity: *key.Key) usize {
     val shard: *Shard = acquire(store, identity);
     if (shard == nil) { ret 0; }
-    var removed: usize = 0;
-    var i:       usize = 0;
-    for (i < shard.capacity) {
-        val entry: *Entry = ?shard.entries[i];
-        if (entry.state == READY && key.equal(?entry.identity, identity)) {
-            discard(shard, i);
-            removed = removed + 1;
-        }
-        i = i + 1;
+    var removed: usize  = 0;
+    var entry:   *Entry = first_match(shard, identity);
+    for (entry != nil) {
+        val next: *Entry = next_match(entry);
+        drop(shard, entry);
+        removed = removed + 1;
+        entry   = next;
     }
     release(shard);
     ret removed;
@@ -1119,7 +1310,6 @@ pub fun totals(store: *Store) Totals {
     for (s < store.shard_count) {
         val shard: *Shard = ?store.shards[s];
         lock(shard);
-        reap(shard);
         sum.hits             = sum.hits + shard.hits;
         sum.misses           = sum.misses + shard.misses;
         sum.stores           = sum.stores + shard.stores;
@@ -1127,16 +1317,15 @@ pub fun totals(store: *Store) Totals {
         sum.rejections       = sum.rejections + shard.rejections;
         sum.skipped_fills    = sum.skipped_fills + shard.skipped_fills;
         sum.partial_discards = sum.partial_discards + shard.partial_discards;
-        sum.memory_bytes     = sum.memory_bytes + shard.body_used;
-        sum.disk_bytes       = sum.disk_bytes + shard.disk_used;
-        var i: usize = 0;
-        for (i < shard.capacity) {
-            if (shard.entries[i].state == READY) { sum.entries = sum.entries + 1; }
-            i = i + 1;
-        }
+        sum.entries          = sum.entries + shard.ready;
         release(shard);
         s = s + 1;
     }
+    sum.memory_bytes = arena.used(?store.arena);
+    reap(store);
+    mutex.lock(?store.room.lock);
+    sum.disk_bytes = store.room.disk_used;
+    mutex.unlock(?store.room.lock);
     ret sum;
 }
 
@@ -1150,62 +1339,84 @@ pub fun memory_used(store: *Store) usize {
     ret totals(store).memory_bytes;
 }
 
-# close the store, removing every disk file it wrote. refused while a reader
-# holds a pin, and while a file removal has not finished (a later call finishes
-# the close)
-pub fun close(store: *Store) bool {
-    if (!enabled(store)) { ret false; }
+# any READY entry with a body where `placement` says, or nil. with one entry
+# stored it is that one
+#[testing]
+pub fun any_entry(store: *Store, placement: Placement) *Entry {
+    var s: usize = 0;
+    for (s < store.shard_count) {
+        if (store.shards[s].idle[placement].newest != nil) {
+            ret store.shards[s].idle[placement].newest;
+        }
+        s = s + 1;
+    }
+    ret nil;
+}
+
+# whether anything still reads or writes an entry
+fun in_use(store: *Store) bool {
     var s: usize = 0;
     for (s < store.shard_count) {
         val shard: *Shard = ?store.shards[s];
         lock(shard);
-        var i: usize = 0;
-        for (i < shard.capacity) {
-            if (shard.entries[i].state != EMPTY && shard.entries[i].state != UNLINKING
-                && shard.entries[i].readers != 0) {
-                release(shard);
-                ret false;
-            }
-            i = i + 1;
-        }
+        val used: bool = shard.pins != 0 || shard.fills != 0;
         release(shard);
+        if (used) { ret true; }
         s = s + 1;
     }
-    var finished: bool = true;
-    s = 0;
+    ret false;
+}
+
+# close the store, removing every disk file it wrote and giving its memory back.
+# refused while a reader holds a pin or an entry is being written, and while a
+# file removal or the startup purge has not finished (a later call finishes the
+# close)
+pub fun close(store: *Store) bool {
+    if (!enabled(store) || disk.in_flight(?store.purge) || in_use(store)) { ret false; }
+    var s: usize = 0;
     for (s < store.shard_count) {
         val shard: *Shard = ?store.shards[s];
         lock(shard);
-        var i: usize = 0;
-        for (i < shard.capacity) {
-            reclaim(shard, i);
-            i = i + 1;
+        var b: usize = 0;
+        for (b < shard.bucket_count) {
+            for (shard.buckets[b] != nil) { drop(shard, shard.buckets[b]); }
+            b = b + 1;
         }
-        release(shard);
-        lock(shard);
-        reap(shard);
-        if (shard.unlinking != 0) { finished = false; }
         release(shard);
         s = s + 1;
     }
-    if (!finished) { ret false; }
-    if (store.has_root) {
-        disk.close(?store.disk);
-        store.has_root = false;
-    }
-    store.live = false;
+    submit_removals(store);
+    reap(store);
+    if (store.room.leaving_entries != 0) { ret false; }
+    if (store.has_root)                  { disk.close(?store.disk); }
+    free_memory(store);
     ret true;
 }
 
 # --- tests ---
 
 #[testing]
-val TEST_BODY: usize = 4096;
+fun io_ok(outcome: err[io_error.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun page_ok(outcome: err[allocator.Error]) bool {
+    ret sel outcome.ok;
+}
+
+#[testing]
+fun present(outcome: res[bool, io_error.Error]) bool {
+    ret (sel outcome.ok) && outcome.ok;
+}
+
+#[testing]
+fun fs_ok(outcome: err[filesystem.FsError]) bool {
+    ret sel outcome.ok;
+}
 
 #[testing]
 rec Fixture {
-    entries: [8]Entry;
-    body:    [TEST_BODY]u8;
     store:   Store;
     scratch: allocator.Allocator;
 }
@@ -1219,7 +1430,10 @@ fun open_store(fixture: *Fixture, memory_bytes: usize, entries: usize) bool {
     limits.memory_bytes    = memory_bytes;
     limits.max_entry_bytes = memory_bytes;
     limits.entries         = entries;
-    ret make(?fixture.store, ?fixture.entries[0], 8, ?fixture.body[0], TEST_BODY, limits, 1, TEST_KEY);
+    # a piece is a byte, so what a test stores is exactly what it is charged
+    limits.piece_bytes = 1;
+    ret page_ok(page.make(?fixture.scratch))
+        && make(?fixture.store, ?fixture.scratch, limits, 1, TEST_KEY);
 }
 
 #[testing]
@@ -1269,7 +1483,7 @@ fun pin_key(store: *Store, name: str) Pin {
     make_key(?identity, name);
     val shard: *Shard = acquire(store, ?identity);
     if (shard == nil) { ret no_pin(); }
-    val held: Pin = pin(shard, lookup(shard, ?identity));
+    val held: Pin = pin(shard, first_match(shard, ?identity));
     release(shard);
     ret held;
 }
@@ -1280,26 +1494,30 @@ fun found(store: *Store, name: str) bool {
     make_key(?identity, name);
     val shard: *Shard = acquire(store, ?identity);
     if (shard == nil) { ret false; }
-    val index: usize = lookup(shard, ?identity);
+    val entry: *Entry = first_match(shard, ?identity);
     release(shard);
-    ret index != NO_ENTRY;
+    ret entry != nil;
 }
 
 # read a key's whole body through a pin, the way the cache's body reader does
+# what `read_key` answers when there is nothing to read
+#[testing]
+val UNREAD: usize = 0xffffffffffffffff;
+
 #[testing]
 fun read_key(store: *Store, name: str, output: *u8, capacity: usize) usize {
     var held: Pin = pin_key(store, name);
-    if (!held.held) { ret NO_ENTRY; }
+    if (!held.held) { ret UNREAD; }
     var request:  disk.Request = disk.idle();
     var produced: usize        = 0;
     val status:   ReadStatus   = read_body(?held, 0, output, capacity, ?request,
         wake.no_waker(), ?produced);
     unpin(?held);
-    if (status != READ_DONE) { ret NO_ENTRY; }
+    if (status != READ_DONE) { ret UNREAD; }
     ret produced;
 }
 
-test pin__evicted_entry_freed_at_last_unpin {
+test pin__discarded_entry_freed_at_last_unpin {
     var fixture: Fixture;
     # room for two entries of ten, so the third admission has to evict
     if (!open_store(?fixture, 20, 8))                  { ret 1; }
@@ -1308,34 +1526,44 @@ test pin__evicted_entry_freed_at_last_unpin {
     var first:  Pin = pin_key(?fixture.store, "a");
     var second: Pin = pin_key(?fixture.store, "a");
     if (!first.held || !second.held) { ret 4; }
-    # "a" is the least recently used, so admitting "c" evicts it while it is read.
-    # its bytes still count, so "b" goes too before "c" fits
-    if (!store_entry(?fixture, "c", "cccccccccc", 10)) { ret 5; }
-    # "a" left the index at once even though it is pinned
-    if (found(?fixture.store, "a") || found(?fixture.store, "b"))               { ret 6; }
-    if (memory_used(?fixture.store) != 20 || live_entries(?fixture.store) != 1) { ret 7; }
-    # a later admission cannot take the pinned bytes either, so it evicts "c"
-    if (!store_entry(?fixture, "d", "dddddddddd", 10) || found(?fixture.store, "c")) { ret 8; }
+    # "a" is the oldest, but evicting it frees nothing while it is read, so "b"
+    # makes the room and "a" can still be found
+    if (!store_entry(?fixture, "c", "cccccccccc", 10))                         { ret 5; }
+    if (!found(?fixture.store, "a") || found(?fixture.store, "b"))             { ret 6; }
+    if (totals(?fixture.store).evictions != 1 || !store_unevictable(?fixture)) { ret 7; }
+    # an invalidated entry leaves the index at once even though it is pinned
+    var identity: key.Key;
+    make_key(?identity, "a");
+    if (invalidate(?fixture.store, ?identity) != 1 || found(?fixture.store, "a")) { ret 8; }
+    if (memory_used(?fixture.store) != 20 || live_entries(?fixture.store) != 1)   { ret 8; }
     var output:   [16]u8;
     var produced: usize = 0;
     if (read_body(?first, 0, ?output[0], 16, nil, wake.no_waker(), ?produced) != READ_DONE
         || produced != 10 || output[0] != 'a' || output[9] != 'a') { ret 9; }
-    # the first release frees nothing, since another reader holds it
-    if (!unpin(?first) || memory_used(?fixture.store) != 20) { ret 10; }
+    # the first release frees nothing, since another reader holds it, and the
+    # store does not close under it
+    if (!unpin(?first) || memory_used(?fixture.store) != 20 || close(?fixture.store)) { ret 10; }
     if (read_body(?second, 0, ?output[0], 16, nil, wake.no_waker(), ?produced) != READ_DONE
         || produced != 10 || output[0] != 'a' || output[9] != 'a') { ret 11; }
     # the last release frees its ten bytes, once
     if (!unpin(?second) || memory_used(?fixture.store) != 10)                 { ret 12; }
     if (unpin(?second) || unpin(?first) || memory_used(?fixture.store) != 10) { ret 13; }
-    # and the entry admitted meanwhile still reads back its own bytes
-    if (read_key(?fixture.store, "d", ?output[0], 16) != 10
-        || output[0] != 'd' || output[9] != 'd') { ret 14; }
-    $if ($mach.build.mode == $mach.mode.debug) {
-        # the freed bytes are poisoned, so a reader that outlived its pin would
-        # see them as a wrong body
-        if (fixture.body[10] != POISON || fixture.body[19] != POISON) { ret 15; }
-    }
+    # and the entry stored meanwhile still reads back its own bytes
+    if (read_key(?fixture.store, "c", ?output[0], 16) != 10
+        || output[0] != 'c' || output[9] != 'c') { ret 14; }
+    if (!arena.intact(?fixture.store.arena, 10)) { ret 15; }
+    if (!close(?fixture.store))                  { ret 16; }
     ret 0;
+}
+
+# an entry that needs the whole budget is refused while any of it is being read
+#[testing]
+fun store_unevictable(fixture: *Fixture) bool {
+    val refused: u64 = totals(?fixture.store).rejections;
+    if (store_entry(fixture, "whole", "wwwwwwwwwwwwwwwwwwww", 20)) { ret false; }
+    if (totals(?fixture.store).rejections != refused + 1)          { ret false; }
+    # what it evicted before giving up is stored again
+    ret store_entry(fixture, "c", "cccccccccc", 10);
 }
 
 test evict__exact_budget_least_recently_used {
@@ -1344,18 +1572,15 @@ test evict__exact_budget_least_recently_used {
     if (!store_entry(?fixture, "a", "aaaaaaaaaa", 10))                          { ret 2; }
     if (!store_entry(?fixture, "b", "bbbbbbbbbb", 10))                          { ret 3; }
     if (memory_used(?fixture.store) != 20 || live_entries(?fixture.store) != 2) { ret 4; }
-    # touching the first makes the second the least recently used
-    var first: key.Key;
-    make_key(?first, "a");
-    val shard: *Shard = acquire(?fixture.store, ?first);
-    touch(shard, lookup(shard, ?first));
-    release(shard);
+    # reading the first makes the second the least recently used
+    var held: Pin = pin_key(?fixture.store, "a");
+    if (!unpin(?held))                                                          { ret 11; }
     if (!store_entry(?fixture, "c", "cccccccccc", 10))                          { ret 5; }
     if (memory_used(?fixture.store) != 20 || live_entries(?fixture.store) != 2) { ret 6; }
     if (totals(?fixture.store).evictions != 1)                                  { ret 7; }
     if (found(?fixture.store, "b"))                                             { ret 8; }
     if (!found(?fixture.store, "a"))                                            { ret 9; }
-    # the surviving entry still reads back its own bytes after compaction
+    # the surviving entry still reads back its own bytes
     var output: [16]u8;
     if (read_key(?fixture.store, "a", ?output[0], 16) != 10
         || output[0] != 'a' || output[9] != 'a') { ret 10; }
@@ -1488,7 +1713,7 @@ fun store_variant(fixture: *Fixture, name: str, dimension_value: str, payload: s
     ret commit(?writer);
 }
 
-test find_from__every_representation {
+test next_match__every_representation {
     var fixture: Fixture;
     if (!open_store(?fixture, 1024, 8))                 { ret 1; }
     if (!store_variant(?fixture, "a", "gzip", "gz", 2)) { ret 2; }
@@ -1497,24 +1722,14 @@ test find_from__every_representation {
     var identity: key.Key;
     make_key(?identity, "a");
     val shard: *Shard = acquire(?fixture.store, ?identity);
-    # both are found by walking, not just whichever the scan reaches first
-    val first: usize = find_from(shard, ?identity, 0);
-    if (first == NO_ENTRY) {
-        release(shard);
-        ret 5;
-    }
-    val second: usize = find_from(shard, ?identity, first + 1);
-    if (second == NO_ENTRY || second == first
-        || find_from(shard, ?identity, second + 1) != NO_ENTRY) {
-        release(shard);
-        ret 6;
-    }
-    # and they really are different representations, not one entry counted twice
-    val left:  *Entry = entry_at(shard, first);
-    val right: *Entry = entry_at(shard, second);
-    val same:  bool   = key.dimensions_equal(?left.dimensions, ?right.dimensions);
+    # both are found by walking, not just whichever the walk reaches first, and
+    # they really are different representations rather than one counted twice
+    val first:  *Entry = first_match(shard, ?identity);
+    val second: *Entry = next_match(first);
+    val both:   bool   = first != nil && second != nil && next_match(second) == nil
+        && !key.dimensions_equal(?first.dimensions, ?second.dimensions);
     release(shard);
-    if (same) { ret 8; }
+    if (!both) { ret 5; }
     ret 0;
 }
 
@@ -1529,13 +1744,12 @@ test commit__supersedes_same_representation {
     var identity: key.Key;
     make_key(?identity, "a");
     val shard: *Shard = ?fixture.store.shards[0];
-    var index: usize  = find_from(shard, ?identity, 0);
+    var entry: *Entry = first_match(shard, ?identity);
     var seen:  usize  = 0;
-    for (index != NO_ENTRY) {
-        val entry:    *Entry = entry_at(shard, index);
-        var held:     Pin    = pin(shard, index);
+    for (entry != nil) {
+        var held:     Pin   = pin(shard, entry);
         var output:   [8]u8;
-        var produced: usize  = 0;
+        var produced: usize = 0;
         read_body(?held, 0, ?output[0], 8, nil, wake.no_waker(), ?produced);
         unpin(?held);
         if (entry.dimensions.items[0].value[0] == 'g') {
@@ -1543,7 +1757,7 @@ test commit__supersedes_same_representation {
             if (produced != 3 || output[0] != 'n') { ret 6; }
         }
         seen  = seen + 1;
-        index = find_from(shard, ?identity, index + 1);
+        entry = next_match(entry);
     }
     if (seen != 2) { ret 7; }
     # and the replaced entry's bytes were returned to the budget
@@ -1554,14 +1768,14 @@ test commit__supersedes_same_representation {
 test disabled__owns_and_admits_nothing {
     var store: Store = disabled();
     if (enabled(?store)) { ret 1; }
-    if (store.entries != nil || store.body != nil || store.capacity != 0
-        || store.body_capacity != 0 || store.has_root) { ret 2; }
+    if (store.entries != nil || store.shards != nil || store.buckets != nil
+        || arena.holds(?store.arena, 1) || store.has_root) { ret 2; }
     var identity: key.Key;
     make_key(?identity, "a");
-    if (acquire(?store, ?identity) != nil || shard_at(?store, 0) != nil) { ret 3; }
-    if (entry_at(nil, 0) != nil)                                         { ret 4; }
-    if (invalidate(?store, ?identity) != 0)                              { ret 6; }
-    if (live_entries(?store) != 0 || memory_used(?store) != 0)           { ret 7; }
+    if (acquire(?store, ?identity) != nil)                     { ret 3; }
+    if (first_match(nil, ?identity) != nil)                    { ret 4; }
+    if (invalidate(?store, ?identity) != 0)                    { ret 6; }
+    if (live_entries(?store) != 0 || memory_used(?store) != 0) { ret 7; }
     var dimensions: key.Dimensions;
     plain_dimensions(?dimensions);
     var metadata: policy.Metadata = policy.blank();
@@ -1588,7 +1802,8 @@ fun disk_fixture(fixture: *Fixture, root: str, disk_bytes: usize) bool {
     limits.disk_bytes      = disk_bytes;
     limits.max_entry_bytes = 1024;
     limits.entries         = 8;
-    if (!make(?fixture.store, ?fixture.entries[0], 8, ?fixture.body[0], TEST_BODY, limits, 1, TEST_KEY)) {
+    limits.piece_bytes     = 1;
+    if (!make(?fixture.store, ?fixture.scratch, limits, 1, TEST_KEY)) {
         ret false;
     }
     ret attach_disk(?fixture.store, root, ?fixture.scratch, disk.inline(?fixture.store.disk));
@@ -1633,7 +1848,7 @@ fun disk_name_of(fixture: *Fixture, name: str, output: *u8) bool {
     var identity: key.Key;
     make_key(?identity, name);
     val shard: *Shard = acquire(?fixture.store, ?identity);
-    val entry: *Entry = entry_at(shard, lookup(shard, ?identity));
+    val entry: *Entry = first_match(shard, ?identity);
     if (entry == nil || entry.placement != ON_DISK) {
         release(shard);
         ret false;
@@ -1940,6 +2155,51 @@ test disk__queued_requests_hold_until_complete {
     ret 0;
 }
 
+# an entry may take the whole budget however many shards there are, and room for
+# it is made from every shard's entries
+test begin__budgets_span_shards {
+    var fixture: Fixture;
+    var limits:  Limits = default_limits();
+    limits.memory_bytes    = 40;
+    limits.max_entry_bytes = 40;
+    limits.entries         = 4;
+    limits.piece_bytes     = 1;
+    if (!page_ok(page.make(?fixture.scratch))
+        || !make(?fixture.store, ?fixture.scratch, limits, 32, TEST_KEY)) { ret 1; }
+    if (!store_entry(?fixture, "a", "aaaaaaaaaa", 10)
+        || !store_entry(?fixture, "b", "bbbbbbbbbb", 10)
+        || !store_entry(?fixture, "c", "cccccccccc", 10)
+        || !store_entry(?fixture, "d", "dddddddddd", 10)) { ret 2; }
+    if (live_entries(?fixture.store) != 4 || memory_used(?fixture.store) != 40) { ret 3; }
+    # a fifth evicts the oldest, whichever shard that is in
+    if (!store_entry(?fixture, "e", "e", 1) || found(?fixture.store, "a")
+        || live_entries(?fixture.store) != 4) { ret 4; }
+    val whole: str = "0123456789012345678901234567890123456789";
+    if (!store_entry(?fixture, "whole", whole, 40) || live_entries(?fixture.store) != 1
+        || memory_used(?fixture.store) != 40) { ret 5; }
+    if (!close(?fixture.store)) { ret 6; }
+    ret 0;
+}
+
+# memory is made by evicting what is in memory, and disk by what is on disk
+test evict__only_what_makes_room {
+    var fixture: Fixture;
+    if (!disk_fixture(?fixture, "out/cache-disk-room", 8)) { ret 1; }
+    if (!store_disk_entry(?fixture, "old", "disk", 4)
+        || !store_entry(?fixture, "a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 40)
+        || !store_entry(?fixture, "b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 40)) {
+        close(?fixture.store);
+        ret 2;
+    }
+    val kept: bool = found(?fixture.store, "old") && !found(?fixture.store, "a");
+    val made: bool = store_disk_entry(?fixture, "new", "diskdisk", 8);
+    val gone: bool = !found(?fixture.store, "old") && found(?fixture.store, "b");
+    if (!close(?fixture.store)) { ret 3; }
+    if (!kept)                  { ret 4; }
+    if (!made || !gone)         { ret 5; }
+    ret 0;
+}
+
 # --- concurrency ---
 
 #[testing]
@@ -1951,7 +2211,7 @@ val ROUNDS:       usize = 3000;
 #[testing]
 val SHARED_SLOTS: usize = 32;
 #[testing]
-val SHARED_BODY:  usize = 1024;
+val SHARED_PIECE: usize = 8;
 
 #[testing]
 fun body_length_of(k: usize) usize {
@@ -1995,7 +2255,7 @@ fun verify_read(worker: *Worker, k: usize) {
     var identity: key.Key;
     key_text(?identity, k);
     val shard: *Shard = acquire(worker.store, ?identity);
-    var held:  Pin    = pin(shard, lookup(shard, ?identity));
+    var held:  Pin    = pin(shard, first_match(shard, ?identity));
     release(shard);
     if (!held.held) { ret; }
     val expected: usize        = body_length_of(k);
@@ -2083,8 +2343,6 @@ fun run_worker(argument: *u8) {
 
 #[testing]
 rec Shared {
-    entries: [SHARED_SLOTS]Entry;
-    body:    [SHARED_BODY]u8;
     store:   Store;
     scratch: allocator.Allocator;
     workers: [THREADS]Worker;
@@ -2131,28 +2389,19 @@ fun run_shared(shared: *Shared) i32 {
     # arena holds exactly the live entries
     var used:   usize = 0;
     var stored: usize = 0;
-    var s:      usize = 0;
-    for (s < shared.store.shard_count) {
-        val shard: *Shard = ?shared.store.shards[s];
-        var e:     usize  = 0;
-        for (e < shard.capacity) {
-            val entry: *Entry = ?shard.entries[e];
-            if (entry.state == RETIRED || entry.state == WRITING || entry.state == UNLINKING
-                || entry.readers != 0) { ret 105; }
-            if (entry.state == READY && entry.placement == IN_MEMORY) { used = used + entry.reserved; }
-            if (entry.state == READY && entry.placement == ON_DISK)   { stored = stored + entry.reserved; }
-            e = e + 1;
+    var e:      usize = 0;
+    for (e < shared.store.room.fresh) {
+        val entry: *Entry = ?shared.store.entries[e];
+        if (entry.state == RETIRED || entry.state == WRITING || entry.state == UNLINKING
+            || (entry.state == READY && entry.readers != 0)) { ret 105; }
+        if (entry.state == READY && entry.placement == IN_MEMORY) {
+            used = used + (entry.reserved + SHARED_PIECE - 1) / SHARED_PIECE * SHARED_PIECE;
         }
-        $if ($mach.build.mode == $mach.mode.debug) {
-            # every byte past the live ones was freed and poisoned, or never used
-            var b: usize = shard.body_used;
-            for (b < shard.body_capacity) {
-                if (shard.body[b] != POISON && shard.body[b] != 0) { ret 106; }
-                b = b + 1;
-            }
-        }
-        s = s + 1;
+        if (entry.state == READY && entry.placement == ON_DISK) { stored = stored + entry.reserved; }
+        e = e + 1;
     }
+    # every piece past the live ones was freed and poisoned, or never used
+    if (!arena.intact(?shared.store.arena, used / SHARED_PIECE)) { ret 106; }
     val counted: Totals = totals(?shared.store);
     if (used != counted.memory_bytes || stored != counted.disk_bytes) { ret 107; }
     ret 0;
@@ -2161,21 +2410,15 @@ fun run_shared(shared: *Shared) i32 {
 #[testing]
 fun open_shared(shared: *Shared, disk_root: str) bool {
     var limits: Limits = default_limits();
-    # four shards of 128 bytes: two or three of the twelve bodies fit each one
+    # about seven of the twelve bodies fit
     limits.memory_bytes    = 512;
     limits.disk_bytes      = 1200;
     limits.max_entry_bytes = 128;
     limits.entries         = SHARED_SLOTS;
-    var i: usize = 0;
-    for (i < SHARED_BODY) {
-        shared.body[i] = 0;
-        i              = i + 1;
-    }
-    if (!make(?shared.store, ?shared.entries[0], SHARED_SLOTS, ?shared.body[0], SHARED_BODY,
-        limits, 4, TEST_KEY)) { ret false; }
-    if (!ensure_dir("out") || !ensure_dir(disk_root) || !page_ok(page.make(?shared.scratch))) {
-        ret false;
-    }
+    limits.piece_bytes     = SHARED_PIECE;
+    if (!page_ok(page.make(?shared.scratch))
+        || !make(?shared.store, ?shared.scratch, limits, 4, TEST_KEY)) { ret false; }
+    if (!ensure_dir("out") || !ensure_dir(disk_root)) { ret false; }
     ret attach_disk(?shared.store, disk_root, ?shared.scratch, disk.inline(?shared.store.disk));
 }
 
