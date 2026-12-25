@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-24
+
 ### Changed
 
 - `server.limits.max_header_bytes` and `max_header_count` hold for every protocol (#576). HTTP/2 and HTTP/3 took a request head of up to 4 KiB and 32 or 40 fields whatever was configured, so a client with large cookies was served over HTTP/1.1 alone, and one HTTP/1.1 field could not be longer than 4 KiB. A head may now be as long as the limits say, 32 KiB and 128 fields by default.
