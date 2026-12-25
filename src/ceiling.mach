@@ -1,0 +1,284 @@
+# how much memory all of the process's connections may hold together
+#
+# each worker lends its connections memory from a buffer pool of its own, and each
+# of those pools takes the bytes it lends from one `Ceiling`, a batch at a time,
+# through the allowances the process's other caps use. a worker that is busy then
+# has the room the others leave, whatever the number of workers.
+#
+# with `server.limits.memory_bytes` the ceiling is that many bytes. without it
+# nothing is fixed: the ceiling has a part of what the host says is available, and
+# the host is asked again as the server grows, so it is reached only where the
+# machine or the container is nearly out of memory. a server that refuses a
+# connection there keeps the ones it has, and one that did not would be killed
+# with all of them.
+
+use hedge.allowance;
+use hedge.clock;
+use io_error: std.io.error;
+use std.process.limits;
+use std.sync.atomic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the most bytes a worker takes, or keeps unused, at a time
+pub val MAX_BATCH: usize = 1048576;
+# the part of a configured ceiling that the workers together may hold unused, each
+# a batch in its pool and one beside it
+val UNUSED_DIVISOR: usize = 16;
+
+# the part of a configured ceiling a new connection has to leave for those that
+# are open to finish with
+val SPARED_DIVISOR: i64 = 8;
+
+# the part of the host's memory the server never takes, and the most that comes to
+val KEPT_DIVISOR: u64 = 16;
+val KEPT_BYTES:   u64 = 536870912;
+
+# how long what the host said is acted on, while there is some of it left. other
+# processes use the same memory, and so does the kernel for what arrives on sockets
+pub val FRESH_MS: i32 = 100;
+val     FRESH_NS: u64 = 100000000;
+# how soon it is asked again once there is none, as an asking takes a fifth of a
+# millisecond
+val AGAIN_NS: u64 = 10000000;
+
+# what is lent where the host does not say what it has, which is no bound
+val UNTOLD: i64 = 0x3fffffffffffffff;
+
+# ---
+# pool:     the bytes no worker holds, and what the workers take them through
+# workers:  how many workers share it
+# budget:   the bytes configured, 0 for what the host has
+# spared:   how many free bytes a new connection has to leave
+# total:    the most the server may come to use, as the budget or the host says, 0
+#           where neither does
+# settled:  when the pool was last brought in line with the budget or the host, 0
+#           when that is due
+# settling: whether a worker is doing so
+# ask:      how the host is asked
+pub rec Ceiling {
+    pool:     allowance.Pool;
+    workers:  usize;
+    budget:   i64;
+    spared:   i64;
+    total:    i64;
+    settled:  i64;
+    settling: i64;
+    ask:      fun() res[limits.MemoryStatus, io_error.Error];
+}
+
+# ---
+# ceiling: the ceiling
+# budget:  how many bytes it is, or 0 for what the host has
+# workers: how many workers share it
+# wakers:  where a worker that waits for bytes is woken, nil for a worker alone
+# ret:     false for a budget past what can be counted
+pub fun make(ceiling: *Ceiling, budget: usize, workers: usize, wakers: *allowance.Wakers) bool {
+    if (ceiling == nil || workers == 0 || budget > UNTOLD::usize)                   { ret false; }
+    if (!allowance.make_pool(?ceiling.pool, opt[usize].some{0}, MAX_BATCH, wakers)) { ret false; }
+    ceiling.workers = workers;
+    ceiling.ask     = limits.memory;
+    atomic.store(?ceiling.total, 0);
+    atomic.store(?ceiling.settling, 0);
+    retune(ceiling, budget);
+    ret true;
+}
+
+# move the ceiling to another budget. what connections hold past a lower one comes
+# back as they end
+pub fun retune(ceiling: *Ceiling, budget: usize) {
+    atomic.store(?ceiling.budget, budget::i64);
+    # a worker that is settling the one before leaves this due
+    atomic.store(?ceiling.settled, 0);
+    settle(ceiling, clock.monotonic_ns());
+}
+
+# whether the ceiling is what the host has, which only asking again can tell
+pub fun follows_host(ceiling: *Ceiling) bool {
+    ret atomic.load(?ceiling.budget) == 0;
+}
+
+# the most the server may come to use, or 0 where nothing says
+pub fun total(ceiling: *Ceiling) usize {
+    ret atomic.load(?ceiling.total)::usize;
+}
+
+# the bytes a worker could take now
+pub fun left(ceiling: *Ceiling, share: *allowance.Share) usize {
+    val free: i64 = atomic.load(?ceiling.pool.free) + share.held;
+    if (free < 0) { ret 0; }
+    ret free::usize;
+}
+
+# the bytes a worker may keep unused
+pub fun batch(ceiling: *Ceiling) usize {
+    ret atomic.load(?ceiling.pool.batch)::usize;
+}
+
+# whether a worker could take `bytes`, asking the host again where what it said is
+# old or does not cover them
+# ---
+# ceiling: the ceiling
+# share:   the worker's
+# bytes:   how many
+# new:     whether they are for a new connection, which leaves some for the others
+pub fun room(ceiling: *Ceiling, share: *allowance.Share, bytes: usize, new: bool) bool {
+    val now: u64 = clock.monotonic_ns();
+    if (due(ceiling, now, FRESH_NS))        { settle(ceiling, now); }
+    if (covers(ceiling, share, bytes, new)) { ret true; }
+    if (!due(ceiling, now, AGAIN_NS))       { ret false; }
+    settle(ceiling, now);
+    ret covers(ceiling, share, bytes, new);
+}
+
+# take bytes for a worker's pool to lend, or none. a worker refused them for a
+# connection that is open is woken when others give some back
+pub fun take(ceiling: *Ceiling, share: *allowance.Share, bytes: usize, new: bool) bool {
+    if (!room(ceiling, share, bytes, new) && new) { ret false; }
+    ret allowance.take(share, bytes);
+}
+
+fun covers(ceiling: *Ceiling, share: *allowance.Share, bytes: usize, new: bool) bool {
+    var free: i64 = atomic.load(?ceiling.pool.free);
+    if (bytes::i64 > share.held) { free = free - (bytes::i64 - share.held); }
+    if (new)                     { free = free - atomic.load(?ceiling.spared); }
+    ret free >= 0;
+}
+
+fun due(ceiling: *Ceiling, now_ns: u64, age_ns: u64) bool {
+    val settled: u64 = atomic.load(?ceiling.settled)::u64;
+    if (settled == 0) { ret true; }
+    ret follows_host(ceiling) && now_ns >= settled + age_ns;
+}
+
+# bring the pool in line with the budget or the host. one worker at a time does,
+# and another goes by what there is meanwhile
+fun settle(ceiling: *Ceiling, now_ns: u64) {
+    var idle: i64 = 0;
+    if (!atomic.cas(?ceiling.settling, ?idle, 1)) { ret; }
+    fin { atomic.store(?ceiling.settling, 0); }
+
+    # marked first, so a budget that changes meanwhile is due again
+    atomic.store(?ceiling.settled, now_ns::i64);
+    val budget: i64 = atomic.load(?ceiling.budget);
+    if (budget == 0) {
+        settle_host(ceiling);
+        ret;
+    }
+    allowance.rebatch(?ceiling.pool, allowance.batch_for(budget::usize / UNUSED_DIVISOR, ceiling.workers, MAX_BATCH));
+    allowance.retune(?ceiling.pool, budget::usize);
+    atomic.store(?ceiling.spared, budget / SPARED_DIVISOR);
+    atomic.store(?ceiling.total, budget);
+}
+
+# lend half of what the host has available past what it keeps. a connection takes
+# memory beside what its worker's pool lends, and the next asking finds how much
+fun settle_host(ceiling: *Ceiling) {
+    val asked: res[limits.MemoryStatus, io_error.Error] = ceiling.ask();
+    if (sel asked.err) {
+        # one asking that fails says nothing new, but a host that never told is no bound
+        if (atomic.load(?ceiling.total) == 0) { lend(ceiling, UNTOLD); }
+        ret;
+    }
+    var kept: u64 = asked.ok.limit / KEPT_DIVISOR;
+    if (kept > KEPT_BYTES) { kept = KEPT_BYTES; }
+    var free: u64 = 0;
+    if (asked.ok.available > kept) { free = (asked.ok.available - kept) / 2; }
+
+    allowance.rebatch(?ceiling.pool, MAX_BATCH);
+    atomic.store(?ceiling.spared, (kept / 2)::i64);
+    atomic.store(?ceiling.total, asked.ok.limit::i64);
+    lend(ceiling, free::i64);
+}
+
+# leave the pool `bytes` that no worker holds. only settling moves its capacity
+fun lend(ceiling: *Ceiling, bytes: i64) {
+    val held: i64 = atomic.load(?ceiling.pool.capacity) - atomic.load(?ceiling.pool.free);
+    allowance.retune(?ceiling.pool, (held + bytes)::usize);
+}
+
+#[testing]
+var test_available: i64;
+
+#[testing]
+fun test_ask() res[limits.MemoryStatus, io_error.Error] {
+    ret res[limits.MemoryStatus, io_error.Error].ok{limits.MemoryStatus{limit: 1073741824, available: atomic.load(?test_available)::u64}};
+}
+
+#[testing]
+fun test_untold() res[limits.MemoryStatus, io_error.Error] {
+    ret res[limits.MemoryStatus, io_error.Error].err{io_error.make(io_error.UNSUPPORTED, io_error.OP_OPTION)};
+}
+
+# a ceiling over a host that says what the test has it say
+#[testing]
+fun test_host(ceiling: *Ceiling, ask: fun() res[limits.MemoryStatus, io_error.Error], workers: usize) bool {
+    if (!make(ceiling, 1, workers, nil)) { ret false; }
+    atomic.store(?ceiling.total, 0);
+    ceiling.ask = ask;
+    retune(ceiling, 0);
+    ret true;
+}
+
+test take__one_worker_has_what_the_others_leave {
+    var ceiling: Ceiling;
+    var busy:    allowance.Share;
+    var quiet:   allowance.Share;
+    if (!make(?ceiling, 64 * MAX_BATCH, 2, nil)) { ret 1; }
+    allowance.join(?busy, ?ceiling.pool, 0);
+    allowance.join(?quiet, ?ceiling.pool, 1);
+    if (!take(?ceiling, ?quiet, 1, false)) { ret 2; }
+    # a new connection leaves an eighth, and an open one may have that too
+    if (!take(?ceiling, ?busy, 55 * MAX_BATCH, true) || take(?ceiling, ?busy, MAX_BATCH, true)) { ret 3; }
+    if (!take(?ceiling, ?busy, 8 * MAX_BATCH, false) || take(?ceiling, ?busy, 1, false))        { ret 4; }
+    if (total(?ceiling) != 64 * MAX_BATCH || follows_host(?ceiling))                            { ret 5; }
+
+    # another budget holds for the next to ask, whatever is held by then
+    retune(?ceiling, 32 * MAX_BATCH);
+    if (take(?ceiling, ?busy, 1, false) || left(?ceiling, ?busy) != 0) { ret 6; }
+    retune(?ceiling, 128 * MAX_BATCH);
+    if (!take(?ceiling, ?busy, 32 * MAX_BATCH, false)) { ret 7; }
+    ret 0;
+}
+
+test take__a_host_is_asked_as_the_server_grows {
+    clock.freeze();
+    clock.skip_waits(true);
+    var ceiling: Ceiling;
+    var share:   allowance.Share;
+    # of 1 GiB, 64 MiB are kept
+    atomic.store(?test_available, (64 + 40) * MAX_BATCH::i64);
+    if (!test_host(?ceiling, test_ask, 1)) { ret 1; }
+    allowance.join(?share, ?ceiling.pool, 0);
+    if (!room(?ceiling, ?share, 1, false) || left(?ceiling, ?share) != 20 * MAX_BATCH) { ret 2; }
+    # a new connection leaves more than an open one has to
+    if (room(?ceiling, ?share, 1, true))                { ret 3; }
+    if (!take(?ceiling, ?share, 20 * MAX_BATCH, false)) { ret 4; }
+
+    # spent, so the host is asked again, though not at once
+    atomic.store(?test_available, (64 + 400) * MAX_BATCH::i64);
+    if (take(?ceiling, ?share, MAX_BATCH, false)) { ret 5; }
+    clock.wait_ms(10);
+    if (!take(?ceiling, ?share, MAX_BATCH, true))  { ret 6; }
+    if (left(?ceiling, ?share) != 199 * MAX_BATCH) { ret 7; }
+
+    # others took the memory: what the host said goes by its age
+    atomic.store(?test_available, 0);
+    if (!take(?ceiling, ?share, 2 * MAX_BATCH, false)) { ret 8; }
+    clock.wait_ms(FRESH_MS);
+    if (take(?ceiling, ?share, 2 * MAX_BATCH, false)) { ret 9; }
+    ret 0;
+}
+
+test take__a_host_that_does_not_tell_is_no_bound {
+    var ceiling: Ceiling;
+    var share:   allowance.Share;
+    if (!test_host(?ceiling, test_untold, 1)) { ret 1; }
+    allowance.join(?share, ?ceiling.pool, 0);
+    if (!take(?ceiling, ?share, 1 << 40, true) || total(?ceiling) != 0) { ret 2; }
+    ret 0;
+}

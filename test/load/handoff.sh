@@ -58,8 +58,7 @@ rate_tool="$tool"
 start_handoff_server() {
     local workers="$1" socket="$2"
     write_config "$work/handoff.toml" \
-        "max_connections_per_peer = 65536
-memory_bytes = $((connections * 4 * 1048576 + 1073741824))" \
+        "" \
         "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" "" \
         "[[listener]]
 name = \"local\"

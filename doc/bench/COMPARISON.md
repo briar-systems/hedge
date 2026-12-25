@@ -54,8 +54,7 @@ Peaks over the whole matrix, with every listener open, QUIC included:
 | nginx | 78 MiB | 414 MiB |
 
 nginx is seventeen processes here, and pages they share are counted once for each,
-so its figures are high. hedge's bounds are declared: connections, requests and
-caches have maxima in the configuration, and work past them is refused.
+so its figures are high.
 
 ## Configuration
 
@@ -75,11 +74,6 @@ listener, a service and a route. In return it checks them before anything binds.
 Unknown fields, unreachable routes, two hosts claiming one name, and certificates
 that don't cover a name all fail at load. nginx sits between the two, and leaves
 certificates to another program.
-
-One default matters behind a proxy or NAT. hedge admits 100 connections from one
-peer address, and Caddy and nginx set no such limit. When every client arrives
-from one address, raise `server.limits.max_connections_per_peer`. This benchmark
-sets it to 1024.
 
 ## Certificates
 

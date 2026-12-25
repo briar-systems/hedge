@@ -151,8 +151,8 @@ budget's `concurrency` and `memory_bytes` are held as per-worker allowances
 drawn in batches from one shared pool, so the total never exceeds the cap. A
 worker can refuse while another holds allowance it is not using, which is
 bounded by the worker count times the batch. The per-peer caps are counted
-across every worker. `server.limits.memory_bytes` sizes each worker's buffer
-pool.
+across every worker. The memory of connections is drawn from one pool too,
+whether `server.limits.memory_bytes` says how large it is or the host does.
 
 ## TLS policies
 
@@ -283,8 +283,8 @@ it retires, so a server with a QUIC listener and no configured
 `max_connections` is no more capped on HTTP/3 than it is on TCP, and an idle
 QUIC listener holds none of that storage.
 
-Under memory pressure an absent limit moves the refusal from a known number to
-an unpredictable one. A connection the allocator cannot find storage for is
+What bounds a server without a limit is the memory it may use, see
+[Connection memory](#connection-memory). A connection there is no memory for is
 refused, not stalled and not crashed. Which layer refuses decides what the
 client sees. When the listener cannot grow its pool the accepted socket is
 closed abortively and the admission lease it took is returned, so the peer sees
@@ -294,17 +294,18 @@ Storage already held by live connections is never disturbed to make room, so a
 refusal costs the connection that arrived and nothing that is already being
 served.
 
+`server.limits.max_connections_per_peer` is absent by default too. When it is
+set it is charged against the address the transport reported when the connection
+was accepted, which is before any PROXY header has been read. On a listener that
+decodes the PROXY protocol that address is the hop rather than the client, so
+every connection arriving through one load balancer, reverse proxy or NAT shares
+a single peer's allowance. Size this bound for the topology in front of the
+listener, not for the clients behind it. Charging it against the decoded source
+instead is #78.
+
 Both limits are reloadable. Neither sizes any storage, so a reload retunes them
 like any other policy value. Lowering one below what is already connected stops
 new admissions rather than evicting connections that are already being served.
-
-`server.limits.max_connections_per_peer` defaults to 100 and is charged against
-the address the transport reported when the connection was accepted, which is
-before any PROXY header has been read. On a listener that decodes the PROXY
-protocol that address is the hop rather than the client, so every connection
-arriving through one load balancer, reverse proxy or NAT shares a single peer's
-allowance. Size this bound for the topology in front of the listener, not for
-the clients behind it. Charging it against the decoded source instead is #78.
 
 `server.limits.max_handshakes` bounds the QUIC connections the process holds
 admitted but not yet established. It is always set: the default is 256, and the
@@ -439,21 +440,28 @@ bound it hit, and `hedge_request_memory_refusals_total` counts it.
 
 Every buffer a connection uses comes from its worker's buffer pool: TLS records,
 read and write buffers, and each request's parsed head. Nothing is reserved per
-connection up front. Each connection instead opens an account on the pool with
-a budget, and borrows against it as it needs memory.
+connection up front, and a pool grows with what its connections borrow. A
+connection opens an account on the pool with a budget, and borrows against it as
+it needs memory. All workers' pools draw on one ceiling, so a busy worker has the
+room the others leave.
 
-- `server.limits.memory_bytes` is the pool's total budget, for each worker's
-  pool. It defaults to `max_connections` connections' shares, or 256 shares
-  (about 197 MiB) when `max_connections` is not set, and to no fewer than 16. A
-  share is about 0.8 MiB
-  with the default limits: what a connection's fixed lanes need and ten requests
-  of the protocol that needs most for one.
+- `server.limits.memory_bytes` is the most all connections may hold together. It
+  is absent by default, and then nothing is fixed: hedge asks the host how much
+  memory is available, asks again as it grows, and refuses new connections only
+  when the machine or its container is nearly out. It leaves a 16th of the memory
+  there is, and 512 MiB at most, and new connections are refused at twice that so
+  that open ones can finish. A container's memory limit counts, and so do the
+  limits around it, but not a cgroup's `memory.high`, which slows a process down and
+  refuses it nothing. Set `memory_bytes` to hold hedge to less, or where the host
+  does not say what it has, which hedge prints as it starts. hedge then goes by
+  that number alone. A reload may change it.
 - `server.limits.connection_memory_bytes` is the most one connection may hold on
-  any protocol, QUIC's own buffers included, and sets the share as well. Without
-  it a connection may hold a 16th of `memory_bytes` (about 12 MiB by default),
-  and at least 2 MiB as far as `memory_bytes` goes. Few connections use even their
-  share, and the 16th bounds what a client that takes all it is offered keeps from
-  the others.
+  any protocol, QUIC's own buffers included. Without it a connection may hold 16
+  MiB, or where `memory_bytes` is set a 16th of that, and at least 2 MiB as far as
+  it goes. Few connections use even their share, which is about 0.8 MiB with the
+  default limits: what a connection's fixed lanes need and ten requests of the
+  protocol that needs most for one. The cap bounds what a client that takes all it
+  is offered keeps from the others.
 - `server.limits.max_concurrent_streams` is how many HTTP/2 or HTTP/3 requests a
   client may have at once on one connection, 100 by default and at most 1024. It
   is a limit and not a reservation: a connection borrows a stream's memory when
@@ -461,9 +469,8 @@ a budget, and borrows against it as it needs memory.
   than the connection's memory funds, about 44 KiB for each over HTTP/2 and
   85 KiB over HTTP/3, the transport's part included.
 
-A `max_connections` below 256 shrinks the default `memory_bytes`, and with it what
-one connection may hold. At 32 or fewer a connection may hold 2 MiB, which funds
-about 33 requests over HTTP/2 and 9 over HTTP/3. Set `memory_bytes` to offer more.
+A connection that may hold 2 MiB funds about 33 requests over HTTP/2 and 9 over
+HTTP/3.
 
 A connection's budget is split into lanes:
 
@@ -489,15 +496,15 @@ A connection's budget is split into lanes:
 
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
 request with the longest head allowed, answered with the longest one allowed. With the
-default limits that takes 523 KiB, and 956 KiB when a listener serves QUIC. It also fails when `memory_bytes` is smaller than
-one connection's share, or when `max_connections` shares would exceed `memory_bytes`.
+default limits that takes 523 KiB, and 956 KiB when a listener serves QUIC. It also fails when a configured
+`memory_bytes` is smaller than one connection's share, or when `max_connections` shares would exceed it.
 
-When the pool runs short, hedge sheds load on purpose, so the connections it
+When memory runs short, hedge sheds load on purpose, so the connections it
 already holds can finish:
 
-- A new connection is admitted only while the pool's reservations stay under
-  seven eighths of `memory_bytes`. The rest is headroom for open connections. A
-  refused TCP connection is closed, and a refused QUIC one is told
+- A new connection is admitted only while it leaves an eighth of `memory_bytes`,
+  or what is said above of the host's memory. The rest is headroom for open
+  connections. A refused TCP connection is closed, and a refused QUIC one is told
   CONNECTION_REFUSED. Neither waits for memory.
 - On an open connection, HTTP/2 refuses a new stream with REFUSED_STREAM and
   HTTP/3 with REQUEST_REJECTED, at once. The connection and its other streams go
@@ -512,6 +519,8 @@ already holds can finish:
 `hedge_connections_refused_memory_total` counts refused connections, TCP and
 QUIC. While a worker refuses, it logs a `memory_exhausted` error at most once a
 second, with the `connections` and `requests` it refused since the last one.
+`memory_bytes` in it is the most hedge could come to use, as configured or as the
+host says.
 
 ## Budgets
 

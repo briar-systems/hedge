@@ -49,14 +49,12 @@ if ! resolve_go_tool rate; then exit 1; fi
 rate_tool="$tool"
 
 # the configuration for one cell's server, with server.workers set when a
-# count is given. the budget and the per-peer limit admit the whole load from
-# one peer, and the handshake deadline sits past the window so a handshake
+# count is given. the handshake deadline sits past the window so a handshake
 # queued behind the others is measured rather than expired
 start_rate_server() {
     local workers="$1"
     write_config "$work/rate.toml" \
-        "max_connections_per_peer = 65536
-memory_bytes = $((connections * streams * 4 * 1048576 + 1073741824))" \
+        "" \
         "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" \
         "handshake_ms = 60000"
     if [ -n "$workers" ]; then

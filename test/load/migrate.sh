@@ -29,7 +29,7 @@ prepare_load
 if ! resolve_h3load; then exit 1; fi
 
 export HEDGE_ADMIN_TOKEN=migrate-secret
-write_config "$work/migrate.toml" "max_connections_per_peer = $((count * 4))" \
+write_config "$work/migrate.toml" "" \
     "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" "" "$(admin_config)" "$workers"
 start_hedge "$work/migrate.toml"
 

@@ -8,9 +8,12 @@
 
 ### Changed
 
+- **Breaking:** nothing fixed bounds how many connections hedge holds (#603). It grows with demand, and refuses new connections only when the machine or its container is nearly out of memory.
+  - `server.limits.max_connections_per_peer` is absent by default and was 100, which every client behind one proxy or NAT shared. A public server that relied on it sets it.
+  - `server.limits.memory_bytes` is absent by default and was about 228 MiB for each worker. Where it is set it is now the most all workers' connections hold together, and was each worker's. A configuration that sets it multiplies it by the number of workers to keep what it had. A reload may change it.
+  - Without `memory_bytes`, `connection_memory_bytes` is 16 MiB by default, whatever `max_connections` says.
 - A response's head has the same limits over HTTP/1.1, HTTP/2 and HTTP/3, and takes more memory than most need only when it is long (#597). An HTTP/1.1 request holds 12 KiB less.
 - **Breaking:** `connection_memory_bytes` must fund a request with the longest head allowed and a response with the longest one (#597). With the default limits that takes 523 KiB, and 956 KiB where a listener serves QUIC, which was 397 KiB and 885. A configuration below that no longer loads. A connection that may hold 2 MiB offers 9 HTTP/3 requests, which was 10.
-- `memory_bytes` is about 197 MiB by default and was about 228 (#597). It follows what a request takes, which is less.
 - A worker reads its memory counters where they are for each report, and no longer copies its whole pool's on every turn of its loop (#594).
 
 ### Fixed
@@ -19,7 +22,7 @@
 
 ### Dependencies
 
-- mach-http `^0.32.0` and mach-acme `^0.21.0`.
+- mach-std `^11.11.0`, mach-http `^0.32.0` and mach-acme `^0.21.0`.
 
 ## [0.30.1] - 2026-12-24
 
