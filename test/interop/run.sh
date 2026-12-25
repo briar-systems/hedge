@@ -723,6 +723,40 @@ log_streams() {
 check "the log goes to standard output by default" 1/0 "$(log_streams default)"
 check "log_stream sends the log to standard error" 0/1 "$(log_streams stderr)"
 
+# --- the log's format --------------------------------------------------------
+
+# the records of a request that fits and of one longer than a record may be, as a
+# JSON parser reads them
+log_json() {
+    local config="$work/log-json.toml"
+    sed "s|^logs = true|logs = true\nlog_format = \"json\"|" \
+        test/interop/telemetry.toml > "$config"
+    HEDGE_ADMIN_TOKEN=interop-secret "$binary" "$config" \
+        > "$work/log.out" 2> "$work/log.err" &
+    local pid=$!
+    for _ in $(seq 60); do
+        grep -q '^hedge: ready' "$work/log.out" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    curl_code -H 'Host: localhost' http://127.0.0.1:9087/logged > /dev/null
+    curl_code -H 'Host: localhost' "http://127.0.0.1:9087/$(printf 'x%.0s' $(seq 1500))" > /dev/null
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    python3 - "$work/log.out" <<'PY'
+import json, sys
+lines = [line for line in open(sys.argv[1]) if not line.startswith("hedge: ")]
+records = [json.loads(line) for line in lines]
+kept, cut = [r for r in records if r["message"] == "request completed"]
+print(all({"timestamp", "level", "message"} <= r.keys() for r in records),
+      kept["level"], type(kept["status"]).__name__, kept["target"], "truncated" in kept,
+      cut["truncated"], cut["status"] == kept["status"], "target" in cut, max(map(len, lines)) <= 1024)
+PY
+}
+
+check "json log records parse, and a long one is cut to a whole object" \
+    "True info int /logged False True True False True" "$(log_json)"
+
 # --- shutdown ------------------------------------------------------------------
 #
 # these legs assert the exit status, because that is the only place the outcome
