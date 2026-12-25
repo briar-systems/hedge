@@ -81,6 +81,7 @@ use arrival_queue:   hedge.protocol.quic.arrivals;
 use hedge.protocol.quic.cid;
 use hedge.protocol.quic.holding;
 use quic_keys: hedge.protocol.quic.keys;
+use hedge.protocol.quic.retried;
 use hedge.protocol.quic.routing;
 use sends_api: hedge.protocol.quic.sends;
 use hedge.protocol.quic.steering;
@@ -326,10 +327,10 @@ pub rec ConnectionStorage {
     peer_text:     [ENDPOINT_BYTES]u8;
     local_text:    [ENDPOINT_BYTES]u8;
     listener_name: [schema.TEXT_CAP]u8;
-    # the ID the client's Initials carry until the handshake is done: the
+    # the ID the client's Initials carry until it takes the minted one: the
     # Retry's source, or the client's own choice without a Retry. minted IDs
     # route by decoding, and this one through the table
-    handshake_route: PublishedRoute;
+    initial_route: PublishedRoute;
 }
 
 pub rec PendingConfig {
@@ -649,12 +650,14 @@ pub rec Snapshot {
 pub rec Runtime {
     pending_initials: hedge_storage.Table[PendingInitial];
     routes:           routing.Table;
-    timers:           *wheel.Wheel;
-    wakes:            *hedge_wake.Queue;
-    sessions:         h3_session.Pool;
-    chunks:           *hedge_storage.Chunks;
-    memory:           *memory.Memory;
-    backing:          *A.Allocator;
+    # the IDs whose Initials were answered with a Retry
+    retried:  retried.Retried;
+    timers:   *wheel.Wheel;
+    wakes:    *hedge_wake.Queue;
+    sessions: h3_session.Pool;
+    chunks:   *hedge_storage.Chunks;
+    memory:   *memory.Memory;
+    backing:  *A.Allocator;
     # the live connections, so every sweep costs what is live rather than what
     # was configured. an idle QUIC listener sweeps nothing.
     live_head:        usize;
@@ -993,10 +996,7 @@ fun claim_handshake(controls: *ControlView) usize {
 fun release_handshake(controls: *ControlView, runtime: *Runtime, index: usize,
     completed: bool, now_ns: u64) bool {
     val value: *Connection = connection_at(controls, index);
-    # the client carries the minted ID once its handshake is done, and the ID
-    # it used before routes nowhere
-    if (!unpublish_route(runtime, ?value.storage.handshake_route)) { connection_failed(runtime); }
-    if (value.handshake == NO_HANDSHAKE)                           { ret true; }
+    if (value.handshake == NO_HANDSHAKE) { ret true; }
     if (!hedge_storage.secret_table_release[server.Handshake](controls.handshakes,
         value.handshake)) { ret false; }
     value.handshake = NO_HANDSHAKE;
@@ -1068,11 +1068,13 @@ fun release_holds(runtime: *Runtime, holds: *HandshakeHolds) bool {
 
 # take room for a client that has proved no address, or say that it must prove
 # it first. a server short of anything asks for proof, so that what is left goes
-# to clients that are there, and goes on asking for PROOF_HOLD_NS
+# to clients that are there, and goes on asking for PROOF_HOLD_NS. an `id` that
+# was asked before is asked again, as its client has moved on to the Retry's
 fun admit_unproven(runtime: *Runtime, pump: *Pump, peer: *ip.Endpoint,
-    now_ns: u64, holds: *HandshakeHolds) bool {
+    id: *routing.Key, now_ns: u64, holds: *HandshakeHolds) bool {
     if (pump.config.require_retry || runtime.max_handshakes < UNPROVEN_PART
-        || now_ns < runtime.proof_until_ns) { ret false; }
+        || now_ns < runtime.proof_until_ns
+        || retried.holds(?runtime.retried, id)) { ret false; }
     if (handshake_room(runtime) && within_limits(runtime, pump)
         && memory.room(runtime.memory, pump.config.memory_budgets.reserve)
         && process_admission.acquire(?runtime.unproven, peer, ?holds.unproven)) { ret true; }
@@ -1292,8 +1294,8 @@ fun observe_finish(runtime: *Runtime, started_ns: u64, now_ns: u64) {
 
 # put the storage a taken slot is about to use into its empty state
 fun arm_connection_storage(value: *Connection) {
-    value.storage.listener_name[0]     = 0;
-    value.storage.handshake_route.live = false;
+    value.storage.listener_name[0]   = 0;
+    value.storage.initial_route.live = false;
 }
 
 # the live list is intrusive and doubly linked, so a connection leaves it in
@@ -1440,6 +1442,7 @@ pub fun make(controls: *ControlView, runtime: *Runtime, config: RuntimeConfig) b
     if (!hedge_storage.make_table[PendingInitial](?runtime.pending_initials,
         config.backing)
         || !routing.make(?runtime.routes, config.backing)
+        || !retried.make(?runtime.retried, config.backing)
         || !h3_session.make_pool(?runtime.sessions)
         || !holding.make(?runtime.held, config.backing)
         || !sends_api.make[sends_api.Batch, CompletionContext](?runtime.batches,
@@ -2430,7 +2433,7 @@ fun unpublish_route(runtime: *Runtime,
     ret true;
 }
 
-fun handshake_binding(value: *Connection, index: usize) routing.Binding {
+fun initial_binding(value: *Connection, index: usize) routing.Binding {
     ret routing.Binding{connection_slot: index,
         connection_generation: value.generation, route_index: 0,
         route_generation:      1, route_sequence: 0,
@@ -2438,26 +2441,27 @@ fun handshake_binding(value: *Connection, index: usize) routing.Binding {
 }
 
 # the client's Initials carry `id` until it takes the ID the connection was
-# minted, so the table routes it here until the handshake is done. one that
-# cannot be published costs the client's retransmitted Initials, which reach
-# the unknown path and are dropped as replays, as a pending initial's do
-fun publish_handshake_route(runtime: *Runtime, value: *Connection, index: usize,
+# minted, and a copy it sent before then can arrive, or leave the arrival
+# queue, after the handshake is done. nothing about the copy says it is late,
+# so the table routes it here for as long as the connection lives and the
+# transport drops it, where the unknown path would open a second connection
+fun publish_initial_route(runtime: *Runtime, value: *Connection, index: usize,
     id: *packet.ConnectionId) {
     val key: routing.Key = routing.key(?id.data[0], id.len::usize);
     if (!key.valid) { ret; }
-    val binding: routing.Binding = handshake_binding(value, index);
+    val binding: routing.Binding = initial_binding(value, index);
     if (routing.publish(?runtime.routes, key, binding) != routing.ROUTE_OK) { ret; }
-    value.storage.handshake_route.key     = key;
-    value.storage.handshake_route.binding = binding;
-    value.storage.handshake_route.live    = true;
+    value.storage.initial_route.key     = key;
+    value.storage.initial_route.binding = binding;
+    value.storage.initial_route.live    = true;
 }
 
 fun remove_routes(runtime: *Runtime, value: *Connection) bool {
-    ret unpublish_route(runtime, ?value.storage.handshake_route);
+    ret unpublish_route(runtime, ?value.storage.initial_route);
 }
 
-# the live connection of `pump_index` a handshake route names, or NO_CONNECTION
-fun handshake_owner(controls: *ControlView, runtime: *Runtime, pump_index: usize,
+# the live connection of `pump_index` an initial route names, or NO_CONNECTION
+fun initial_owner(controls: *ControlView, runtime: *Runtime, pump_index: usize,
     found: routing.Lookup) usize {
     if (found.status != routing.ROUTE_OK || found.binding.pending) { ret NO_CONNECTION; }
     val index: usize       = found.binding.connection_slot;
@@ -2465,7 +2469,7 @@ fun handshake_owner(controls: *ControlView, runtime: *Runtime, pump_index: usize
         found.binding.connection_generation);
     if (value == nil || value.pump != pump_index
         || value.pump_generation != found.binding.pump_generation
-        || !value.storage.handshake_route.live) { ret NO_CONNECTION; }
+        || !value.storage.initial_route.live) { ret NO_CONNECTION; }
     ret index;
 }
 
@@ -2964,7 +2968,7 @@ fun initialize_connection(controls: *ControlView, runtime: *Runtime, pump_index:
     }
     value.tls_live = false;
     value.state    = CONNECTION_LIVE;
-    publish_handshake_route(runtime, value, index, ?accepted.initial_destination);
+    publish_initial_route(runtime, value, index, ?accepted.initial_destination);
     if (!refresh_timer(controls, runtime, index)) {
         fail_connection(controls, runtime, index, now_ns);
         ret false;
@@ -3153,7 +3157,7 @@ fun enqueue_initial(controls: *ControlView, runtime: *Runtime, pump_index: usize
         }
     }
     # a route that cannot be published loses the client's later datagrams to
-    # the unknown path, which drops them as replays; the client retransmits
+    # the unknown path, where a copy of this Initial passes for a new client's
     publish_pending_route(runtime, index, key);
     link_pending_live(runtime, index);
     runtime.pending_initial_count               = runtime.pending_initial_count + 1;
@@ -3518,10 +3522,12 @@ fun handle_unknown(controls: *ControlView, runtime: *Runtime, pump_index: usize,
     fin {
         if (!release_holds(runtime, ?holds)) { connection_failed(runtime); }
     }
+    var id: routing.Key = key;
     request.require_retry = !admit_unproven(runtime, pump, ?received.peer,
-        now_ns, ?holds);
+        ?id, now_ns, ?holds);
     val result: quic_listener.Result =
         quic_listener.preflight(?bank.listener, ?request);
+    if (result.action == quic_listener.ACTION_RETRY) { retried.note(?runtime.retried, ?id); }
     if (result.action == quic_listener.ACTION_RETRY
         || result.action == quic_listener.ACTION_VERSION_NEGOTIATION) {
         ret submit_stateless(controls, runtime, pump_index, received,
@@ -4047,7 +4053,7 @@ fun deliver_routed(controls: *ControlView, runtime: *Runtime, pump_index: usize,
     received: *net_types.Packet, found: routing.Lookup, now: time.Instant,
     now_ns: u64) Status {
     if (found.binding.pending) { ret deliver_pending(runtime, found, received); }
-    val index: usize = handshake_owner(controls, runtime, pump_index, found);
+    val index: usize = initial_owner(controls, runtime, pump_index, found);
     if (index == NO_CONNECTION) { ret STALE; }
     ret deliver_known(controls, runtime, received, index, now, now_ns);
 }
@@ -5195,6 +5201,7 @@ pub fun release(controls: *ControlView, runtime: *Runtime) Status {
     # each part is released once, so a refused release retries only what remains
     if (!hedge_storage.destroy_table[PendingInitial](?runtime.pending_initials)
         || (runtime.routes.initialized && !routing.destroy(?runtime.routes))
+        || !retried.destroy(?runtime.retried)
         || !h3_session.destroy_pool(?runtime.sessions)
         || (runtime.handshakes.initialized
         && !process_admission.destroy(?runtime.handshakes))
@@ -6285,7 +6292,7 @@ test storage__idle_holds_none_and_rearms {
         || connection_at(controls, 1).storage != nil) { ret 3; }
     val storage: *ConnectionStorage = value.storage;
     # marks a stale owner left behind, which arming the storage has to clear
-    storage.handshake_route.live = true;
+    storage.initial_route.live = true;
     return_connection(controls, ?runtime, taken);
     # releasing the only connection compacts both halves away; the plain chunk is
     # kept for the next grow, stale, so the next claim must arm it again
@@ -6296,7 +6303,7 @@ test storage__idle_holds_none_and_rearms {
         process_admission.no_lease());
     val rearmed: *Connection = connection_at(controls, again);
     if (again != taken || rearmed == nil || rearmed.storage != storage
-        || storage.handshake_route.live) { ret 5; }
+        || storage.initial_route.live) { ret 5; }
     return_connection(controls, ?runtime, again);
     if (release(controls, ?runtime) != OK) { ret 6; }
     ret 0;
@@ -7457,27 +7464,39 @@ test admit_unproven__bounded_and_held {
     var far:   ip.Endpoint = ip.endpoint(192, 0, 2, 2, 5000);
     var third: ip.Endpoint = ip.endpoint(192, 0, 2, 3, 5000);
     var holds: [4]HandshakeHolds;
-    if (!admit_unproven(?runtime, pump, ?near, 1, ?holds[0])) { ret 1; }
-    if (admit_unproven(?runtime, pump, ?near, 2, ?holds[1]))  { ret 2; }
-    if (admit_unproven(?runtime, pump, ?far, 3, ?holds[1]))   { ret 3; }
+    var bytes: [8]u8       = [8]u8{1, 2, 3, 4, 5, 6, 7, 8};
+    var id:    routing.Key = routing.key(?bytes[0], 8);
+    if (!admit_unproven(?runtime, pump, ?near, ?id, 1, ?holds[0])) { ret 1; }
+    if (admit_unproven(?runtime, pump, ?near, ?id, 2, ?holds[1]))  { ret 2; }
+    if (admit_unproven(?runtime, pump, ?far, ?id, 3, ?holds[1]))   { ret 3; }
     val after: u64 = 2 + PROOF_HOLD_NS;
-    if (!admit_unproven(?runtime, pump, ?far, after, ?holds[1]))  { ret 4; }
-    if (admit_unproven(?runtime, pump, ?third, after, ?holds[2])) { ret 5; }
-    if (process_admission.in_use(?runtime.unproven) != 2)         { ret 6; }
+    if (!admit_unproven(?runtime, pump, ?far, ?id, after, ?holds[1]))  { ret 4; }
+    if (admit_unproven(?runtime, pump, ?third, ?id, after, ?holds[2])) { ret 5; }
+    if (process_admission.in_use(?runtime.unproven) != 2)              { ret 6; }
 
     # what one gives back another may have
     if (!release_holds(?runtime, ?holds[0])) { ret 7; }
     val later: u64 = after + PROOF_HOLD_NS;
-    if (!admit_unproven(?runtime, pump, ?third, later, ?holds[2])) { ret 8; }
+    if (!admit_unproven(?runtime, pump, ?third, ?id, later, ?holds[2])) { ret 8; }
+
+    if (!release_holds(?runtime, ?holds[1]) || !release_holds(?runtime, ?holds[2])) { ret 9; }
+
+    # an ID that drew a Retry draws one again, whatever room there is by then,
+    # and its client's next ID does not
+    retried.note(?runtime.retried, ?id);
+    if (admit_unproven(?runtime, pump, ?near, ?id, later, ?holds[3])) { ret 12; }
+    bytes[0] = 9;
+    id       = routing.key(?bytes[0], 8);
+    if (!admit_unproven(?runtime, pump, ?near, ?id, later, ?holds[3])
+        || !release_holds(?runtime, ?holds[3])) { ret 13; }
 
     # a server out of handshake slots, or told to, asks everyone
-    if (!release_holds(?runtime, ?holds[1]) || !release_holds(?runtime, ?holds[2])) { ret 9; }
     runtime.handshakes_in_flight = 8;
-    if (admit_unproven(?runtime, pump, ?near, later, ?holds[3])) { ret 10; }
+    if (admit_unproven(?runtime, pump, ?near, ?id, later, ?holds[3])) { ret 10; }
     runtime.handshakes_in_flight = 0;
     runtime.proof_until_ns       = 0;
     pump.config.require_retry    = true;
-    if (admit_unproven(?runtime, pump, ?near, later, ?holds[3])
+    if (admit_unproven(?runtime, pump, ?near, ?id, later, ?holds[3])
         || process_admission.in_use(?runtime.unproven) != 0) { ret 11; }
     ret 0;
 }
@@ -7976,6 +7995,9 @@ rec TestEstablished {
     tls_server:     TestServer;
     index:          usize;
     now_ns:         u64;
+    # the client's first datagram, and its length
+    first:        [assembly.MAX_UDP_PAYLOAD]u8;
+    first_length: usize;
 }
 
 #[testing]
@@ -8035,12 +8057,14 @@ fun test_establish(fixture: *TestControls, controls: *ControlView, runtime: *Run
     if (!initialized.ok || !value.assembly.initialized) { ret 4; }
     value.tls_live           = true;
     value.assembly_attempted = true;
-    var wire:   [assembly.MAX_UDP_PAYLOAD]u8;
-    val dialed: usize = test_dial(tls_server, controls.secret_scratch, ?wire[0],
+    val dialed: usize = test_dial(tls_server, controls.secret_scratch, ?established.first[0],
         assembly.MAX_UDP_PAYLOAD, clock.from_ns(now_ns));
     if (dialed == 0) { ret 5; }
-    val server_driver: *qt.Driver[binding.Binding] = ?value.assembly.driver;
-    val client_driver: *qt.Driver[binding.Binding] = ?dialer.driver;
+    # the engine opens a packet in place, so it is given a copy
+    established.first_length = dialed;
+    var wire:          [assembly.MAX_UDP_PAYLOAD]u8 = established.first;
+    val server_driver: *qt.Driver[binding.Binding]  = ?value.assembly.driver;
+    val client_driver: *qt.Driver[binding.Binding]  = ?dialer.driver;
     var input:         qt.Datagram;
     now_ns            = now_ns + 1000;
     input.local       = test_server_at();
@@ -8259,6 +8283,47 @@ test handshake_bytes__cover_the_session_start {
         controls.sessions, value.h3_session);
     if (session == nil || session.engine.inbound_table.insert_count != 1
         || memory.starved(?value.storage.borrower)) { ret 100; }
+    ret 0;
+}
+
+# a client resends its first Initial until the server answers, and a copy can
+# wait out the whole handshake in the arrival queue. it belongs to the
+# connection the first copy made, which has no use for it, and never opens
+# another (#569)
+test initial_route__outlives_the_handshake {
+    var fixture:  TestControls;
+    val controls: *ControlView = test_controls(?fixture);
+    var runtime:  Runtime;
+    if (!test_make(?fixture, ?runtime, test_allocator())) { ret 90; }
+    var established: TestEstablished;
+    val made:        i32 = test_establish(?fixture, controls, ?runtime, ?established);
+    if (made != 0) { ret made; }
+    val pump:   *Pump       = pump_at(controls, 0);
+    val value:  *Connection = connection_at(controls, established.index);
+    var now_ns: u64         = established.now_ns + 1000;
+    if (!arrival_queue.make(?pump.arrivals, test_allocator())) { ret 20; }
+    arrival_queue.resize(?pump.arrivals, 1);
+    value.state = CONNECTION_LIVE;
+    publish_initial_route(?runtime, value, established.index,
+        ?established.tls_server.accepted.initial_destination);
+    if (!assembly.tls_released(?value.assembly)
+        || !release_handshake(controls, ?runtime, established.index, true, now_ns)) { ret 21; }
+    var resent:   [assembly.MAX_UDP_PAYLOAD]u8 = established.first;
+    var datagram: net_types.Packet;
+    datagram.buffer   = ?resent[0];
+    datagram.capacity = established.first_length;
+    datagram.length   = established.first_length;
+    datagram.peer     = test_client_at();
+    if (process_datagram(controls, ?runtime, 0, ?datagram, false, now_ns,
+        clock.from_ns(now_ns), now_ns) != OK) { ret 22; }
+    if (arrival_queue.held(?pump.arrivals)
+        || qt.snapshot[binding.Binding](?value.assembly.driver).state != qt.ACTIVE) { ret 23; }
+    # once the connection is gone, the same Initial is a new client's
+    if (!remove_routes(?runtime, value) || runtime.routes.len != 0) { ret 24; }
+    datagram.buffer = ?established.first[0];
+    if (process_datagram(controls, ?runtime, 0, ?datagram, false, now_ns,
+        clock.from_ns(now_ns), now_ns) != OK
+        || !arrival_queue.held(?pump.arrivals)) { ret 25; }
     ret 0;
 }
 
