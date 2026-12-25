@@ -1,0 +1,661 @@
+# the driver of a request over a protocol that is only what these tests make it
+#
+# `Line` is a stream whose client and transport the test plays. it can hold a body
+# back in runs, and block, queue or fail each thing a response needs, which the
+# engines do only when a peer or the memory behind them does.
+
+use hedge.budget;
+use hedge.clock;
+use hedge.config.schema;
+use hedge.dispatch.call;
+use hedge.dispatch.middleware;
+use hedge.dispatch.plan;
+use hedge.memory;
+use hedge.protocol.declared;
+use hedge.protocol.driver;
+use hedge.protocol.pseudo;
+use table: hedge.protocol.requests;
+use hedge.service;
+use hedge.storage;
+use hedge.testing;
+use http.core.body;
+use http.core.exchange;
+use http.core.field;
+use http.core.message;
+use http.core.method;
+use http.core.status;
+use http.router.router;
+use A: std.allocator;
+use std.allocator.page;
+use std.chrono.time;
+use io_wake:    std.io.wake;
+use std_memory: std.memory;
+use std.memory.buffers;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.view;
+
+val STAGE: usize = 64;
+
+# ---
+# input, runs: the request's body, and the lengths it is held in
+# run, offset: the first of them still unread
+# room:        the most one offer of a response's body takes
+# queued:      how many heads wait for the connection first
+# blocked:     how many offers of a body find no room first
+# refused:     how many heads cannot be sent
+# held:        how many releases are refused first
+# client_open: the client may still send
+rec Line {
+    input:       *u8;
+    runs:        [4]usize;
+    count:       usize;
+    run:         usize;
+    offset:      usize;
+    credited:    usize;
+    unread:      usize;
+    closes:      usize;
+    room:        usize;
+    queued:      usize;
+    blocked:     usize;
+    refused:     usize;
+    held:        usize;
+    client_open: bool;
+    answered:    bool;
+    interims:    usize;
+    unexpected:  usize;
+    code:        status.Status;
+    output:      [64]u8;
+    length:      usize;
+    ends:        usize;
+    stops:       usize;
+    resets:      usize;
+    why:         driver.Reset;
+    released:    usize;
+    scheduled:   bool;
+}
+
+fun line_lend(line: *Line, request: *driver.Request) driver.Loan {
+    if (line.run == line.count) { ret driver.Loan{bytes: view.view(nil, 0), more: false}; }
+    ret driver.Loan{bytes: view.view(?line.input[line.offset], line.runs[line.run]),
+        more: line.run + 1 != line.count};
+}
+
+fun line_credit(line: *Line, request: *driver.Request, count: usize) bool {
+    if (line.run == line.count || count > line.runs[line.run]) { ret false; }
+    line.credited       = line.credited + count;
+    line.offset         = line.offset + count;
+    line.runs[line.run] = line.runs[line.run] - count;
+    if (line.runs[line.run] == 0) { line.run = line.run + 1; }
+    ret true;
+}
+
+fun line_unread(line: *Line, request: *driver.Request, mode: body.Mode) bool {
+    line.unread = line.unread + 1;
+    line.run    = line.count;
+    ret true;
+}
+
+fun line_close_after(line: *Line, request: *driver.Request) bool {
+    line.closes = line.closes + 1;
+    ret true;
+}
+
+fun line_unexpected(line: *Line, request: *driver.Request) {
+    line.unexpected = line.unexpected + 1;
+}
+
+fun line_interim(line: *Line, request: *driver.Request, code: status.Status,
+    fields: *field.Fields) driver.Sent {
+    line.interims = line.interims + 1;
+    ret driver.SENT_TAKEN;
+}
+
+fun line_head(line: *Line, request: *driver.Request, ends: bool) driver.Sent {
+    if (line.queued != 0) {
+        line.queued = line.queued - 1;
+        ret driver.SENT_QUEUED;
+    }
+    if (line.refused != 0) {
+        line.refused = line.refused - 1;
+        ret driver.SENT_FAILED;
+    }
+    line.code = request.response.status;
+    if (ends) { line.answered = true; }
+    ret driver.SENT_TAKEN;
+}
+
+fun line_body(line: *Line, request: *driver.Request, data: *u8, length: usize) driver.Offer {
+    if (line.blocked != 0) {
+        line.blocked = line.blocked - 1;
+        ret driver.Offer{sent: driver.SENT_BLOCKED, count: 0};
+    }
+    var count: usize = length;
+    if (count > line.room)        { count = line.room; }
+    if (line.length + count > 64) { ret driver.Offer{sent: driver.SENT_FAILED, count: 0}; }
+    std_memory.raw_copy(?line.output[line.length], data, count);
+    line.length = line.length + count;
+    ret driver.Offer{sent: driver.SENT_TAKEN, count: count};
+}
+
+fun line_end(line: *Line, request: *driver.Request) driver.Sent {
+    line.ends     = line.ends + 1;
+    line.answered = true;
+    ret driver.SENT_TAKEN;
+}
+
+fun line_schedule(line: *Line, request: *driver.Request, more: bool) {
+    line.scheduled = more;
+}
+
+fun line_stop(line: *Line, request: *driver.Request) bool {
+    if (!line.answered) { ret false; }
+    line.stops       = line.stops + 1;
+    line.client_open = false;
+    ret true;
+}
+
+fun line_reset(line: *Line, request: *driver.Request, why: driver.Reset) bool {
+    line.resets      = line.resets + 1;
+    line.why         = why;
+    line.answered    = true;
+    line.client_open = false;
+    ret true;
+}
+
+fun line_closed(line: *Line, request: *driver.Request) bool {
+    ret line.answered && !line.client_open;
+}
+
+fun line_release(line: *Line, request: *driver.Request) bool {
+    if (line.held != 0) {
+        line.held = line.held - 1;
+        ret false;
+    }
+    line.released = line.released + 1;
+    ret true;
+}
+
+val WIRE: driver.Wire[Line] = driver.Wire[Line]{
+    stage_bytes: STAGE,
+    stage_lane:  memory.LANE_IO,
+    reuse:       body.REUSE_ALLOWED,
+    unresolved:  call.BODY_DRAIN,
+    lend:        line_lend,
+    credit:      line_credit,
+    unread:      line_unread,
+    close_after: line_close_after,
+    unexpected:  line_unexpected,
+    interim:     line_interim,
+    head:        line_head,
+    body:        line_body,
+    end:         line_end,
+    stop:        line_stop,
+    reset:       line_reset,
+    closed:      line_closed,
+    release:     line_release,
+};
+
+def Act: u8;
+# reads the whole body and answers with it
+val ECHOES: Act = 1;
+# answers without looking at the body
+val ANSWERS: Act = 2;
+# says it reads the body, and does not
+val FORGETS: Act = 3;
+# waits for a wake
+val WAITS: Act = 4;
+# answers, and wants the connection closed behind it
+val CLOSES: Act = 5;
+
+# the service under every request here
+rec Service {
+    act:       Act;
+    turns:     usize;
+    read:      [64]u8;
+    length:    usize;
+    finishes:  usize;
+    fails_out: bool;
+}
+
+fun finish(context: ptr, active: *call.Call) bool {
+    val state: *Service = context::*Service;
+    state.finishes = state.finishes + 1;
+    ret !state.fails_out;
+}
+
+fun echo(state: *Service, active: *call.Call) exchange.ServiceStatus {
+    val reader: *body.Reader = call.request(active).body;
+    for (true) {
+        var progress: body.Progress;
+        if (reader.pending_kind != body.OP_NONE) {
+            progress = body.complete_reader(reader, reader.pending_token);
+        }
+        or                                   { progress = body.read(reader, ?state.read[state.length], 64 - state.length); }
+        if (progress.status == body.PENDING) { ret call.park(active, call.WAIT_BODY, 0); }
+        if (progress.status == body.COMPLETE) {
+            ret service.respond_with_bytes(active, ?state.read[0], state.length);
+        }
+        if (progress.status != body.DATA) { ret exchange.SERVICE_FAILED; }
+        state.length = state.length + progress.count;
+    }
+    ret exchange.SERVICE_FAILED;
+}
+
+fun act(context: ptr, active: *call.Call) exchange.ServiceStatus {
+    val state: *Service = context::*Service;
+    state.turns = state.turns + 1;
+    if (state.turns == 1 && !call.attach_finalizer(active, call.Finalizer{ctx: context,
+        finish: finish})) { ret exchange.SERVICE_FAILED; }
+    if (state.act == ECHOES)  { ret echo(state, active); }
+    if (state.act == WAITS)   { ret call.park(active, call.WAIT_WAKE, 0); }
+    if (state.act == ANSWERS) { ret service.respond_with_bytes(active, "hello", 5); }
+    if (message.set_status(call.response(active), status.OK) != message.RESPONSE_OK) {
+        ret exchange.SERVICE_FAILED;
+    }
+    if (state.act == CLOSES) { ret service.commit_bodyless(active, call.BODY_CLOSE); }
+    ret service.commit_bodyless(active, call.BODY_DELIVER);
+}
+
+# what a server has behind its connections, and the connection these requests are of
+rec Rig {
+    routes:       [8]router.CompiledRoute;
+    segments:     [64]router.Segment;
+    specs:        [8]router.Route;
+    entries:      [8]plan.Entry;
+    services:     [8]service.Descriptor;
+    middleware:   [8]middleware.Middleware;
+    text:         [2048]u8;
+    plan:         plan.Plan;
+    graph:        schema.Graph;
+    applications: [1]service.Application;
+    registry:     service.Applications;
+    service:      Service;
+    pages:        A.Allocator;
+    pool:         memory.Memory;
+    lender:       memory.Borrower;
+    account:      buffers.Account;
+    chunks:       storage.Chunks;
+    wakes:        io_wake.Queue;
+    scope:        cancel.Scope;
+    host:         driver.Host;
+    now:          time.Instant;
+    fields:       [2]field.Field;
+    line:         Line;
+    request:      driver.Request;
+}
+
+fun make_graph(graph: *schema.Graph) {
+    schema.reset_graph(graph);
+    schema.set_text(?graph.server_name, "test");
+    graph.host_count = 1;
+    schema.set_text(?graph.hosts[0].name, "site");
+    schema.set_text(?graph.hosts[0].listener, "public");
+    graph.hosts[0].server_name_count = 1;
+    schema.set_text(?graph.hosts[0].server_names[0], "example.test");
+    graph.service_count    = 1;
+    graph.services[0].kind = schema.SERVICE_APPLICATION;
+    schema.set_text(?graph.services[0].name, "site");
+    schema.set_text(?graph.services[0].target, "site");
+    graph.route_count = 1;
+    schema.set_text(?graph.routes[0].name, "root");
+    schema.set_text(?graph.routes[0].host, "site");
+    schema.set_text(?graph.routes[0].path, "/**");
+    schema.set_text(?graph.routes[0].service, "site");
+}
+
+#[testing]
+fun make_rig(chosen: Act) *Rig {
+    val rig: *Rig = testing.heap[Rig](1);
+    rig.service.act = chosen;
+    make_graph(?rig.graph);
+    if (!service.make_applications(?rig.registry, ?rig.applications[0], 1)
+        || !service.register_application(?rig.registry, "site",
+        service.Handler{ctx: (?rig.service)::ptr, serve: act}, 0)) { ret nil; }
+    var resolver: service.Resolver = service.no_resolver();
+    resolver.applications = ?rig.registry;
+    var stored: plan.Storage;
+    plan.make_storage(?stored, ?rig.routes[0], 8, ?rig.segments[0], 64, ?rig.specs[0], 8,
+        ?rig.entries[0], 8, ?rig.services[0], 8, ?rig.middleware[0], 8, ?rig.text[0], 2048);
+    if (plan.compile(?rig.plan, 1, ?rig.graph, stored, ?resolver, nil).status != plan.PLAN_OK) {
+        ret nil;
+    }
+
+    page.make(?rig.pages);
+    io_wake.init(?rig.wakes, ?rig.pages);
+    if (!storage.make_chunks(?rig.chunks, ?rig.pages)
+        || !memory.make(?rig.pool, 1048576, ?rig.pages)) { ret nil; }
+    val made: cancel.Operation = cancel.make_root(?rig.scope, opt[time.Instant].none{});
+    if (!(sel made.ok)) { ret nil; }
+    memory.borrower(?rig.lender, ?rig.pool, 1, 0,
+        memory.connection_budgets(262144, 0, 65536, 0, 0, 0));
+    if (!memory.open(?rig.lender, ?rig.account)) { ret nil; }
+
+    rig.now  = time.instant_from_nsec(1000);
+    rig.host = driver.Host{
+        plan:               ?rig.plan,
+        limits:             message.limits_default(),
+        listener_name:      "public",
+        peer:               message.unspecified_endpoint(),
+        local:              message.unspecified_endpoint(),
+        request_timeout_ns: 1000,
+        call_memory_bytes:  storage.MIN_CHUNK,
+        chunks:             ?rig.chunks,
+        waker:              io_wake.waker(?rig.wakes, 1),
+        scope:              ?rig.scope,
+        source:             memory.borrowed_source(?rig.lender),
+        account:            ?rig.account,
+    };
+    rig.line.room = 64;
+    ret rig;
+}
+
+# opens a request whose head left its body to come. `expects` is for a client that
+# holds the body back
+fun open_as(rig: *Rig, request: *driver.Request, number: u32, expects: bool) bool {
+    var fields: field.Fields = field.init(?rig.fields[0], 2, rig.host.limits.request_fields);
+    if (field.append(?fields, field.Field{name: view.view("host", 4),
+        value: view.view("example.test", 12), sensitive: false}) != field.ADD_OK
+        || (expects && field.append(?fields, field.Field{name: view.view("expect", 6),
+        value: view.view("100-continue", 12), sensitive: false}) != field.ADD_OK)) { ret false; }
+    var head: driver.Head = driver.Head{
+        number:     number,
+        generation: 1,
+        index:      1,
+        version:    message.version_h2(),
+        method:     method.from_kind(method.POST),
+        target:     pseudo.target_of(view.view("/", 1)),
+        fields:     fields,
+        framing:    declared.Framing.open{},
+    };
+    rig.line.client_open = true;
+    ret driver.open[Line](?WIRE, ?rig.line, request, ?rig.host, ?head, rig.now);
+}
+
+#[testing]
+fun opened(chosen: Act, expects: bool) *Rig {
+    val rig: *Rig = make_rig(chosen);
+    if (rig == nil) { ret nil; }
+    driver.reset(?rig.request);
+    if (!driver.fund[Line](?WIRE, ?rig.host, ?rig.request)
+        || !open_as(rig, ?rig.request, 1, expects)) { ret nil; }
+    ret rig;
+}
+
+fun turn(rig: *Rig) driver.Turn {
+    ret driver.turn[Line](?WIRE, ?rig.line, ?rig.request, rig.now);
+}
+
+# turns the request until it can go no further
+fun run(rig: *Rig) driver.Turn {
+    var stepped: driver.Turn = turn(rig);
+    var count:   usize       = 0;
+    for (stepped == driver.TURN_MOVED && count < 32) {
+        stepped = turn(rig);
+        count   = count + 1;
+    }
+    ret stepped;
+}
+
+# the client sends `runs` pieces of `data` and nothing after them
+fun send_all(rig: *Rig, data: *u8, first: usize, second: usize, third: usize) {
+    rig.line.input       = data;
+    rig.line.runs[0]     = first;
+    rig.line.runs[1]     = second;
+    rig.line.runs[2]     = third;
+    rig.line.count       = 3;
+    rig.line.client_open = false;
+    driver.arrived(?rig.request);
+    driver.ended(?rig.request);
+}
+
+fun wrote(line: *Line, expected: *u8, length: usize) bool {
+    ret line.length == length && std_memory.raw_equal(?line.output[0], expected, length);
+}
+
+# whether nothing of the request is held any more
+fun gave_back(rig: *Rig) bool {
+    ret rig.line.released == 1 && rig.service.finishes == 1 && !rig.request.live
+        && !rig.request.stage_held && !rig.request.scope_live && rig.account.held == 0
+        && !rig.host.release_failed;
+}
+
+# every run is read, in order and once, though a turn is lent one of them
+test turn__reads_a_body_over_its_runs {
+    val rig: *Rig = opened(ECHOES, false);
+    if (rig == nil)                    { ret 1; }
+    if (run(rig) != driver.TURN_WAITS) { ret 2; }
+    send_all(rig, "abcdefg", 4, 1, 2);
+    if (run(rig) != driver.TURN_GONE)                                             { ret 3; }
+    if (!wrote(?rig.line, "abcdefg", 7) || rig.line.credited != 7)                { ret 4; }
+    if (rig.line.code != status.OK || rig.line.ends != 1 || rig.line.resets != 0) { ret 5; }
+    if (!gave_back(rig))                                                          { ret 6; }
+    ret 0;
+}
+
+# a service that waits for the body is what tells the client to send it, once
+test turn__goes_ahead_when_the_body_is_wanted {
+    val rig: *Rig = opened(ECHOES, true);
+    if (rig == nil || run(rig) != driver.TURN_WAITS || rig.line.interims != 1) { ret 1; }
+    if (turn(rig) != driver.TURN_WAITS || rig.line.interims != 1)              { ret 2; }
+    send_all(rig, "ab", 1, 1, 0);
+    rig.line.count = 2;
+    if (run(rig) != driver.TURN_GONE || !wrote(?rig.line, "ab", 2) || rig.line.unexpected != 0
+        || !gave_back(rig)) { ret 3; }
+    ret 0;
+}
+
+# a stream whose request could not be built is still given back
+test open__failing_gives_the_stream_back {
+    val rig: *Rig = make_rig(ANSWERS);
+    if (rig == nil) { ret 1; }
+    driver.reset(?rig.request);
+    cancel.cancel(?rig.scope);
+    if (open_as(rig, ?rig.request, 1, false)) { ret 2; }
+    rig.line.answered    = true;
+    rig.line.client_open = false;
+    driver.lose(?rig.request);
+    if (run(rig) != driver.TURN_GONE || rig.line.released != 1 || rig.service.turns != 0
+        || rig.account.held != 0) { ret 3; }
+    ret 0;
+}
+
+# a client that holds its body back learns the status, and is told to stop
+test turn__answers_a_client_that_still_waits {
+    val rig: *Rig = opened(ANSWERS, true);
+    if (rig == nil || run(rig) != driver.TURN_GONE || rig.line.interims != 0
+        || rig.line.unexpected != 1 || rig.line.stops != 1 || !wrote(?rig.line, "hello", 5)
+        || !gave_back(rig)) { ret 1; }
+    ret 0;
+}
+
+# what the wire leaves of a piece is offered again, whatever kept it from taking all
+test turn__offers_what_was_not_taken_again {
+    val rig: *Rig = opened(ANSWERS, false);
+    if (rig == nil) { ret 1; }
+    rig.line.room    = 2;
+    rig.line.queued  = 1;
+    rig.line.blocked = 1;
+    if (run(rig) != driver.TURN_QUEUED || rig.line.code != 0)                                { ret 2; }
+    if (run(rig) != driver.TURN_WAITS || rig.line.code != status.OK || rig.line.length != 0) { ret 3; }
+    if (run(rig) != driver.TURN_GONE || !wrote(?rig.line, "hello", 5) || !gave_back(rig))    { ret 4; }
+    ret 0;
+}
+
+# a head that cannot be sent is answered 502, and one that cannot be either ends the
+# stream
+test turn__replaces_a_head_once {
+    val once: *Rig = opened(ANSWERS, false);
+    if (once == nil) { ret 1; }
+    once.line.refused = 1;
+    if (run(once) != driver.TURN_GONE || once.line.code != status.BAD_GATEWAY
+        || once.line.length != 0 || once.line.resets != 0 || !gave_back(once)) { ret 2; }
+
+    val twice: *Rig = opened(ANSWERS, false);
+    if (twice == nil) { ret 3; }
+    twice.line.refused = 2;
+    if (run(twice) != driver.TURN_GONE || twice.line.code != 0 || twice.line.resets != 1
+        || twice.line.why != driver.RESET_INTERNAL || !gave_back(twice)) { ret 4; }
+    ret 0;
+}
+
+# a service that said it would read the body and did not costs its client nothing
+test turn__drains_a_body_its_service_forgot {
+    val rig: *Rig = opened(FORGETS, false);
+    if (rig == nil || run(rig) != driver.TURN_GONE || rig.line.code != status.OK
+        || rig.line.unread != 1 || rig.line.stops != 1 || rig.line.resets != 0
+        || rig.request.exchange.state != exchange.COMPLETE_STATE || !gave_back(rig)) { ret 1; }
+    ret 0;
+}
+
+# a service that wants the connection closed is answered like any other
+test turn__closes_behind_a_whole_response {
+    val rig: *Rig = opened(CLOSES, false);
+    if (rig == nil || run(rig) != driver.TURN_GONE || rig.line.code != status.OK
+        || rig.line.closes != 1 || rig.line.resets != 0 || rig.line.stops != 1
+        || !gave_back(rig)) { ret 1; }
+    ret 0;
+}
+
+test turn__ends_at_its_deadline {
+    val rig: *Rig = opened(WAITS, false);
+    if (rig == nil || run(rig) != driver.TURN_WAITS || driver.due_of(?rig.request) != 2000) { ret 1; }
+    rig.now = time.instant_from_nsec(1999);
+    if (run(rig) != driver.TURN_WAITS || rig.service.turns != 1) { ret 2; }
+    rig.now = time.instant_from_nsec(2000);
+    if (run(rig) != driver.TURN_GONE || rig.line.resets != 1
+        || rig.line.why != driver.RESET_CANCELLED
+        || rig.request.exchange.state != exchange.TIMED_OUT_STATE || !gave_back(rig)) { ret 3; }
+    ret 0;
+}
+
+# a stream that ended under its request is not reset, and its service is not entered
+test turn__cancels_what_was_lost {
+    val rig: *Rig = opened(WAITS, false);
+    if (rig == nil || run(rig) != driver.TURN_WAITS) { ret 1; }
+    rig.line.answered    = true;
+    rig.line.client_open = false;
+    driver.lose(?rig.request);
+    if (driver.due_of(?rig.request) != 0 || run(rig) != driver.TURN_GONE
+        || rig.line.resets != 0 || rig.service.turns != 1
+        || rig.request.exchange.state != exchange.CANCELLED_STATE || !gave_back(rig)) { ret 2; }
+    ret 0;
+}
+
+# nothing says when a refused release may go on. the call is given back once, and a
+# deadline that passes meanwhile finds nothing to cancel (#301)
+test turn__retries_a_refused_release {
+    val rig: *Rig = opened(ANSWERS, false);
+    if (rig == nil) { ret 1; }
+    rig.line.held = 2;
+    if (run(rig) != driver.TURN_RETRIES || rig.service.finishes != 1) { ret 2; }
+    rig.now = time.instant_from_nsec(5000);
+    if (run(rig) != driver.TURN_RETRIES || rig.line.resets != 0
+        || rig.request.exchange.state != exchange.COMPLETE_STATE) { ret 3; }
+    if (run(rig) != driver.TURN_GONE || !gave_back(rig)) { ret 4; }
+    ret 0;
+}
+
+test turn__reports_a_finalizer_that_failed {
+    val rig: *Rig = opened(ANSWERS, false);
+    if (rig == nil) { ret 1; }
+    rig.service.fails_out = true;
+    if (run(rig) != driver.TURN_FAILED || !rig.host.release_failed || rig.service.finishes != 1
+        || rig.line.released != 1) { ret 2; }
+    if (driver.release[Line](?WIRE, ?rig.line, ?rig.request) != driver.TURN_GONE
+        || rig.service.finishes != 1 || rig.line.released != 1) { ret 3; }
+    ret 0;
+}
+
+# a protocol that chooses between its responses sends each when it is chosen
+test send__goes_when_it_is_chosen {
+    var chosen: driver.Wire[Line] = WIRE;
+    chosen.schedule = line_schedule;
+    val rig: *Rig = opened(ANSWERS, false);
+    if (rig == nil || driver.turn[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_MOVED
+        || driver.turn[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_WAITS
+        || !rig.line.scheduled || rig.line.length != 0) { ret 1; }
+    if (driver.send[Line](?chosen, ?rig.line, ?rig.request) != driver.TURN_MOVED
+        || !wrote(?rig.line, "hello", 5) || !rig.line.scheduled
+        || driver.answered(?rig.request)) { ret 2; }
+    if (driver.send[Line](?chosen, ?rig.line, ?rig.request) != driver.TURN_MOVED
+        || rig.line.scheduled || rig.line.ends != 1 || !driver.answered(?rig.request)) { ret 3; }
+    ret 0;
+}
+
+test take_trailers__once_and_within_limits {
+    val rig: *Rig = opened(WAITS, false);
+    if (rig == nil) { ret 1; }
+    var items: [2]field.Field;
+    items[0] = field.Field{name: view.view("sum", 3), value: view.view("7", 1), sensitive: false};
+    items[1] = field.Field{name: view.view("content-length", 14), value: view.view("7", 1),
+        sensitive: false};
+    if (!driver.take_trailers(?rig.request, ?items[0], 1)
+        || rig.request.request.trailers.len != 1
+        || driver.take_trailers(?rig.request, ?items[0], 1)) { ret 2; }
+    val other: *Rig = opened(WAITS, false);
+    if (other == nil || driver.take_trailers(?other.request, ?items[0], 2)) { ret 3; }
+    ret 0;
+}
+
+# a wake gives a turn to the request it names, and to none that came after it in the
+# same memory
+test pump__turns_only_what_moved {
+    val rig: *Rig = make_rig(WAITS);
+    if (rig == nil) { ret 1; }
+    var live: table.Table[driver.Request];
+    table.reset[driver.Request](?live);
+    val first:  *driver.Request = driver.borrow[Line](?WIRE, ?rig.host, ?live, 1, 1);
+    val second: *driver.Request = driver.borrow[Line](?WIRE, ?rig.host, ?live, 3, 3);
+    if (first == nil || second == nil || !open_as(rig, first, 1, false)
+        || !open_as(rig, second, 3, false)) { ret 2; }
+    for (driver.pump[Line](?WIRE, ?rig.line, ?rig.host, ?live, rig.now) == driver.TURN_MOVED) {}
+    if (live.waiting != 0 || live.count != 2 || live.earliest_ns != 2000) { ret 3; }
+
+    driver.stir(first);
+    if (!call.stirred(?first.active_call) || call.stirred(?second.active_call)) { ret 4; }
+    table.ready[driver.Request](?live, ?first.entry);
+    val before: usize = rig.service.turns;
+    if (driver.pump[Line](?WIRE, ?rig.line, ?rig.host, ?live, rig.now) != driver.TURN_WAITS
+        || rig.service.turns != before + 1) { ret 5; }
+
+    rig.line.answered    = true;
+    rig.line.client_open = false;
+    driver.lose(first);
+    table.ready[driver.Request](?live, ?first.entry);
+    if (driver.pump[Line](?WIRE, ?rig.line, ?rig.host, ?live, rig.now) != driver.TURN_MOVED
+        || live.count != 1 || table.find[driver.Request](?live, 1) != nil
+        || table.find[driver.Request](?live, 3) != second) { ret 6; }
+    ret 0;
+}
+
+# a request that cannot be funded whole is refused at once, with nothing taken, and one
+# that ends gives everything back
+test borrow__takes_all_a_request_needs_or_nothing {
+    val rig: *Rig = make_rig(WAITS);
+    if (rig == nil) { ret 1; }
+    var live: table.Table[driver.Request];
+    table.reset[driver.Request](?live);
+    val record: usize = memory.charged($size_of(driver.Request));
+    val stage:  usize = memory.charged(STAGE);
+    rig.account.budgets[memory.LANE_IO::usize] = 2 * stage;
+    if (driver.borrow[Line](?WIRE, ?rig.host, ?live, 1, 1) == nil
+        || driver.borrow[Line](?WIRE, ?rig.host, ?live, 3, 3) == nil
+        || driver.borrow[Line](?WIRE, ?rig.host, ?live, 5, 5) != nil) { ret 2; }
+    if (live.count != 2 || rig.account.held != 2 * (record + stage)) { ret 3; }
+    for (table.first[driver.Request](?live) != nil) {
+        driver.give_back(?rig.host, ?live, table.first[driver.Request](?live).record);
+    }
+    if (rig.account.held != 0 || live.count != 0) { ret 4; }
+    ret 0;
+}
+
+# a byte more than its pool class and every request costs the next
+test request__fits_its_pool_class {
+    if (memory.charged($size_of(driver.Request)) > 16384) { ret 1; }
+    ret 0;
+}

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- An HTTP/3 request holds 8 KiB less, so a connection that may hold 2 MiB offers 11 at once, which was 9, and `connection_memory_bytes` may be as low as 940 KiB with the default limits (#599).
+- An upload over HTTP/3 takes about a third less CPU (#599).
+
+### Fixed
+
+- A service that asks to close the connection after its request no longer ends the client's other requests over HTTP/3 (#599). The connection takes no more and closes when they are done.
+
 ## [0.33.0] - 2026-12-25
 
 ### Added

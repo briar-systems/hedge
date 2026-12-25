@@ -161,6 +161,24 @@ its session, and so is not released itself, until the queue has released it.
 
 Each protocol engine translates its connection-specific state into the common HTTP service exchange. The common exchange supports streaming bodies, informational responses, trailers, cancellation, upgrades where the protocol permits them, and peer metadata.
 
+### The request driver
+
+`hedge.protocol.driver` carries a request from its head to the release of its
+call: it enters the service, sends the response, ends the request's body and
+settles the exchange, with one set of rules for deadlines, refusals, `100
+Continue` and failures. A protocol's session keeps what is the connection's: its
+engine, its events and its shutdown. It holds a `driver.Request` for each request,
+tells it what came, and gives it turns.
+
+What only the protocol can do goes through a `driver.Wire`, a record of functions
+over the session: send a head, offer body bytes, credit what was read, reset the
+stream. The bytes of a request's body stay in the engine. They are lent to the
+request for the length of a turn, and what a read took is credited when the turn
+ends, so a body reader never reaches into a session, which holds secrets.
+
+HTTP/3 is served through it. HTTP/2 and HTTP/1.1 still have drivers of their own
+(#599).
+
 ## HTTP service exchange
 
 A request exchange owns:
