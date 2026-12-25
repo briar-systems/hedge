@@ -17,6 +17,10 @@
 
 - A response with a long head reaches the client over every version (#597). One of more than 4 KiB or 32 fields was answered with 502 over HTTP/2 and HTTP/3, and one of more than 8 KiB in a field, 16 KiB or 32 fields over HTTP/1.1 as well, though the upstream had answered.
 
+### Dependencies
+
+- mach-http `^0.32.0` and mach-acme `^0.21.0`.
+
 ## [0.30.1] - 2026-12-24
 
 ### Changed
