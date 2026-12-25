@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.34.2] - 2026-12-25
+
 ### Fixed
 
 - **A client can no longer hold a closed connection open for ever (#630).** After its last response over HTTP/1.1 hedge waits up to `server.timeouts.linger_ms` for the client to close, and it then never closed the connection itself. Such a client also held a graceful stop for all of `drain_ms`, and the process exited 75.
