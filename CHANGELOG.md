@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.28.2] - 2026-12-24
+
 ### Security
 
 - The trailers of an HTTP/2 request could overwrite its path and header fields while it was being served. A client could have a proxied request routed by one path and sent upstream with another, and a service that read the request after its body began could see other fields than it was routed by. A request now stays as it arrived until it is done. Every version that serves HTTP/2 is affected. A listener that offers only `http/1.1` or `h3` is not.
