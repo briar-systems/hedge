@@ -1,98 +1,119 @@
 # Hedge
 
-Hedge is a lightweight production web server written in Mach.
+Hedge is a web server written in [Mach](https://github.com/briar-systems/mach). It serves static files, proxies to upstreams and hosts Mach applications over HTTP/1.1, HTTP/2 and HTTP/3, from one static binary of about 3.5 MB. TLS, QUIC and HTTP are all Mach, with no C library underneath.
 
-Hedge is the deployable product in the Mach web stack. It serves static files, Mach web applications, and upstream services over HTTP/1.1, HTTP/2, and HTTP/3 with native Mach TLS and QUIC.
+- **Protocols:** HTTP/1.1, HTTP/2 and HTTP/3, over TLS 1.3 or QUIC, with SNI, session resumption, client certificates and the PROXY protocol
+- **Static files:** ranges, conditional requests, precompressed variants and cache rules by path
+- **Reverse proxy:** load balancing and pooled connections, over HTTP/1.1 to the upstream
+- **Cache:** shared by every worker, in memory and on disk, with exact limits
+- **Certificates:** issued and renewed through ACME, and installed without a restart
+- **Operations:** reload without dropping connections, graceful shutdown, structured logs, metrics, trace propagation and health checks
+- **Applications:** Mach code runs inside the server, with streaming, WebSockets and background tasks
+- **Limits:** memory has a fixed budget, and work past it is refused
 
-Hedge serves HTTP/1.1 and HTTP/2 over TLS 1.3, with SNI, ALPN, session
-resumption and client certificates. It does not offer TLS 1.2, and refuses a
-TLS 1.2 client. A `transport = "quic"` listener serves HTTP/3, with ALPN inside
-QUIC selecting `h3`. The interoperability matrix in
-[`test/interop`](test/interop/README.md) qualifies these against curl, OpenSSL
-and GnuTLS, and HTTP/3 against curl over ngtcp2, including request bodies,
-large responses and prompt shutdown. The matrix runs one client at a time. Static
-files, reverse proxying, bounded caches, virtual host dispatch, and ACME over
-authenticated TLS are implemented. A certificate that ACME issues or renews is
-installed into the running listener, and connections already open keep the
-certificate they started with. The live ACME suite reaches Let's Encrypt's
-staging directory over TLS verified against the system trust store on every
-pull request. Issuing a certificate from Let's Encrypt's production directory
-has not been run yet.
+## Quick start
 
-Hedge serves from one worker thread per CPU. Each QUIC connection is served by one
-worker, so a single HTTP/3 connection moves what one core can. A
-`transport = "local"` listener is served like a TCP one: the first worker accepts
-and hands each connection to the least loaded worker, and no load lane measures
-that handoff yet.
+Download an archive for Linux, macOS or Windows from the [releases](https://github.com/briar-systems/hedge/releases) and unpack it. Save this as `hedge.toml`:
 
-[`doc/bench`](doc/bench/COMPARISON.md) measures hedge 0.28.0 beside Caddy and
-nginx. For 1 KiB responses hedge costs less CPU per request than Caddy on every
-protocol. For 1 MiB ones it costs less over cleartext HTTP/1.1 and HTTP/2, and 1.4 times
-as much over HTTP/1.1 with TLS and over HTTP/3. nginx costs less
-than both nearly everywhere.
+```toml
+[server]
+name = "example"
 
-## Product goals
+[[listener]]
+name = "public"
+address = "127.0.0.1:8080"
+protocols = ["http/1.1", "h2"]
 
-- direct public internet operation without a C runtime protocol dependency
-- HTTP/1.1, HTTP/2, and HTTP/3
-- TLS 1.2 and TLS 1.3 with SNI, ALPN, resumption, and certificate rotation
-- IPv4, IPv6, TCP, Unix sockets where available, and QUIC
-- static files, reverse proxying, load balancing, caching, and Mach handlers
-- automatic ACME certificate management
-- graceful configuration reload and connection draining
-- strict resource bounds and hostile-input handling
-- structured logs, metrics, traces, health, and readiness
-- native Linux, Darwin, and Windows operation (Windows builds today, but its tests do not pass there yet, so it is not supported at runtime)
-- small idle footprint and pay-for-what-is-enabled composition
+[host.site]
+listener = "public"
+server_name = "localhost"
 
-Lightweight does not mean omitting production duties. It means that protocol engines, storage, observability, and optional services are independent components with explicit ownership and no mandatory framework runtime.
+[service.files]
+kind = "static"
+root = "./public"
 
-## Repository family
+[[route]]
+name = "everything"
+host = "site"
+path = "/**"
+service = "files"
+```
 
-- `mach-std` provides portable operating-system and runtime foundations.
-- `mach-crypto` provides cryptographic algorithms over Mach constant-time primitives.
-- `mach-tls` provides TLS and certificate machinery.
-- `mach-http` provides HTTP semantics and connection engines.
-- `mach-quic` provides QUIC transport and recovery.
-- `mach-acme` provides certificate issuance and renewal.
-- `hedge` assembles those libraries into an operated server.
-- Laurel provides the production web application framework, hosted in hedge through `graft`.
+Then give it something to serve:
 
-See [Project boundaries](doc/PROJECTS.md) and [Architecture](doc/ARCHITECTURE.md) for the dependency contracts.
+```sh
+mkdir public
+echo hello > public/index.html
+./hedge hedge.toml
+```
 
-## Try it
+`curl http://localhost:8080/` answers `hello`. Ctrl-C lets open requests finish and stops the server.
 
-- [Demos](demo/README.md) are three configurations that run as they are: a
-  static site, the same site over TLS with HTTP/2 and HTTP/3, and a reverse
-  proxy. Each takes about a minute.
-- [Benchmarks](doc/bench/README.md) measure hedge under load beside Caddy and nginx, with
-  published results and a script that reproduces them.
+The [demos](demo/README.md) add TLS with HTTP/3, and a reverse proxy. [Configuration](doc/CONFIGURATION.md) covers every option.
+
+## Performance
+
+Requests per second with 256 connections, on an AMD Ryzen 7 5800X3D:
+
+| protocol | file | hedge | Caddy | nginx |
+| --- | --- | ---: | ---: | ---: |
+| HTTP/1.1 | 1 KiB | 217,095 | 109,149 | 320,042 |
+| | 64 KiB | 139,337 | 99,974 | 227,124 |
+| | 1 MiB | 22,970 | 27,172 | 26,879 |
+| HTTP/1.1 over TLS | 1 KiB | 151,450 | 116,178 | 305,294 |
+| | 64 KiB | 48,675 | 50,026 | 64,808 |
+| | 1 MiB | 5,258 | 6,420 | 5,846 |
+| HTTP/2 over TLS | 1 KiB | 131,456 | 69,483 | 228,807 |
+| | 64 KiB | 45,654 | 28,460 | 51,605 |
+| | 1 MiB | 3,720 | 3,639 | 3,228 |
+| HTTP/3 | 1 KiB | 21,532 | 17,503 | 17,697 |
+| | 64 KiB | 4,219 | 6,176 | 3,683 |
+| | 1 MiB | 380 | 531 | 537 |
+
+The numbers are from hedge 0.28.0, Caddy 2.11.4 and nginx 1.30.9. The load generator shares the CPU with the server, so they are lower than the servers could reach alone. HTTP/3 is measured with a slower client, so compare its rows only with each other.
+
+hedge is well ahead of Caddy for small files, and nginx is ahead of both. Large files over HTTP/3 are hedge's weakest case. The [comparison](doc/bench/COMPARISON.md) has the CPU and memory each server used, and [the benchmark](doc/bench/README.md) can be run again with one script.
+
+## Status
+
+Hedge is before 1.0, so a minor release can change the configuration or the API. The [changelog](CHANGELOG.md) marks what breaks. Know this before you rely on it:
+
+- TLS 1.2 is not supported, and a client that has nothing newer is refused.
+- The proxy does not pass WebSocket upgrades on. Only an application hosted in hedge can accept one.
+- ACME is tested against Let's Encrypt's staging directory. No certificate has been issued from the production one yet ([#310](https://github.com/briar-systems/hedge/issues/310)).
+- One worker serves each HTTP/3 connection, so a single connection is limited to one CPU core.
+- One address may hold 100 connections by default. Behind a load balancer or NAT, raise `server.limits.max_connections_per_peer`.
+
+Every release is tested on Linux and Windows on x86-64, and on macOS on x86-64 and Apple silicon. The Linux builds for arm64 and riscv64 are compiled but not tested there.
 
 ## Documentation
 
-- [Architecture](doc/ARCHITECTURE.md)
-- [Hosting applications](doc/HOSTING.md)
-- [Project boundaries](doc/PROJECTS.md)
-- [Roadmap](doc/ROADMAP.md)
-- [Production requirements](doc/PRODUCTION.md)
-- [Security model](doc/SECURITY.md)
-- [Configuration model](doc/CONFIGURATION.md)
-- [Required mach-std work](doc/MACH_STD_REQUIREMENTS.md)
-- [Validation strategy](doc/VALIDATION.md)
+| | |
+| --- | --- |
+| [Configuration](doc/CONFIGURATION.md) | every option, with its default and its limits |
+| [Hosting applications](doc/HOSTING.md) | run Mach code inside hedge |
+| [Security](doc/SECURITY.md) | what hedge trusts, and how it handles secrets |
+| [Architecture](doc/ARCHITECTURE.md) | how the parts fit together |
+| [Production requirements](doc/PRODUCTION.md) | what a release has to prove |
+| [Validation](doc/VALIDATION.md) | how hedge is tested |
+| [Roadmap](doc/ROADMAP.md) | what comes next |
 
-## Local development
+## Building
 
-hedge builds with mach 8.23.0 or later. Each dependency is selected by a release range in `mach.toml` and pinned there by its `pin`. `mach dep pull .` realizes them under `dep/`, which is not committed.
+Building needs mach 8.23.0 or later. The first command fetches the dependencies that `mach.toml` pins into `dep/`.
 
 ```sh
 mach dep pull .
+mach build . -p release
 mach test . --all
-mach build .
 ```
 
-`mach test . --all` selects every artifact, target and profile, so it also runs the `tests` artifact's test-only modules the executable never reaches.
+The binary is written below `out/`. The [interoperability](test/interop/README.md), [load](test/load/README.md) and [fuzz](test/fuzz/README.md) suites run locally from `test/`.
 
-CI runs `mach test . --all` on every pull request. The load, fuzz and live ACME suites run locally from `test/`.
+## Related projects
 
+Hedge is built from libraries that work without it: [mach-http](https://github.com/briar-systems/mach-http), [mach-tls](https://github.com/briar-systems/mach-tls), [mach-quic](https://github.com/briar-systems/mach-quic), [mach-acme](https://github.com/briar-systems/mach-acme), [mach-crypto](https://github.com/briar-systems/mach-crypto) and [mach-std](https://github.com/briar-systems/mach-std). [Laurel](https://github.com/briar-systems/laurel) is a web framework that runs in hedge through [graft](https://github.com/briar-systems/graft). [Project boundaries](doc/PROJECTS.md) says which one owns what.
 
-Build output uses Mach's default `out/` directory.
+## License
+
+[MIT](LICENSE)
