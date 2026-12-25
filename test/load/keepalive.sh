@@ -60,8 +60,7 @@ echo
 
 export HEDGE_ADMIN_TOKEN=keepalive-secret
 write_config "$work/keepalive.toml" \
-    "max_connections_per_peer = $((count * 2))
-memory_bytes = $((count * 4 * 1048576))" \
+    "" \
     "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" \
     "keep_alive_ms = 900000" \
     "$(admin_config)" "$workers"

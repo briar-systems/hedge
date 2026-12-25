@@ -76,11 +76,6 @@ Unknown fields, unreachable routes, two hosts claiming one name, and certificate
 that don't cover a name all fail at load. nginx sits between the two, and leaves
 certificates to another program.
 
-One default matters behind a proxy or NAT. hedge admits 100 connections from one
-peer address, and Caddy and nginx set no such limit. When every client arrives
-from one address, raise `server.limits.max_connections_per_peer`. This benchmark
-sets it to 1024.
-
 ## Certificates
 
 Caddy issues and renews certificates for any name that resolves to it, with no

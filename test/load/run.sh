@@ -92,8 +92,7 @@ rate="$tool"
 # and request deadlines are lifted past the run: this cell measures service
 # under concurrency, the burst lane measures the deadline
 write_config "$work/hedge.toml" \
-    "max_connections_per_peer = 4096
-memory_bytes = $((quic_connections * 4 * 1048576))" \
+    "" \
     "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" \
     "handshake_ms = 60000
 request_ms = 120000" \
@@ -203,8 +202,7 @@ fi
 # the worker count times a batch, so this cell runs one
 echo
 write_config "$work/capped.toml" \
-    "max_connections = $CAP
-max_connections_per_peer = $CAP" \
+    "max_connections = $CAP" \
     "$CAPPED_CLEARTEXT_PORT" "$CAPPED_SECURE_PORT" "$CAPPED_QUIC_PORT" "" "" 1
 start_hedge "$work/capped.toml"
 

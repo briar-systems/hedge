@@ -15,7 +15,11 @@
 #   LANE_IO                  HTTP connection buffers: read, write, frame, output
 #   LANE_REQUEST             what each HTTP request borrows while it is live
 # a connection's lane budgets follow one stated rule over its configuration
-# (see `connection_budgets`), and the pool's global budget bounds the sum.
+# (see `connection_budgets`).
+#
+# what the pool may lend follows what its connections need, and is taken from the
+# ceiling every worker shares, `hedge.ceiling`. the pool keeps a batch at most that
+# it does not use.
 #
 # a waiting account is woken onto the pool's ready list under its handle, which
 # is the connection's owner tag, and the worker drains that list with `woken`
@@ -23,7 +27,9 @@
 # again before then, so the list is the one record of who was woken. the pool
 # is serialized-use and belongs to one worker.
 
-use A: std.allocator;
+use hedge.allowance;
+use ceilings: hedge.ceiling;
+use A:        std.allocator;
 use std.allocator.page;
 use std.memory.buffers;
 use std.types.bool.bool;
@@ -56,10 +62,6 @@ pub val HANDSHAKE_BUDGET: usize = 65536 + 2 * record.CONTEXT_SIZE;
 # written, a record being read and the scratch it opens into, and both cipher
 # contexts, which is more than its handshake took
 pub val TLS_BUDGET: usize = (TLS_BATCH_RECORDS + 2) * RECORD_CHUNK + 2 * record.CONTEXT_SIZE;
-
-# admission may use only this share of the global budget, in 64ths, so a burst
-# of accepts cannot take the memory established connections need to finish
-pub val ADMISSION_SHARE: usize = 56;
 
 # plain classes: a ladder that serves every size the engines ask for within a
 # factor of two, with one, two and four TLS records between steps. larger
@@ -125,10 +127,14 @@ pub rec LaneCounters {
 }
 
 pub rec Memory {
-    pool:     buffers.Pool;
-    classes:  [18]buffers.ClassConfig;
-    lanes:    [5]LaneCounters;
-    budget:   usize;
+    pool:    buffers.Pool;
+    classes: [18]buffers.ClassConfig;
+    lanes:   [5]LaneCounters;
+    # what the pool may lend, as this worker's share of the ceiling
+    share:   allowance.Share;
+    ceiling: *ceilings.Ceiling;
+    # the ceiling of a pool that shares none
+    own:      ceilings.Ceiling;
     admitted: usize;
     # connections turned away because there was no memory for them
     refused: u64;
@@ -137,9 +143,13 @@ pub rec Memory {
 
 fun ignore_misuse(context: ptr) {}
 
-# `budget` is the global byte budget
+# make a pool with a ceiling of its own
+# ---
+# value:  zeroed storage, which must not move while the pool is made
+# budget: the most the pool may lend, or 0 for what the host has
+# a:      where the pool's chunks come from
 pub fun make(value: *Memory, budget: usize, a: *A.Allocator) bool {
-    if (value == nil || value.made || budget == 0 || a == nil) { ret false; }
+    if (value == nil || value.made || a == nil || !ceilings.make(?value.own, budget, 1, nil)) { ret false; }
     var i: usize = 0;
     for (i < PLAIN_CLASSES) {
         value.classes[i] = buffers.ClassConfig{size: PLAIN_SIZES[i], align: 0,
@@ -162,7 +172,7 @@ pub fun make(value: *Memory, budget: usize, a: *A.Allocator) bool {
     config.classes        = ?value.classes[0];
     config.class_count    = CLASS_COUNT;
     config.lanes          = LANES;
-    config.global_budget  = budget;
+    config.global_budget  = 0;
     config.initial_slots  = 0;
     config.notify         = (0::usize)::fun(ptr, u64);
     config.notify_context = nil;
@@ -175,11 +185,63 @@ pub fun make(value: *Memory, budget: usize, a: *A.Allocator) bool {
             timeouts: 0};
         l = l + 1;
     }
-    value.budget   = budget;
+    join(value, ?value.own, 0);
     value.admitted = 0;
     value.refused  = 0;
     value.made     = true;
     ret true;
+}
+
+# have the pool share a ceiling with other workers' pools, before it lends anything
+pub fun join(value: *Memory, ceiling: *ceilings.Ceiling, worker: usize) {
+    value.ceiling = ceiling;
+    allowance.join(?value.share, ?ceiling.pool, worker);
+}
+
+# let the pool lend `bytes` more than it does, taking them from the ceiling where it
+# has not got them
+# ---
+# new: whether they are for a new connection
+fun fund(value: *Memory, bytes: usize, new: bool) bool {
+    val unused: usize = value.pool.global_budget - buffers.committed(?value.pool);
+    if (bytes <= unused)                                                  { ret !new || ceilings.room(value.ceiling, ?value.share, 0, true); }
+    if (!ceilings.take(value.ceiling, ?value.share, bytes - unused, new)) { ret false; }
+    buffers.set_budget(?value.pool, allowance.in_use(?value.share));
+    ret true;
+}
+
+# give the ceiling back what the pool keeps past a batch
+fun return_unused(value: *Memory) {
+    val batch:  usize = ceilings.batch(value.ceiling);
+    val used:   usize = buffers.committed(?value.pool);
+    val unused: usize = value.pool.global_budget - used;
+    if (unused <= batch) { ret; }
+    buffers.set_budget(?value.pool, used + batch / 2);
+    allowance.give(?value.share, unused - batch / 2);
+}
+
+# take what the ceiling has for the accounts that wait, which wakes them. another
+# worker may have given it back, or the host may have more than it had
+pub fun replenish(value: *Memory) {
+    if (value == nil || !value.made || value.pool.waiters == 0
+        || !ceilings.room(value.ceiling, ?value.share, 1, false)) { ret; }
+    var bytes: usize = ceilings.left(value.ceiling, ?value.share);
+    if (bytes > ceilings.batch(value.ceiling)) { bytes = ceilings.batch(value.ceiling); }
+    if (allowance.take(?value.share, bytes)) {
+        buffers.set_budget(?value.pool, allowance.in_use(?value.share));
+    }
+}
+
+# whether an account waits for memory that no wake will tell of, so the worker has
+# to look for it with `replenish`
+pub fun must_look(value: *Memory) bool {
+    ret value != nil && value.made && value.pool.waiters != 0 && ceilings.follows_host(value.ceiling);
+}
+
+# the most the server may come to use, or 0 where nothing says
+pub fun bound(value: *Memory) usize {
+    if (value == nil || !value.made) { ret 0; }
+    ret ceilings.total(value.ceiling);
 }
 
 # take up to `capacity` handles of accounts woken since the last call, oldest
@@ -198,6 +260,8 @@ pub fun destroy(value: *Memory) bool {
     if (value == nil || !value.made) { ret false; }
     val ended: err[A.Error] = buffers.dnit(?value.pool);
     if (sel ended.err) { ret false; }
+    allowance.give(?value.share, allowance.in_use(?value.share));
+    allowance.leave(?value.share);
     value.made = false;
     ret true;
 }
@@ -237,21 +301,20 @@ fun refused_on(value: *Memory, lane: u8, reason: buffers.Reason) {
     or { counters.refusals = counters.refusals + 1; }
 }
 
-# whether a connection reserving `reserve` bytes would be admitted now.
-# admission stops at a share of the global budget, so the headroom above it is
-# left for accounts already open to make progress
+# whether a connection reserving `reserve` bytes would be admitted now. a new one
+# has to leave some of the ceiling, so accounts already open can make progress
 pub fun room(value: *Memory, reserve: usize) bool {
     if (value == nil || !value.made) { ret false; }
-    val limit: usize = value.budget / 64 * ADMISSION_SHARE;
-    ret value.pool.reserved_total <= limit && reserve <= limit - value.pool.reserved_total;
+    val unused: usize = value.pool.global_budget - buffers.committed(?value.pool);
+    var wanted: usize = 0;
+    if (reserve > unused) { wanted = reserve - unused; }
+    ret ceilings.room(value.ceiling, ?value.share, wanted, true);
 }
 
 # the bytes no account holds or has reserved, which any of them may still take
 pub fun free(value: *Memory) usize {
     if (value == nil || !value.made) { ret 0; }
-    val used: usize = value.pool.reserved_total + value.pool.overflow_used;
-    if (used >= value.budget) { ret 0; }
-    ret value.budget - used;
+    ret value.pool.global_budget - buffers.committed(?value.pool) + ceilings.left(value.ceiling, ?value.share);
 }
 
 # count a connection turned away because there was no memory for it, whichever
@@ -263,7 +326,7 @@ pub fun refuse_connection(value: *Memory) {
 
 fun admit(value: *Memory, account: *buffers.Account, handle: u64,
     budgets: buffers.Budgets, reserve: usize) buffers.Reason {
-    if (!room(value, reserve)) { ret buffers.Reason.exhausted{}; }
+    if (!fund(value, reserve, true)) { ret buffers.Reason.exhausted{}; }
     val opened: buffers.Reason = buffers.account_init(?value.pool, account, handle,
         budgets, reserve);
     if (sel opened.none) { value.admitted = value.admitted + 1; }
@@ -276,8 +339,25 @@ fun source_open(context: ptr, account: *buffers.Account, handle: u64,
 }
 
 fun source_close(context: ptr, account: *buffers.Account) buffers.Reason {
-    val value: *Memory = context::*Memory;
-    ret buffers.account_dnit(?value.pool, account);
+    val value:  *Memory        = context::*Memory;
+    val closed: buffers.Reason = buffers.account_dnit(?value.pool, account);
+    return_unused(value);
+    ret closed;
+}
+
+# whether requests the pool refused are worth asking for again: it may lend enough
+# for them now, or the account is to wait for them
+fun ask_again(value: *Memory, got: buffers.Acquired, requests: *buffers.Request, count: usize,
+    register: bool) bool {
+    if (!sel got.status.blocked)   { ret false; }
+    if (!sel got.reason.exhausted) { ret register; }
+    var bytes: usize = 0;
+    var i:     usize = 0;
+    for (i < count) {
+        bytes = bytes + buffers.measure(?value.pool, requests[i]);
+        i     = i + 1;
+    }
+    ret fund(value, bytes, false) || register;
 }
 
 fun source_acquire(context: ptr, account: *buffers.Account, request: buffers.Request,
@@ -285,7 +365,10 @@ fun source_acquire(context: ptr, account: *buffers.Account, request: buffers.Req
     val value:  *Memory = context::*Memory;
     var before: [5]usize;
     sum_used(account, ?before[0]);
-    val got: buffers.Acquired = buffers.acquire(?value.pool, account, request, register);
+    var got: buffers.Acquired = buffers.acquire(?value.pool, account, request, false);
+    if (ask_again(value, got, ?request, 1, register)) {
+        got = buffers.acquire(?value.pool, account, request, register);
+    }
     if (sel got.status.ok) { account_for(value, account, ?before[0]); }
     or                     { refused_on(value, request.lane, got.reason); }
     ret got;
@@ -296,8 +379,11 @@ fun source_acquire_n(context: ptr, account: *buffers.Account, requests: *buffers
     val value:  *Memory = context::*Memory;
     var before: [5]usize;
     sum_used(account, ?before[0]);
-    val got: buffers.Acquired = buffers.acquire_n(?value.pool, account, requests, count,
-        out, register);
+    var got: buffers.Acquired = buffers.acquire_n(?value.pool, account, requests, count,
+        out, false);
+    if (ask_again(value, got, requests, count, register)) {
+        got = buffers.acquire_n(?value.pool, account, requests, count, out, register);
+    }
     if (sel got.status.ok) { account_for(value, account, ?before[0]); }
     or {
         var lane: u8 = LANE_REQUEST;
@@ -313,6 +399,7 @@ fun source_release(context: ptr, account: *buffers.Account, chunk: buffers.Chunk
     sum_used(account, ?before[0]);
     val released: buffers.Reason = buffers.release(?value.pool, account, chunk);
     account_for(value, account, ?before[0]);
+    return_unused(value);
     ret released;
 }
 
@@ -606,7 +693,7 @@ pub fun borrowed_source(value: *Borrower) buffers.Source {
 # false while the account still holds a chunk
 pub fun close(value: *Memory, account: *buffers.Account) bool {
     if (value == nil || !value.made || account == nil || !account.open) { ret false; }
-    val closed: buffers.Reason = buffers.account_dnit(?value.pool, account);
+    val closed: buffers.Reason = source_close(value::ptr, account);
     ret sel closed.none;
 }
 
@@ -644,7 +731,7 @@ pub fun snapshot(value: *Memory) Snapshot {
     var pool: buffers.Snapshot;
     buffers.snapshot(?value.pool, ?pool);
     result.lanes    = value.lanes;
-    result.budget   = value.budget;
+    result.budget   = bound(value);
     result.reserved = pool.reserved;
     result.live     = pool.bytes_live;
     result.accounts = pool.accounts;
@@ -688,6 +775,53 @@ test open__refuses_past_pool_share {
     val seen: Snapshot = snapshot(?pool);
     if (seen.admitted != 1 || seen.refused != 1) { ret 4; }
     if (!close(?pool, ?a) || !destroy(?pool))    { ret 5; }
+    ret 0;
+}
+
+# two workers' pools under one ceiling: what one gives back serves an account that
+# waits on the other
+test join__a_pool_lends_what_another_gave_back {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var wakers:  allowance.Wakers;
+    var ceiling: ceilings.Ceiling;
+    var pools:   [2]Memory;
+    if (!allowance.make_wakers(?wakers, 2) || !ceilings.make(?ceiling, 262144, 2, ?wakers)) { ret 1; }
+    var lenders:  [2]Borrower;
+    var accounts: [2]buffers.Account;
+    var sources:  [2]buffers.Source;
+    var i:        usize = 0;
+    for (i < 2) {
+        if (!make(?pools[i], 1, ?pages)) { ret 2; }
+        join(?pools[i], ?ceiling, i);
+        borrower(?lenders[i], ?pools[i], 10 + i::u64, 0, test_budgets());
+        if (!open(?lenders[i], ?accounts[i])) { ret 3; }
+        sources[i] = borrowed_source(?lenders[i]);
+        i          = i + 1;
+    }
+
+    # one worker may have it all, and then nobody else has any or is let in
+    val whole: buffers.Acquired = buffers.source_acquire(?sources[0], ?accounts[0], test_request(262144, LANE_IO), false);
+    if (!(sel whole.status.ok) || free(?pools[1]) != 0 || room(?pools[1], 0)) { ret 4; }
+    val short: buffers.Acquired = buffers.source_acquire(?sources[1], ?accounts[1], test_request(65536, LANE_IO), true);
+    if (!(sel short.reason.exhausted) || !waiting(?accounts[1])) { ret 5; }
+    replenish(?pools[1]);
+    if (has_woken(?pools[1]) || must_look(?pools[1])) { ret 6; }
+
+    buffers.source_release(?sources[0], ?accounts[0], whole.chunk);
+    replenish(?pools[1]);
+    if (!has_woken(?pools[1]) || waiting(?accounts[1])) { ret 7; }
+    val served: buffers.Acquired = buffers.source_acquire(?sources[1], ?accounts[1], test_request(65536, LANE_IO), true);
+    if (!(sel served.status.ok)) { ret 8; }
+    buffers.source_release(?sources[1], ?accounts[1], served.chunk);
+
+    # and a pool that ends keeps none of it
+    i = 0;
+    for (i < 2) {
+        if (!close(?pools[i], ?accounts[i]) || !destroy(?pools[i])) { ret 9; }
+        i = i + 1;
+    }
+    if (ceilings.left(?ceiling, ?pools[0].share) != 262144) { ret 10; }
     ret 0;
 }
 

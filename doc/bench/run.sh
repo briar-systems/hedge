@@ -112,15 +112,6 @@ cat > "$work/hedge.toml" <<EOF
 [server]
 name = "bench"
 
-# every connection in this benchmark comes from 127.0.0.1, so the whole load is
-# one peer. hedge defaults to 100 connections per peer, which is an anti-abuse
-# bound and the right default for a public listener; left alone it would refuse
-# the 256-connection column outright and the number would describe the bound
-# rather than the server. Caddy applies no equivalent default, so raising it is
-# what makes the two comparable.
-[server.limits]
-max_connections_per_peer = 1024
-
 # Caddy writes no request log here, and hedge writes one unless told not to
 [telemetry]
 logs = false

@@ -160,8 +160,7 @@ export HEDGE_ADMIN_TOKEN=scale-secret
 # to the multi-core cells
 start_scale_server() {
     write_config "$work/scale.toml" \
-        "max_connections_per_peer = $((large * 2))
-memory_bytes = $((large * 4 * 1048576))" \
+        "" \
         "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" \
         "keep_alive_ms = 900000
 drain_ms = 5000" \
@@ -521,7 +520,7 @@ depth_served() {
 
 measure_depth() {
     local connections
-    write_config "$work/depth.toml" "max_connections_per_peer = 64" \
+    write_config "$work/depth.toml" "" \
         "$DEPTH_CLEARTEXT_PORT" "$DEPTH_SECURE_PORT" "$DEPTH_QUIC_PORT" "" "" 1
     start_hedge "$work/depth.toml"
     connections="$(depth_h3 depth-default)"
@@ -531,8 +530,7 @@ measure_depth() {
 
     # the counterfactual: a budget that funds one request advertises one, so
     # the same two requests are served one after the other
-    write_config "$work/depth-one.toml" "max_connections_per_peer = 64
-connection_memory_bytes = $ONE_REQUEST_BYTES" \
+    write_config "$work/depth-one.toml" "connection_memory_bytes = $ONE_REQUEST_BYTES" \
         "$DEPTH_CLEARTEXT_PORT" "$DEPTH_SECURE_PORT" "$DEPTH_QUIC_PORT" "" "" 1
     start_hedge "$work/depth-one.toml"
     connections="$(depth_h3 depth-one)"

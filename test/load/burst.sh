@@ -63,8 +63,7 @@ if ! resolve_h3load; then exit 1; fi
 
 export HEDGE_ADMIN_TOKEN=burst-secret
 write_config "$work/burst.toml" \
-    "max_connections_per_peer = $((burst * 2))
-memory_bytes = $((burst * 4 * 1048576))" \
+    "" \
     "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" \
     "handshake_ms = $handshake_ms
 keep_alive_ms = 900000

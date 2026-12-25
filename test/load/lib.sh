@@ -399,8 +399,8 @@ prepare_load() {
 }
 
 # written here rather than checked in, because it carries absolute paths to the
-# generated body and credentials. the whole load comes from one peer, so the
-# per-peer limit is always raised to the global one or past the load. the
+# generated body and credentials. the second is the body of
+# the [server.limits] table, empty for the defaults, which bound no load. the
 # optional sixth argument is the body of a [server.timeouts] table, and the
 # optional seventh is appended whole (an admin listener, telemetry).
 # `workers`, when given, fixes the worker count; otherwise one serves per CPU.

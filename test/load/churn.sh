@@ -106,7 +106,7 @@ churn() {
     if [ "$protocol" = h3 ]; then address="127.0.0.1:$QUIC_PORT"; fi
     if [ "$protocol" = h1 ]; then address="127.0.0.1:$CLEARTEXT_PORT"; fi
     write_config "$work/churn.toml" \
-        "max_connections_per_peer = 65536" \
+        "" \
         "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" "" "$(admin_config)"
     start_hedge "$work/churn.toml"
     idle="$(sockets)"

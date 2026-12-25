@@ -38,8 +38,7 @@ if ! resolve_h3load; then exit 1; fi
 export HEDGE_ADMIN_TOKEN=ramp-secret
 start_ramp_server() {
     write_config "$work/ramp.toml" \
-        "max_connections_per_peer = $((count * 2))
-memory_bytes = $((count * 4 * 1048576))" \
+        "" \
         "$CLEARTEXT_PORT" "$SECURE_PORT" "$QUIC_PORT" \
         "keep_alive_ms = 900000" \
         "$(admin_config)"
