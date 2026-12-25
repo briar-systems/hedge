@@ -4,7 +4,7 @@ hedge hosts applications in-process. A hosted application is Mach code linked in
 
 This document is the **host contract**: the part of hedge's public surface a hosted application, or a binding that adapts a framework to hedge, may depend on. It says which items the contract is made of, what hedge promises about each, and what it asks of the code it hosts. Anything it does not name is internal to hedge, even when it is declared `pub`.
 
-This is **host contract version 1.7**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), and version 1.7 adds logs, metrics and health checks from hosted code ([Telemetry](#telemetry)).
+This is **host contract version 2.0**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), and version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)).
 
 ## Roles
 
@@ -15,7 +15,7 @@ This is **host contract version 1.7**. Version 1.1 added the outbound HTTPS clie
 
 ## The contract items
 
-These are the items of the host contract, by module. Types and constants from mach-http (`http.core.*`), mach-tls (`tls.cert.*`) and std that these items take or return are those projects' own contracts and follow their versions.
+These are the items of the host contract, by module. Types and constants from mach-http (`http.core.*`), mach-fetch (`fetch.client`), mach-tls (`tls.cert.*`) and std that these items take or return are those projects' own contracts and follow their versions. So are std's `std.io.wake`, whose `Waker` and `Posted` wake a parked handler, and mach-fetch's client (see [Outbound HTTPS](#outbound-https)).
 
 **`hedge.service`: handlers, lifecycles and the registry**
 
@@ -36,19 +36,7 @@ These are the items of the host contract, by module. Types and constants from ma
 
 **`hedge.telemetry.trace`**: `Context`, read-only, of which a handler reads `trace_id`, `parent_id` and `flags`.
 
-**`hedge.wake`**: `Waker`, `wake`, `Posted`, `post`.
-
-**`hedge.clock`**: `instant`, `monotonic_ns`, `to_ns`, `from_ns`, `after`, `after_ns`, `between_ns`.
-
-**`hedge.outbound`: the outbound HTTPS client** (see [Outbound HTTPS](#outbound-https))
-
-- the loop: `Loop`, `open_loop`, `client`, `turn`, `fetch`, `close_loop`
-- the client: `Client`, `set_user_agent`, `route`, `Origin`, `no_origin`, `secure_origin`, `cleartext_origin`, `close_kept`, `MAX_CONNECTIONS`, `MAX_ROUTES`, `IDLE_NS`
-- requests and responses: `Request`, `request`, `secret_header`, `Response`, `DEFAULT_TIMEOUT_NS`, `MIN_TIMEOUT_NS`
-- the exchange: `Exchange`, `make_exchange`, `begin`, `poll`, `deadline`, `response`, `finish`, `idle`, `releasing`, `destroy_exchange`, `stage`, `cause`, `tls_failure`
-- outcomes: `Status`, `OK`, `PENDING`, `FAILED`, `INVALID`, `Stage` and its values (`IDLE`, `QUEUED`, `RESOLVING`, `CONNECTING`, `HANDSHAKING`, `WRITING`, `READING`, `COMPLETE`, `BROKEN`), `Cause` and its values (`CAUSE_NONE`, `CAUSE_ADDRESS`, `CAUSE_CONNECT`, `CAUSE_WRITE`, `CAUSE_READ`, `CAUSE_PROTOCOL`, `CAUSE_TOO_LARGE`, `CAUSE_TIMEOUT`, `CAUSE_TRUST`, `CAUSE_HANDSHAKE`, `CAUSE_UNTRUSTED`, `CAUSE_REQUEST`, `CAUSE_CAPACITY`)
-
-Of these records, a program writes the fields of `Request` and reads those of `Response`. `Loop`, `Client`, `Exchange` and `Origin` are hedge's.
+**`hedge.clock`**: `instant`, `monotonic_ns`, `after`, `after_ns`, `between_ns`.
 
 **`hedge.task`: background tasks** (see [Background tasks](#background-tasks))
 
@@ -98,7 +86,7 @@ Of these records, a program writes the fields of `Label`. `Source`, `Metric` and
 
 Of the records here, a program reads `StartReport.status` and `.detail`, the `StopReport` fields, the `Bound` fields, `Generation.graph` and `.id`, and `Diagnostics.items`, `.count` and `.truncated`. The rest of each record is hedge's.
 
-Everything else is internal, and that includes the rest of `hedge.dispatch.call` (`bind`, `enter`, `stir`, `due`, `unpark`, `allow_tunnel`, `tunnel_owner`, `release_to_tunnel`, the recorder, interceptor and observer hooks), `service.Resolver`, `service.Factory` and the `native` service factory, `service.ListenerService`, `hedge.serve`, `hedge.worker`, `hedge.telemetry`, the rest of `hedge.outbound`, the rest of `hedge.task` (`drain`, `stop`, `poll`, `next_due`, `spawn`, `close`, `thread_state` are the supervisor's, and `report_at` telemetry's), the rest of `hedge.secret` (the per-generation store composition keeps, and the credentials hedge holds for itself), the rest of `hedge.settings` (its store), the rest of `hedge.observe` (`open`, `close`), and every module under `hedge.acme`, `hedge.outbound`, `hedge.protocol`, `hedge.proxy` and `hedge.cache`.
+Everything else is internal, and that includes the rest of `hedge.dispatch.call` (`bind`, `enter`, `stir`, `due`, `unpark`, `allow_tunnel`, `tunnel_owner`, `release_to_tunnel`, the recorder, interceptor and observer hooks), `service.Resolver`, `service.Factory` and the `native` service factory, `service.ListenerService`, `hedge.serve`, `hedge.worker`, `hedge.telemetry`, the rest of `hedge.task` (`drain`, `stop`, `poll`, `next_due`, `spawn`, `close`, `thread_state` are the supervisor's, and `report_at` telemetry's), the rest of `hedge.secret` (the per-generation store composition keeps, and the credentials hedge holds for itself), the rest of `hedge.settings` (its store), the rest of `hedge.observe` (`open`, `close`), and every module under `hedge.acme`, `hedge.protocol`, `hedge.proxy` and `hedge.cache`.
 
 ## The handler contract
 
@@ -255,54 +243,14 @@ What hosted code receives from hedge today:
 
 ## Outbound HTTPS
 
-`hedge.outbound` sends HTTP/1.1 requests, over TLS for an `https` URL, and reads their responses. It is the client hedge's own certificate manager uses to reach its authority.
+Hosted code reaches other services with [mach-fetch](https://github.com/briar-systems/mach-fetch), the client hedge's own certificate manager uses to reach its authority. Its documentation covers requests, responses, streaming and kept connections. An application that uses it names it as a dependency of its own, at a version hedge's requirement allows, so that one copy serves both.
 
-A **loop** (`outbound.Loop`) is a runtime, name resolution and one client, opened on the thread that drives it. An **exchange** (`outbound.Exchange`) carries one request at a time, in buffers the caller owns. `begin` starts a request, `turn` waits on the loop's runtime and delivers what completed, `poll` advances the exchange, and `finish` ends it. `fetch` does all of that for one request and returns when it has completed or failed.
+What a hedge process adds:
 
-```mach
-var anchors: bundle.Loaded;
-if (bundle.load(?heap, "/etc/ssl/certs/ca-certificates.crt", ?anchors) != bundle.OK) { ret 1; }
-var loop: outbound.Loop;
-if (!outbound.open_loop(?loop, ?anchors.bundle.store)) { ret 2; }
-
-var request:  [4096]u8;
-var response: [16384]u8;
-var items:    [64]field.Field;
-var exchange: outbound.Exchange;
-outbound.make_exchange(?exchange, ?request[0], 4096, ?response[0], 16384,
-    ?items[0], 64, field.limits(64, 16384, 128, 4096));
-
-var headers: [1]field.Field;
-headers[0] = field.Field{name: view.view("accept", 6),
-    value: view.view("application/vnd.github+json", 27), sensitive: false};
-var zen: outbound.Request = outbound.request(method.GET,
-    view.view("https://api.github.com/zen", 26));
-zen.headers      = ?headers[0];
-zen.header_count = 1;
-zen.timeout_ns   = 10000000000;
-
-if (outbound.fetch(?loop, ?exchange, zen) == outbound.OK) {
-    val answer: outbound.Response = outbound.response(?exchange);
-    # answer.status is 200 and answer.body is one line of zen
-}
-outbound.finish(?exchange);
-for (!outbound.idle(?exchange)) { outbound.turn(?loop, 10); }
-outbound.destroy_exchange(?exchange);
-for (outbound.close_loop(?loop) == outbound.PENDING) {}
-bundle.release(?heap, ?anchors);
-```
-
-**Threads.** A loop, its client and the exchanges begun on it belong to the thread that opened the loop, and only that thread turns it or touches them. `turn` with a wait and `fetch` block that thread on the loop's own runtime, so a loop runs on a thread the application owns, started from its lifecycle's `start` and joined from its `stop`. It never runs in a handler, which must not block its worker, or in a lifecycle step, which must not block the supervisor. What the thread fetches reaches handlers as the concurrency rule above requires. The steps themselves never wait: `begin`, `poll` and `turn(loop, 0)` return at once, which is what lets a loop share a thread with other work. The background task thread is such a thread, with a loop of its own that every task reaches (see [Background tasks](#background-tasks)).
-
-**Trust.** An `https` request is verified against the anchors `open_loop` was given, for the host the URL names, typically a system bundle loaded with mach-tls's `tls.cert.bundle`. Without anchors it fails with `CAUSE_TRUST` and never leaves the process. A chain that does not verify, or a certificate that does not name the host, fails with `CAUSE_UNTRUSTED`, and the request is never sent. `route` sends one host's requests to a fixed endpoint, still verified for the URL's host, or in cleartext to a front end that terminates TLS for it, which is only ever a decision the application makes.
-
-**Requests.** A credential goes into a header with `secret_header(field, name, prefix, secret, storage, capacity)`, which writes `prefix` and then the secret-typed `secret` into `storage`, the one place the client declassifies a secret. The client writes `host`, `content-length` and, unless the request carries one, `user-agent` (`hedge` by default, or `set_user_agent`). A request that supplies `host`, `content-length`, `transfer-encoding`, `connection`, `te`, `upgrade`, `trailer`, `keep-alive` or `proxy-connection`, an invalid field, a body on a `GET` or `HEAD`, or more than the exchange's request buffer holds fails with `CAUSE_REQUEST`. Methods are `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`.
-
-**Responses.** A response is framed by `content-length`, by chunked transfer coding, which is decoded in place, or by the peer closing. Interim `1xx` responses are passed over. A response larger than the request's `max_response_bytes`, or the exchange's response buffer when that is zero, fails with `CAUSE_TOO_LARGE`, and one whose head exceeds 16 KiB or the exchange's field limits does too. An exchange that has not completed by its deadline, `timeout_ns` after `begin` and never less than `MIN_TIMEOUT_NS`, fails with `CAUSE_TIMEOUT`. The two limits are separate causes, as are resolution (`CAUSE_ADDRESS`), connection (`CAUSE_CONNECT`), a malformed response (`CAUSE_PROTOCOL`) and a handshake that failed for a reason other than trust (`CAUSE_HANDSHAKE`).
-
-**Connections.** After a response that delimits itself, from a peer that speaks HTTP/1.1 and did not ask to close, the connection is kept for the next exchange to the same host, port and scheme, for up to `IDLE_NS`. A client keeps at most `MAX_CONNECTIONS`, and gives up the one unused longest to reach another host. A kept connection the peer has closed meanwhile is found out by the exchange that reuses it, which reconnects once when its request is `replay_safe` (by default, when its method is idempotent). TLS sessions are drawn from one bounded table for the whole process, hedge's own certificate manager included, and an exchange that finds it full fails with `CAUSE_CAPACITY`.
-
-**Memory.** The loop and every exchange stay where they were made while in use. The anchors stay alive and unchanged while the loop is open. Every byte a `Request` points at, its headers included, stays alive until the exchange completes. A `Response` points into the exchange's buffers and is valid until `finish`. After `finish` a connection that was cancelled may still write into those buffers until its operations land, which `releasing` reports: a `begin` in the meantime is held until they have, and `destroy_exchange` refuses until then. Every exchange is finished before `close_loop`, which answers `PENDING` until the loop's connections and lookups have settled.
+- **Threads.** A loop (`client.Loop`), its client and the exchanges begun on it belong to the thread that opened the loop. `turn` with a wait and `fetch` block that thread, so they never run in a handler, which must not block its worker, or in a lifecycle step, which must not block the supervisor. Either a [background task](#background-tasks) does the work, on the loop its thread already has, or the application opens a loop on a thread of its own, started from its lifecycle's `start` and joined from its `stop`. What the thread fetches reaches handlers as the concurrency rule above requires.
+- **Trust.** An `https` request is verified against the anchors its loop was opened with, for the host the URL names. A task thread's loop has the anchors in `task.Options.trust`. Without anchors the request fails with `CAUSE_TRUST` and never leaves the process.
+- **TLS sessions.** Every client in the process draws from one bounded table of sessions, hedge's certificate manager included. An exchange that finds it full fails with `CAUSE_CAPACITY`.
+- **Credentials.** `client.secret_header` writes a secret-typed credential into a header, and is the one place the client declassifies a secret (see [Secrets](#secrets)).
 
 ## Background tasks
 
@@ -324,7 +272,7 @@ var process: composition.Options = composition.default_options();
 process.tasks = ?tasks;
 ```
 
-**Where tasks run.** The supervisor starts one task thread before any hosted application starts, and joins it after the last one has stopped. The thread has an io runtime of its own, which an outbound loop waits on, so a task never runs on a worker or on the supervisor's thread, and a task that misbehaves cannot stall signals, reloads or ACME. Tasks are process-scoped: they are registered once, and a configuration reload never touches them. A process run with `supervisor.start`, `run` and `stop` runs its tasks. The facility is given only through `composition.Options.tasks`, and a process without one has no task thread.
+**Where tasks run.** The supervisor starts one task thread before any hosted application starts, and joins it after the last one has stopped. The thread has an io runtime of its own, which a mach-fetch loop waits on, so a task never runs on a worker or on the supervisor's thread, and a task that misbehaves cannot stall signals, reloads or ACME. Tasks are process-scoped: they are registered once, and a configuration reload never touches them. A process run with `supervisor.start`, `run` and `stop` runs its tasks. The facility is given only through `composition.Options.tasks`, and a process without one has no task thread.
 
 **Registering.** `task.register(tasks, spec, handle)` takes a `Spec` and returns an opaque `Handle`:
 
@@ -342,9 +290,9 @@ A facility holds at most `MAX_TASKS` tasks, and registration is refused with `ST
 
 **Snapshots.** A run publishes with `task.draft`, writing into the slot it returns, and `task.commit`, or with `task.publish` for bytes it already has. The committed slot becomes the task's current snapshot. `task.discard` gives an uncommitted draft back, and a run that ends with one open has it discarded. `task.read` never waits on a run: it returns a `Lease` on the current snapshot, or `STATUS_EMPTY` before the first publish. A lease is a reference on its slot until `task.release`, and a leased slot is never reused, so a handler reads a stable snapshot for as long as it holds the lease. A publish needs a slot that is neither current, leased nor drafting. When every slot is held, `draft` and `publish` return `STATUS_FULL` and the current snapshot stays in place, so a task whose refresh fails keeps serving its last good snapshot.
 
-**Secrets.** mach refuses to erase anything that reaches secret-typed data to `ptr`, so task state, which is erased, holds no secret. A `Resolver` writes the named secret into secret-typed (`^u8`) storage, and since its callback type mentions a secret it cannot be erased either. So the embedding program registers it with `task.register_secrets` into a bounded table (`MAX_RESOLVERS`), and the facility holds only the public `Secrets` handle that call returns, in `Options.secrets`. `task.borrow(run, name, use, use_ctx)` has the resolver fill secret scratch storage of at most `MAX_SECRET_BYTES`, hands it to `use` as `contracts.SecretBytes` for that call only, and clears it once `use` returns. Only a run in flight borrows. `task.unregister_secrets` is refused while a borrow is in flight. A secret an outbound request must carry, such as a bearer token, reaches public memory at exactly one place: `outbound.secret_header` declassifies it (`:>u8`) into header storage the task owns, marks the field sensitive, and the task clears that storage once the exchange is finished.
+**Secrets.** mach refuses to erase anything that reaches secret-typed data to `ptr`, so task state, which is erased, holds no secret. A `Resolver` writes the named secret into secret-typed (`^u8`) storage, and since its callback type mentions a secret it cannot be erased either. So the embedding program registers it with `task.register_secrets` into a bounded table (`MAX_RESOLVERS`), and the facility holds only the public `Secrets` handle that call returns, in `Options.secrets`. `task.borrow(run, name, use, use_ctx)` has the resolver fill secret scratch storage of at most `MAX_SECRET_BYTES`, hands it to `use` as `contracts.SecretBytes` for that call only, and clears it once `use` returns. Only a run in flight borrows. `task.unregister_secrets` is refused while a borrow is in flight. A secret an outbound request must carry, such as a bearer token, reaches public memory at exactly one place: `client.secret_header` declassifies it (`:>u8`) into header storage the task owns, marks the field sensitive, and the task clears that storage once the exchange is finished.
 
-**Outbound HTTPS.** `task.begin(run, exchange, request)` begins a request on the task thread's loop, verified against `Options.trust` (see [Outbound HTTPS](#outbound-https)). Its timeout is cut to the run's deadline, and the facility finishes the exchange when the run ends, however it ended, so a run that fails or is abandoned never holds a connection open. The step advances the exchange with `outbound.poll` and reads it with `outbound.response` as usual, and routes a host with `outbound.route(outbound.client(run.loop), ...)`. A run begins at most `MAX_RUN_EXCHANGES` at once. The exchange and its buffers are the task's.
+**Outbound HTTPS.** `task.begin(run, exchange, request)` begins a request on the task thread's mach-fetch loop, verified against `Options.trust` (see [Outbound HTTPS](#outbound-https)). It names itself `hedge` unless it carries a `user-agent`. Its timeout is cut to the run's deadline, and the facility finishes the exchange when the run ends, however it ended, so a run that fails or is abandoned never holds a connection open. The step advances the exchange with `client.poll` and reads it with `client.response` as usual, and routes a host with `client.route(client.client(run.loop), ...)`. A run begins at most `MAX_RUN_EXCHANGES` at once. The exchange and its buffers are the task's.
 
 **Drain and stop.** When shutdown begins, the supervisor drains the facility toward the same deadline as the workers and the hosted applications. Drain cancels every running task's scope, refuses further triggers and registrations, and drops queued runs. Running tasks keep being stepped until they end or the deadline passes, and a run still in flight at the deadline is **abandoned**: it is never stepped again, its exchanges are finished, its report says `OUTCOME_ABANDONED`, and it is counted in `StopReport.tasks_abandoned`. On every path to `supervisor.stop`, a normal shutdown or not, the drain settles before any hosted application stops, so no task run is in flight or begins once an application's `stop` has been called. A stop with no drain window, such as one after a start that failed because a worker, a hosted application or the task thread could not start, drains toward a deadline already passed, so a run still in flight is abandoned at once. The supervisor waits for the drain to settle for at most `server.timeouts.stop_ms`. Only a step that blocks the task thread can keep it from settling, and the facility then fails to stop, which counts as a cleanup failure. After the hosted applications have stopped, the facility is stopped, which needs every lease released, and the thread closes its loop within `server.timeouts.stop_ms`. A lease still held, or a loop that did not close in time, counts as a cleanup failure. `task.draining` says whether drain has begun.
 
@@ -383,7 +331,7 @@ if (secret.borrow(site, view.view("database", 8), connect, (?db)::ptr) != secret
 
 **Borrowing.** `borrow(source, name, use, use_ctx)` copies the secret into secret-typed scratch storage, hands it to `use` as `contracts.SecretBytes` for that call only, and clears the storage once `use` returns. `use` answers whether it could use the secret, and a `false` is `BORROW_REFUSED`. A name that is not 1 to `MAX_NAME_BYTES` printable characters without spaces is `BORROW_INVALID`, and so is every borrow before the process has started or after it has stopped. Any thread may borrow, a handler, a lifecycle step or a task, and a borrow never waits on anything but a short lock, since the secret was resolved before its generation was published.
 
-**Secret-typed end to end.** A secret lives in secret-welded memory from the time it is resolved to the time it is cleared, and hosted code sees it only as `^u8`. A `file` secret is read straight into that memory. `os` and `application` secrets come from a `Provider`, whose `provide(ctx, provider, key, output, capacity)` writes the secret the configuration names by `provider` and `key` into secret `output` and returns its length, or -1 for none. A provider mentions a secret in its callback type, so it cannot be erased to `ptr`: the embedding program registers it with `register_provider` into a bounded table (`MAX_PROVIDERS`), and hands hedge the public `Providers` handle in `composition.Options.providers`. `unregister_provider` is refused while hedge is resolving through it. A secret leaves secret-typed memory only where its consumer declassifies it (`:>`) into its own sink, as `outbound.secret_header` does for a request header, and the consumer clears that sink.
+**Secret-typed end to end.** A secret lives in secret-welded memory from the time it is resolved to the time it is cleared, and hosted code sees it only as `^u8`. A `file` secret is read straight into that memory. `os` and `application` secrets come from a `Provider`, whose `provide(ctx, provider, key, output, capacity)` writes the secret the configuration names by `provider` and `key` into secret `output` and returns its length, or -1 for none. A provider mentions a secret in its callback type, so it cannot be erased to `ptr`: the embedding program registers it with `register_provider` into a bounded table (`MAX_PROVIDERS`), and hands hedge the public `Providers` handle in `composition.Options.providers`. `unregister_provider` is refused while hedge is resolving through it. A secret leaves secret-typed memory only where its consumer declassifies it (`:>`) into its own sink, as `client.secret_header` does for a request header, and the consumer clears that sink.
 
 **Generations.** Every configuration generation resolves the secrets it grants before it is published, and a secret that cannot be resolved refuses the generation, at startup or at a reload. A borrow reads the generation the process has published. A reload resolves every grant again, beside the ones borrows read now, and the process switches to them when the reload is published, clearing the ones they replace. A secret rotated at its source therefore reaches hosted code with the next reload, and an application that keeps a copy of one, in a connection it opened with it for instance, renews it when its lifecycle or its own schedule says so.
 
@@ -447,6 +395,15 @@ Any thread may read. A read never waits on anything but a short lock, since a ge
 - **Versioning.** A change that breaks a contract item or rule is a new major version of the contract. A new item, or a new facility, is a minor version of it. The contract's version is stated at the top of this document.
 - **How a change is marked.** A pull request that changes the host contract updates this document in the same change. Its issue carries the SemVer label for the hedge release the change requires (`major` for a break from hedge 1.0, and until then `minor`, as hedge's 0.x releases take breaking changes), and the release's CHANGELOG entry names the host contract, as a **Breaking** entry when the contract's major version moves.
 - **What is not promised.** Every `pub` item this document does not list may change or disappear in any release. A binding that reaches one is on its own. If a binding needs something the contract lacks, the contract grows to include it, and the binding waits.
+
+## Moving from version 1
+
+| Version 1 | Version 2 |
+|---|---|
+| `hedge.outbound` | `fetch.client`, from mach-fetch |
+| `hedge.wake.Waker`, `Posted` | the same names in `std.io.wake` |
+| `wake.wake` and `wake.post`, which answer a `bool` | the same calls, which answer an `err` |
+| `clock.to_ns`, `clock.from_ns` | `time.instant_to_nsec`, `time.instant_from_nsec` from `std.chrono.time` |
 
 ## Writing a hedge binding
 
