@@ -9,7 +9,7 @@
 ### Changed
 
 - A response's head has the same limits over HTTP/1.1, HTTP/2 and HTTP/3, and takes more memory than most need only when it is long (#597). An HTTP/1.1 request holds 12 KiB less.
-- `connection_memory_bytes` must fund a request with the longest head allowed and a response with the longest one (#597). With the default limits that takes 523 KiB, and 956 KiB where a listener serves QUIC, which was 397 KiB and 885. A configuration below that no longer loads. A connection that may hold 2 MiB offers 9 HTTP/3 requests, which was 10.
+- **Breaking:** `connection_memory_bytes` must fund a request with the longest head allowed and a response with the longest one (#597). With the default limits that takes 523 KiB, and 956 KiB where a listener serves QUIC, which was 397 KiB and 885. A configuration below that no longer loads. A connection that may hold 2 MiB offers 9 HTTP/3 requests, which was 10.
 - `memory_bytes` is about 197 MiB by default and was about 228 (#597). It follows what a request takes, which is less.
 - A worker reads its memory counters where they are for each report, and no longer copies its whole pool's on every turn of its loop (#594).
 
