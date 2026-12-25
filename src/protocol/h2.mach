@@ -1,12 +1,8 @@
 # the HTTP/2 connection plane
 #
-# an HTTP/1 connection owns one exchange at a time; an HTTP/2 connection owns as
-# many as it advertises and can fund, and each one carries its own request arena,
-# response storage, cancellation scope, and dispatch call. that is the whole
-# difference, so this module mirrors the HTTP/1 plane stream for stream rather
-# than generalising it: the two engines have different framing, different
-# backpressure, and different close handshakes, and one shared abstraction over
-# them would have to lie about at least one.
+# an HTTP/2 connection owns as many requests as it advertises and can fund. this
+# module keeps what is the connection's: the engine, its events, which stream sends
+# next and how the connection closes. the driver carries each request.
 #
 # a session is claimed when a connection negotiates HTTP/2 and released with it:
 # it holds several hundred kilobytes of stream and compression storage, and a
@@ -14,52 +10,39 @@
 
 use hedge.budget;
 use hedge.clock;
-use hedge.dispatch;
 use hedge.dispatch.call;
 use hedge.dispatch.plan;
 use hedge_memory: hedge.memory;
 use hedge.protocol.declared;
-use hedge.protocol.expect;
+use hedge.protocol.driver;
 use hedge.protocol.pseudo;
 use table: hedge.protocol.requests;
-use hedge.service;
 use hedge.storage;
-use telemetry_trace: hedge.telemetry.trace;
 use http.core.body;
 use http.core.deadline;
 use http.core.exchange;
 use http.core.field;
 use http.core.message;
-use http.core.method;
 use http.core.section;
 use http.core.status;
-use http.core.target;
 use http.core.transport;
 use engine_h2: http.h2.connection;
 use http.h2.hpack;
-use http.router.router;
 use A: std.allocator;
 use std.allocator.page;
 use std.chrono.time;
-use io_wake:    std.io.wake;
-use std_memory: std.memory;
+use io_wake: std.io.wake;
 use std.memory.buffers;
 use std.sync.cancel;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
 
 fun operation_ok(outcome: cancel.Operation) bool {
     ret sel outcome.ok;
-}
-
-fun scope_active(scope: *cancel.Scope) bool {
-    val reason: cancel.Reason = cancel.reason(scope);
-    ret sel reason.active;
 }
 
 # no session held
@@ -81,12 +64,7 @@ pub val STREAM_PENDING_ENTRIES: usize = 32;
 pub val STAGE_BYTES: usize = 16384;
 # the most frames one write carries, which is a full batch of TLS records
 pub val BATCH_BYTES: usize = hedge_memory.TLS_BATCH_RECORDS * 16384;
-# the fields a response has room for here. more move to the call's memory
-pub val RESPONSE_FIELD_SLOTS:   usize = 32;
-pub val RESPONSE_TRAILER_SLOTS: usize = 8;
-pub val INFORMATIONAL_SLOTS:    usize = 4;
-pub val CAPTURE_SLOTS:          usize = 8;
-pub val MAX_STEPS:              usize = 64;
+pub val MAX_STEPS:   usize = 64;
 
 pub def State: u8;
 pub val IDLE:    State = 0;
@@ -107,65 +85,6 @@ pub val RELEASE_OK:      ReleaseStatus = 1;
 pub val RELEASE_PENDING: ReleaseStatus = 2;
 pub val RELEASE_FAILED:  ReleaseStatus = 3;
 
-# the request body reader pulls the bytes the engine has received for one stream
-# and reports pending when none have. a slow service's bytes wait in the engine
-# with their stream's window charged, so flow control still reaches the client
-rec Body {
-    session:          *Session;
-    slot:             *Slot;
-    reader:           body.Reader;
-    pending_output:   *u8;
-    pending_capacity: usize;
-    pending_token:    u64;
-    next_token:       u64;
-    expectation:      expect.Expectation;
-    # nobody will read the rest
-    discard: bool;
-}
-
-# one live stream's request. it is borrowed from the request lane when the
-# stream opens and goes back when it retires, and never moves in between
-rec Slot {
-    entry:      table.Entry[Slot];
-    chunk:      buffers.Chunk;
-    id:         u32;
-    generation: u64;
-    scope:      cancel.Scope;
-    scope_live: bool;
-    # the request deadline in monotonic nanoseconds, zero for none. the worker's
-    # wheel wakes the connection for it and pump_slot enforces it
-    deadline_ns:       u64;
-    body:              Body;
-    request:           message.Request;
-    response:          message.Response;
-    response_fields:   [RESPONSE_FIELD_SLOTS]field.Field;
-    response_trailers: [RESPONSE_TRAILER_SLOTS]field.Field;
-    informationals:    [INFORMATIONAL_SLOTS]message.Informational;
-    captures:          [CAPTURE_SLOTS]router.Capture;
-    memory:            call.Memory;
-    trace:             telemetry_trace.Context;
-    exchange:          exchange.Exchange;
-    active_call:       call.Call;
-    stage:             [STAGE_BYTES]u8;
-    stage_length:      usize;
-    stage_offset:      usize;
-    body_done:         bool;
-    inbound_complete:  bool;
-    headers_sent:      bool;
-    trailers_sent:     bool;
-    response_complete: bool;
-    service_pending:   bool;
-    exchange_live:     bool;
-    cancelling:        bool;
-    call_released:     bool;
-    stream_released:   bool;
-    close_disposition: bool;
-    bound:             bool;
-    # the response hedge answered in place of one it could not encode
-    response_replaced: bool;
-    charge:            budget.Charge;
-}
-
 # the connection deadlines the engine enforces, from the listener's timeouts
 pub rec Timeouts {
     header_ns:  u64;
@@ -180,9 +99,6 @@ pub rec Session {
     live:   bool;
     state:  State;
     engine: engine_h2.Engine;
-    # the connection's source and account, which outlive the engine
-    source:  buffers.Source;
-    account: *buffers.Account;
     # decodes a header block whose stream was refused its memory, so HPACK
     # stays in step with the peer
     refused_encoded:  [STREAM_ENCODED_BYTES]u8;
@@ -196,57 +112,15 @@ pub rec Session {
     outbound_entries: [TABLE_ENTRIES]hpack.Entry;
     outbound_storage: [TABLE_STORAGE_BYTES]u8;
     # the streams being served, by stream id. an idle connection holds none
-    streams:            table.Table[Slot];
-    plan:               *plan.Plan;
-    budgets:            *budget.Set;
-    limits:             message.Limits;
-    listener_name:      str;
-    vouched:            bool;
-    secure:             bool;
-    peer:               message.Endpoint;
-    local:              message.Endpoint;
-    request_timeout_ns: u64;
-    # the connection's waker. a stream's call wakes it naming the stream
-    waker:             io_wake.Waker;
-    chunks:            *storage.Chunks;
-    call_memory_bytes: usize;
-    engine_scope:      *cancel.Scope;
+    streams: table.Table[driver.Request];
+    # what every request is served with, and the connection's memory, which outlives
+    # the engine
+    host:              driver.Host;
     requests:          u64;
     last_event:        engine_h2.EventKind;
     last_step:         Step;
     engine_started:    bool;
     final_goaway_sent: bool;
-    release_failed:    bool;
-}
-
-fun reset_slot(slot: *Slot) {
-    slot.id                = 0;
-    slot.generation        = 0;
-    slot.scope_live        = false;
-    slot.stage_length      = 0;
-    slot.stage_offset      = 0;
-    slot.body_done         = false;
-    slot.inbound_complete  = false;
-    slot.headers_sent      = false;
-    slot.trailers_sent     = false;
-    slot.response_complete = false;
-    slot.service_pending   = false;
-    slot.exchange_live     = false;
-    slot.cancelling        = false;
-    slot.call_released     = false;
-    slot.stream_released   = false;
-    slot.close_disposition = false;
-    slot.bound             = false;
-    slot.response_replaced = false;
-    slot.charge            = budget.no_charge();
-}
-
-# a retired stream's record goes back to the request lane and is not touched
-# after this
-fun drop_slot(session: *Session, slot: *Slot) {
-    val chunk: buffers.Chunk = slot.chunk;
-    table.remove[Slot](?session.streams, ?slot.entry);
-    buffers.source_release(?session.source, session.account, chunk);
 }
 
 # the session's index in the table, or NO_SESSION when the table cannot grow. a
@@ -262,8 +136,7 @@ pub fun acquire(sessions: *storage.Table[Session]) usize {
     session.last_event        = engine_h2.EVENT_NONE;
     session.last_step         = STEP_IDLE;
     session.final_goaway_sent = false;
-    session.release_failed    = false;
-    table.reset[Slot](?session.streams);
+    table.reset[driver.Request](?session.streams);
     ret index;
 }
 
@@ -272,133 +145,6 @@ pub fun session_at(sessions: *storage.Table[Session], index: usize) *Session {
     val session: *Session = storage.table_at[Session](sessions, index);
     if (session == nil || !session.live) { ret nil; }
     ret session;
-}
-
-fun settle_slot_cancellation(slot: *Slot) exchange.FinishStatus {
-    if (!slot.exchange_live) { ret exchange.FINISH_OK; }
-    if (slot.exchange.state == exchange.COMPLETE_STATE
-        || slot.exchange.state == exchange.CANCELLED_STATE
-        || slot.exchange.state == exchange.TIMED_OUT_STATE
-        || slot.exchange.state == exchange.FAILED_STATE) {
-        slot.cancelling = true;
-        ret exchange.FINISH_OK;
-    }
-    if (!slot.cancelling) {
-        slot.cancelling = true;
-        if (!scope_active(?slot.scope)) {
-            ret exchange.settle_cancellation(?slot.exchange);
-        }
-        ret exchange.cancel_exchange(?slot.exchange);
-    }
-    ret exchange.settle_cancellation(?slot.exchange);
-}
-
-fun finalize_slot_call(session: *Session, slot: *Slot) bool {
-    if (!slot.exchange_live || slot.call_released) { ret true; }
-    # call release is one-shot. a finalizer failure is reported after the
-    # session has been torn down, but repeating it would only turn a completed
-    # cleanup into an unrecoverable retry loop.
-    var released: bool = false;
-    if (slot.exchange.state == exchange.COMPLETE_STATE
-        || slot.exchange.state == exchange.CANCELLED_STATE
-        || slot.exchange.state == exchange.TIMED_OUT_STATE
-        || slot.exchange.state == exchange.FAILED_STATE) {
-        released = call.release(?slot.active_call);
-    }
-    or             { released = call.abandon(?slot.active_call); }
-    if (!released) { session.release_failed = true; }
-    slot.call_released = true;
-    ret released;
-}
-
-fun release_slot_resources(session: *Session, slot: *Slot) bool {
-    # one-shot release failures are reported with the completed session. scope
-    # destruction is retryable and keeps the slot storage owned until it settles.
-    if (slot.charge.live && !budget.release(session.budgets, ?slot.charge)) {
-        session.release_failed = true;
-    }
-    if (slot.scope_live) {
-        if (!operation_ok(cancel.dnit(?slot.scope))) { ret false; }
-        slot.scope_live = false;
-    }
-    reset_slot(slot);
-    ret true;
-}
-
-def Retirement: u8;
-val RETIRED: Retirement = 1;
-# the record is gone, and its call reported a failure on the way
-val RETIRED_FAILED: Retirement = 2;
-# something still holds the record, so the stream retires on a later try
-val RETIRE_PENDING: Retirement = 3;
-
-# every retirement ends here, so this is the one point that gives a stream's
-# record back. unless it is pending, the slot pointer is dead after it
-fun finish_retirement(session: *Session, slot: *Slot,
-    release_stream: bool) Retirement {
-    # finalizer failure is permanent and already recorded on the session. it
-    # cannot become progress after a transport completion, so teardown proceeds.
-    val finalized: bool = finalize_slot_call(session, slot);
-    if (release_stream && !slot.stream_released) {
-        if (!engine_h2.release_stream(?session.engine, slot.id,
-            slot.generation, session.now)) { ret RETIRE_PENDING; }
-        slot.stream_released = true;
-    }
-    if (!release_slot_resources(session, slot)) { ret RETIRE_PENDING; }
-    drop_slot(session, slot);
-    if (!finalized) { ret RETIRED_FAILED; }
-    ret RETIRED;
-}
-
-fun detach_slot_exchange(session: *Session, slot: *Slot) bool {
-    if (!slot.bound || slot.stream_released) { ret true; }
-    if (engine_h2.abandon_exchange(?session.engine, slot.id,
-        slot.generation) != ?slot.exchange) { ret false; }
-    if (!engine_h2.release_stream(?session.engine, slot.id,
-        slot.generation, session.now)) { ret false; }
-    slot.stream_released = true;
-    ret true;
-}
-
-# whether the stream is fully retired, whatever its finalizer reported. false
-# means its teardown is waiting and must be tried again
-fun retire_slot(session: *Session, slot: *Slot) bool {
-    var cancellation: exchange.FinishStatus = exchange.FINISH_OK;
-    if (slot.exchange_live && slot.exchange.state != exchange.COMPLETE_STATE
-        && slot.exchange.state != exchange.CANCELLED_STATE
-        && slot.exchange.state != exchange.TIMED_OUT_STATE
-        && slot.exchange.state != exchange.FAILED_STATE) {
-        cancellation = settle_slot_cancellation(slot);
-        if (cancellation != exchange.FINISH_OK
-            && cancellation != exchange.FINISH_BODY_PENDING) {
-            session.release_failed = true;
-            slot.cancelling        = true;
-        }
-    }
-    if (slot.bound && !slot.stream_released) {
-        val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine,
-            slot.id);
-        if (stream != nil && stream.state != engine_h2.STREAM_CLOSED
-            && !engine_h2.cancel_stream(?session.engine, slot.id,
-            engine_h2.H2_CANCEL)) { ret false; }
-    }
-    if (cancellation == exchange.FINISH_BODY_PENDING
-        || (cancellation != exchange.FINISH_OK
-        && cancellation != exchange.FINISH_ALREADY_COMPLETE)) {
-        if (!detach_slot_exchange(session, slot))         { ret false; }
-        if (cancellation == exchange.FINISH_BODY_PENDING) { ret false; }
-    }
-    ret finish_retirement(session, slot, slot.bound) != RETIRE_PENDING;
-}
-
-fun retire_closed_stream(session: *Session, slot: *Slot) Step {
-    if (slot.exchange_live) {
-        val cancelled: exchange.FinishStatus = settle_slot_cancellation(slot);
-        if (cancelled == exchange.FINISH_BODY_PENDING) { ret STEP_BLOCKED; }
-        if (cancelled != exchange.FINISH_OK)           { ret STEP_ERROR; }
-    }
-    if (finish_retirement(session, slot, true) != RETIRED) { ret STEP_ERROR; }
-    ret STEP_PROGRESS;
 }
 
 # http 0.13 fails the connection on its own deadlines and closes a failed engine
@@ -421,16 +167,34 @@ fun close_nudged(engine: *engine_h2.Engine) bool {
         && !engine.close_pending && !engine.write_pending;
 }
 
+# gives back a request of a connection that is over, or as much of it as nothing holds
+# any more. the engine lets go of its stream even while a body still does
+fun abandon_request(session: *Session, request: *driver.Request) {
+    val settled: exchange.FinishStatus = driver.cancel_exchange(request);
+    if (!wire_reset(session, request, driver.RESET_CANCELLED)) { ret; }
+    if (settled != exchange.FINISH_OK) {
+        if (settled != exchange.FINISH_BODY_PENDING) { session.host.release_failed = true; }
+        if (!request.stream_released) {
+            engine_h2.abandon_exchange(?session.engine, request.id::u32, request.generation);
+            if (!wire_release(session, request)) { ret; }
+            request.stream_released = true;
+        }
+        if (settled == exchange.FINISH_BODY_PENDING) { ret; }
+    }
+    if (driver.release[Session](?WIRE, session, request) == driver.TURN_RETRIES) { ret; }
+    driver.give_back(?session.host, ?session.streams, request);
+}
+
 # the index returns to the table once the session has settled, whether or not a
 # one-shot release failed along the way. the record must not be touched after
 pub fun release_status(sessions: *storage.Table[Session], index: usize) ReleaseStatus {
     val session: *Session = session_at(sessions, index);
     if (session == nil) { ret RELEASE_FAILED; }
     session.now = clock.instant();
-    var entry: *table.Entry[Slot] = table.first[Slot](?session.streams);
+    var entry: *table.Entry[driver.Request] = table.first[driver.Request](?session.streams);
     for (entry != nil) {
-        val following: *table.Entry[Slot] = table.next[Slot](entry);
-        retire_slot(session, entry.record);
+        val following: *table.Entry[driver.Request] = table.next[driver.Request](entry);
+        abandon_request(session, entry.record);
         entry = following;
     }
     if (session.streams.count != 0) { ret RELEASE_PENDING; }
@@ -441,12 +205,10 @@ pub fun release_status(sessions: *storage.Table[Session], index: usize) ReleaseS
     session.engine_started = false;
     session.state          = CLOSED;
     session.live           = false;
-    val failed: bool = session.release_failed;
+    val failed: bool = session.host.release_failed;
     if (!storage.table_release[Session](sessions, index) || failed) { ret RELEASE_FAILED; }
     ret RELEASE_OK;
 }
-
-# --- configuration ---
 
 pub fun config_from(limits: message.Limits, max_streams: usize,
     timeouts: Timeouts) engine_h2.Config {
@@ -499,15 +261,14 @@ pub fun config_from(limits: message.Limits, max_streams: usize,
     ret configured;
 }
 
-# the request-lane bytes one HTTP/2 stream borrows on demand: this plane's slot
-# storage chunk plus the engine's own per-stream set, each charged at its pool
-# class. the engine measures its set through a pool-free measurement source, so
+# the request-lane bytes one HTTP/2 stream borrows on demand: its request's record
+# and stage plus the engine's own per-stream set, each charged at its pool class. the engine measures its set through a pool-free measurement source, so
 # hedge asks mach-http for the footprint rather than mirroring its chunk list. the
-# connection budget is sized from this so it moves whenever the slot storage or the
+# connection budget is sized from this so it moves whenever the record or the
 # engine's per-stream set changes.
 pub fun set_bytes() usize {
     var source: buffers.Source = hedge_memory.measurement_source();
-    ret hedge_memory.charged($size_of(Slot))
+    ret driver.request_bytes(STAGE_BYTES)
         + engine_h2.stream_footprint(?source,
         measured_config(message.limits_default().request_fields,
         message.limits_default().response_fields, INITIAL_STREAMS));
@@ -550,22 +311,26 @@ pub fun begin(session: *Session, channel: *transport.Transport, scope: *cancel.S
     if (session == nil || !session.live || channel == nil
         || scope == nil || active_plan == nil || chunks == nil
         || account == nil) { ret false; }
-    session.source             = source;
-    session.account            = account;
-    session.waker              = waker;
-    session.now                = now;
-    session.chunks             = chunks;
-    session.call_memory_bytes  = call_memory_bytes;
-    session.plan               = active_plan;
-    session.budgets            = budgets;
-    session.limits             = limits;
-    session.listener_name      = listener_name;
-    session.vouched            = vouched;
-    session.secure             = secure;
-    session.peer               = peer;
-    session.local              = local;
-    session.request_timeout_ns = request_timeout_ns;
-    session.engine_scope       = scope;
+    session.now  = now;
+    session.host = driver.Host{
+        plan:               active_plan,
+        budgets:            budgets,
+        limits:             limits,
+        listener_name:      listener_name,
+        vouched:            vouched,
+        secure:             secure,
+        peer:               peer,
+        local:              local,
+        request_timeout_ns: request_timeout_ns,
+        call_memory_bytes:  call_memory_bytes,
+        chunks:             chunks,
+        # the connection's. a stream's call wakes it naming the stream
+        waker:          waker,
+        scope:          scope,
+        source:         source,
+        account:        account,
+        release_failed: false,
+    };
     var refused: engine_h2.StreamMemory;
     refused.encoded          = ?session.refused_encoded[0];
     refused.encoded_capacity = STREAM_ENCODED_BYTES;
@@ -578,7 +343,7 @@ pub fun begin(session: *Session, channel: *transport.Transport, scope: *cancel.S
     val configured: engine_h2.Config = config_from(limits, max_streams, timeouts);
     session.engine.initialized = false;
     if (!engine_h2.init(?session.engine, engine_h2.SERVER, channel, scope,
-        ?session.source, session.account,
+        ?session.host.source, account,
         ?session.read_buffer[0], READ_BYTES,
         ?session.controls[0], CONTROL_SLOTS,
         ?session.inbound_entries[0], TABLE_ENTRIES,
@@ -595,538 +360,221 @@ pub fun begin(session: *Session, channel: *transport.Transport, scope: *cancel.S
     ret true;
 }
 
-# --- request body ---
-
-fun slot_for(session: *Session, id: u32) *Slot {
-    ret table.find[Slot](?session.streams, id);
+# the request's stream while this is still the use of it that brought the request
+fun stream_of(session: *Session, request: *driver.Request) *engine_h2.Stream {
+    val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine, request.id::u32);
+    if (stream == nil || stream.generation != request.generation) { ret nil; }
+    ret stream;
 }
 
-# borrow a new stream's record from the request lane, or nil when the lane
-# cannot fund it. a nil return is a refusal of the stream, so nothing waits for
-# the memory
-fun take_slot(session: *Session, id: u32) *Slot {
-    val got: buffers.Acquired = buffers.source_acquire(?session.source,
-        session.account, buffers.Request{bytes: $size_of(Slot),
-        align:  $align_of(Slot), lane: hedge_memory.LANE_REQUEST,
-        secret: false}, false);
-    if (!(sel got.status.ok)) { ret nil; }
-    val slot: *Slot = (got.chunk.data)::*Slot;
-    # a fresh chunk is uninitialized, and every embedded struct starts from zero
-    std_memory.raw_zero((slot)::ptr, $size_of(Slot));
-    reset_slot(slot);
-    slot.chunk = got.chunk;
-    slot.id    = id;
-    table.add[Slot](?session.streams, ?slot.entry, slot, id);
-    ret slot;
+# a head that finds the engine busy with another's waits for the engine to be free
+fun sent_of(offered: engine_h2.Offer) driver.Sent {
+    if (offered.status == engine_h2.OFFER_BLOCKED) { ret driver.SENT_QUEUED; }
+    if (offered.status == engine_h2.OFFER_ERROR)   { ret driver.SENT_FAILED; }
+    ret driver.SENT_TAKEN;
 }
 
-fun body_read(context: ptr, output: *u8, capacity: usize,
-    trailers: *field.Fields) body.Progress {
-    val state: *Body = context::*Body;
-    if (state == nil || state.session == nil) {
-        ret body.failed("request body has no owner", body.REUSE_FORBIDDEN);
-    }
-    val session: *Session = state.session;
-    val slot:    *Slot    = state.slot;
-    if (engine_h2.arrived_data(?session.engine, slot.id) != 0) {
-        # a zero-capacity read is the completion signalling that bytes are
-        # ready, not a consumption
-        if (capacity == 0) { ret body.data(0); }
-        val count: usize = engine_h2.read_data(?session.engine, slot.id, output, capacity);
-        if (count == 0) {
-            ret body.failed("request body consumption was refused",
-                body.REUSE_FORBIDDEN);
-        }
-        state.pending_output   = nil;
-        state.pending_capacity = 0;
-        ret body.data(count);
-    }
-    if (slot.inbound_complete) {
-        state.pending_output   = nil;
-        state.pending_capacity = 0;
-        ret body.complete(body.REUSE_ALLOWED);
-    }
-    state.expectation      = expect.wanted(state.expectation);
-    state.pending_output   = output;
-    state.pending_capacity = capacity;
-    state.next_token       = state.next_token + 1;
-    state.pending_token    = state.next_token;
-    ret body.pending(state.pending_token);
+fun wire_bind(session: *Session, request: *driver.Request) bool {
+    ret engine_h2.bind_exchange(?session.engine, request.id::u32, ?request.exchange);
 }
 
-fun body_finish(context: ptr, mode: body.Mode,
-    trailers: *field.Fields) body.Progress {
-    val state: *Body = context::*Body;
-    if (state == nil || state.session == nil) {
-        ret body.failed("request body has no owner", body.REUSE_FORBIDDEN);
-    }
-    if (mode == body.CANCEL)  { ret body.cancelled(body.REUSE_FORBIDDEN); }
-    if (mode == body.TIMEOUT) { ret body.timed_out(body.REUSE_FORBIDDEN); }
-    val session: *Session = state.session;
-    val slot:    *Slot    = state.slot;
-    # an unread request body still owes the peer its flow-control window, so it
-    # is consumed rather than abandoned
-    engine_h2.skip_data(?session.engine, slot.id);
-    state.discard = true;
-    if (mode == body.REJECT)   { ret body.rejected(body.REUSE_ALLOWED); }
-    if (slot.inbound_complete) { ret body.complete(body.REUSE_ALLOWED); }
-    state.next_token    = state.next_token + 1;
-    state.pending_token = state.next_token;
-    ret body.pending(state.pending_token);
+fun wire_lend(session: *Session, request: *driver.Request) driver.Loan {
+    val bytes: view.View = engine_h2.oldest_data(?session.engine, request.id::u32);
+    ret driver.Loan{bytes: bytes,
+        more: engine_h2.arrived_data(?session.engine, request.id::u32) > bytes.len};
 }
 
-# a completion resolves whichever operation was outstanding, and a finish must
-# resolve to a terminal status carrying no bytes. resolving one as the other is
-# what makes an unread request body hang instead of draining.
-fun body_complete(context: ptr, token: u64,
-    trailers: *field.Fields) body.Progress {
-    val state: *Body = context::*Body;
-    if (state == nil || state.session == nil
-        || token != state.pending_token) {
-        ret body.failed("unknown request body completion", body.REUSE_FORBIDDEN);
-    }
-    val kind: body.Operation = state.reader.pending_kind;
-    val mode: body.Mode      = state.reader.pending_mode;
-    state.pending_token = 0;
-    val session: *Session = state.session;
-    val slot:    *Slot    = state.slot;
-    if (kind == body.OP_FINISH) {
-        engine_h2.skip_data(?session.engine, slot.id);
-        if (!slot.inbound_complete) {
-            state.next_token    = state.next_token + 1;
-            state.pending_token = state.next_token;
-            ret body.pending(state.pending_token);
-        }
-        if (mode == body.REJECT) { ret body.rejected(body.REUSE_ALLOWED); }
-        ret body.complete(body.REUSE_ALLOWED);
-    }
-    if (slot.inbound_complete && engine_h2.arrived_data(?session.engine, slot.id) == 0) {
-        ret body.complete(body.REUSE_ALLOWED);
-    }
-    ret body_read(context, state.pending_output, state.pending_capacity,
-        trailers);
+fun wire_credit(session: *Session, request: *driver.Request, count: usize) bool {
+    ret engine_h2.consume_data(?session.engine, request.id::u32, count);
 }
 
-# the reader is done, however it ended, and whatever still comes is nobody's
-fun body_release(context: ptr) {
-    val state: *Body = context::*Body;
-    if (state != nil) { state.discard = true; }
-}
-
-# --- exchange construction ---
-
-fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
-    now: time.Instant) bool {
-    session.requests = session.requests + 1;
-    slot.deadline_ns = 0;
-    if (session.request_timeout_ns != 0) {
-        slot.deadline_ns = clock.after_ns(time.instant_to_nsec(now), session.request_timeout_ns);
-    }
-    if (slot.scope_live) { operation_ok(cancel.dnit(?slot.scope)); }
-    slot.scope_live = false;
-    # mach-http requires the exchange scope to carry the request's deadline. the
-    # wheel entry is what enforces it on a service that submits no io
-    if (!operation_ok(cancel.make_child(?slot.scope, session.engine_scope,
-        clock.deadline(slot.deadline_ns)))) { ret false; }
-    slot.scope_live = true;
-    val requested: pseudo.Head = pseudo.head_of(event.headers,
-        event.kind == engine_h2.EVENT_REQUEST_OVERSIZED, session.limits);
-    slot.body.session          = session;
-    slot.body.slot             = slot;
-    slot.body.pending_output   = nil;
-    slot.body.pending_capacity = 0;
-    slot.body.pending_token    = 0;
-    slot.body.next_token       = 0;
-    var length:       u64  = 0;
-    var length_known: bool = event.headers.has_content_length;
-    if (length_known) { length = event.headers.content_length; }
-    if (event.end_stream) {
-        length_known = true;
-        if (!event.headers.has_content_length) { length = 0; }
-    }
-    var framing: declared.Framing = declared.Framing.open{};
-    if (length_known) { framing = declared.Framing.bytes{length}; }
-    val taken: declared.Declared = declared.of_request(
-        requested.method.kind, framing, session.limits.request_body);
-    slot.body.reader = body.init_reader(
-        (?slot.body)::ptr,
-        body_read,
-        body_finish,
-        body_complete,
-        body_release,
-        body.OWNER_APPLICATION,
-        event.generation,
-        taken.known,
-        taken.length,
-        session.limits.request_body,
-        nil,
-        ?slot.scope,
-    );
-    if (!slot.body.reader.valid) { ret false; }
-    var fields: field.Fields = requested.fields;
-    slot.body.expectation = expect.of_request(message.version_h2(), ?fields,
-        !length_known || length != 0);
-    var metadata: message.Metadata;
-    metadata.version    = message.version_h2();
-    metadata.secure     = session.secure;
-    metadata.early_data = false;
-    metadata.peer       = session.peer;
-    metadata.local      = session.local;
-    # calendar time: telemetry and caching measure from it
-    metadata.received_at = clock.wall();
-    metadata.deadline    = clock.deadline(slot.deadline_ns);
-    # the engine binds an exchange only when its request index is the stream id
-    metadata.request_index = event.stream_id::u64;
-    if (!message.init_request(?slot.request, requested.method, requested.target, metadata,
-        fields, field.init(nil, 0, session.limits.request_trailers),
-        ?slot.body.reader, event.generation,
-        session.limits)) { ret false; }
-    if (!message.init_response(?slot.response, ?slot.response_fields[0],
-        RESPONSE_FIELD_SLOTS, ?slot.response_trailers[0], RESPONSE_TRAILER_SLOTS,
-        event.generation, session.limits)) { ret false; }
-    slot.exchange.valid = false;
-    if (!exchange.init(?slot.exchange, ?slot.request, ?slot.response,
-        ?slot.informationals[0], INFORMATIONAL_SLOTS, ?slot.scope,
-        event.generation, session.limits)) { ret false; }
-    if (!engine_h2.bind_exchange(?session.engine, event.stream_id, ?slot.exchange)) {
-        ret false;
-    }
-    slot.bound = true;
-    if (!exchange.begin(?slot.exchange)) { ret false; }
-    if (!call.make_memory(?slot.memory, session.chunks, session.call_memory_bytes)) {
-        ret false;
-    }
-    if (!telemetry_trace.make_root(?slot.trace, false)) { ret false; }
-    if (!call.bind(?slot.active_call, ?slot.exchange, ?slot.memory, ?slot.trace,
-        session.plan.generation, session.listener_name, session.vouched,
-        io_wake.for_call(session.waker, slot.id))) { ret false; }
-    if (requested.refusal != 0) { call.refuse(?slot.active_call, requested.refusal); }
-    or                          { call.refuse(?slot.active_call, taken.refusal); }
-    slot.exchange_live = true;
+# bytes nobody reads still owe the client its window. a stream that is gone owes none
+fun wire_unread(session: *Session, request: *driver.Request, mode: body.Mode) bool {
+    engine_h2.skip_data(?session.engine, request.id::u32);
     ret true;
 }
 
-# --- response emission ---
-
-fun has_body(slot: *Slot) bool {
-    ret slot.response.body_kind == message.BODY_READER;
+fun wire_close_after(session: *Session, request: *driver.Request) bool {
+    ret begin_graceful(session);
 }
 
-# a response that fails once it has started, or that cannot start at all, is
-# reset with INTERNAL_ERROR (RFC 9113 section 7). the reset is what tells the
-# client that what it received is incomplete. it fails this stream alone, and
-# only a stream the connection can no longer reset fails the connection
-fun reset_response(session: *Session, slot: *Slot) Step {
-    val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine, slot.id);
-    if (stream != nil && stream.state != engine_h2.STREAM_CLOSED
-        && !engine_h2.cancel_stream(?session.engine, slot.id,
-        engine_h2.H2_INTERNAL_ERROR)) { ret STEP_ERROR; }
-    ret retire_closed_stream(session, slot);
+fun wire_interim(session: *Session, request: *driver.Request, code: status.Status,
+    fields: *field.Fields) driver.Sent {
+    ret sent_of(engine_h2.send_response(?session.engine, request.id::u32, code, fields, false,
+        true));
 }
 
-# a head the engine refuses to encode (a field past the name buffer or the
-# item slots, a list past the peer's SETTINGS_MAX_HEADER_LIST_SIZE or the
-# encoder's bounds) belongs to this stream alone (#388). none of it has reached
-# the client, which is owed a status for its request, so hedge answers 502 in
-# its place as the gateway that could not relay what it received (RFC 9110
-# section 15.6.3). a replacement that cannot be sent either resets the stream
-fun refuse_response(session: *Session, slot: *Slot) Step {
-    if (slot.response_replaced
-        || !service.replace_committed(?slot.active_call, status.BAD_GATEWAY)) {
-        ret reset_response(session, slot);
+fun wire_head(session: *Session, request: *driver.Request, ends: bool) driver.Sent {
+    ret sent_of(engine_h2.send_response(?session.engine, request.id::u32,
+        request.response.status, ?request.sent_fields, ends, true));
+}
+
+fun wire_body(session: *Session, request: *driver.Request, data: *u8, length: usize) driver.Offer {
+    val offered: engine_h2.Offer = engine_h2.offer_data(?session.engine, request.id::u32, data,
+        length, false, session.now);
+    var sent: driver.Sent = driver.SENT_TAKEN;
+    if (offered.status == engine_h2.OFFER_BLOCKED) { sent = driver.SENT_BLOCKED; }
+    if (offered.status == engine_h2.OFFER_ERROR)   { sent = driver.SENT_FAILED; }
+    ret driver.Offer{sent: sent, count: offered.consumed};
+}
+
+fun wire_end(session: *Session, request: *driver.Request) driver.Sent {
+    val trailers: *field.Fields = ?request.response.trailers;
+    if (trailers.len != 0) {
+        ret sent_of(engine_h2.send_headers(?session.engine, request.id::u32, trailers.items,
+            trailers.len, true, true));
     }
-    slot.response_replaced = true;
-    ret begin_response(session, slot);
+    val offered: engine_h2.Offer = engine_h2.offer_data(?session.engine, request.id::u32, nil, 0,
+        true, session.now);
+    if (offered.status == engine_h2.OFFER_DONE)  { ret driver.SENT_TAKEN; }
+    if (offered.status == engine_h2.OFFER_ERROR) { ret driver.SENT_FAILED; }
+    ret driver.SENT_BLOCKED;
 }
 
-# `100 Continue` for a client that holds its body back, once the service waits for
-# that body
-fun send_go_ahead(session: *Session, slot: *Slot) Step {
-    if (slot.body.expectation != expect.OWED) { ret STEP_IDLE; }
-    var none:    field.Fields    = field.init(nil, 0, session.limits.informational_fields);
-    val offered: engine_h2.Offer = engine_h2.send_response(?session.engine, slot.id,
-        status.CONTINUE, ?none, false, true);
-    if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
-    if (offered.status == engine_h2.OFFER_ERROR)   { ret reset_response(session, slot); }
-    slot.body.expectation = expect.NONE;
+# the engine's scheduler chooses between the streams with something to send. it forgets
+# a stream once it took all that was offered, so one with more says so again
+fun wire_schedule(session: *Session, request: *driver.Request, more: bool) {
+    engine_h2.set_writable(?session.engine, request.id::u32, more, session.now);
+}
+
+# the client is told once the response has left, and that nothing went wrong
+# (rfc 9113 section 8.1)
+fun wire_stop(session: *Session, request: *driver.Request) bool {
+    val stream: *engine_h2.Stream = stream_of(session, request);
+    ret stream != nil && stream.state == engine_h2.STREAM_HALF_CLOSED_LOCAL
+        && engine_h2.stop_receiving(?session.engine, request.id::u32, engine_h2.H2_NO_ERROR);
+}
+
+fun wire_reset(session: *Session, request: *driver.Request, why: driver.Reset) bool {
+    var code: u32 = engine_h2.H2_INTERNAL_ERROR;
+    if (why == driver.RESET_CANCELLED) { code = engine_h2.H2_CANCEL; }
+    ret wire_closed(session, request)
+        || engine_h2.cancel_stream(?session.engine, request.id::u32, code);
+}
+
+fun wire_closed(session: *Session, request: *driver.Request) bool {
+    val stream: *engine_h2.Stream = stream_of(session, request);
+    ret stream == nil || stream.state == engine_h2.STREAM_CLOSED;
+}
+
+fun wire_release(session: *Session, request: *driver.Request) bool {
+    ret stream_of(session, request) == nil || engine_h2.release_stream(?session.engine,
+        request.id::u32, request.generation, session.now);
+}
+
+val WIRE: driver.Wire[Session] = driver.Wire[Session]{
+    stage_bytes: STAGE_BYTES,
+    stage_lane:  hedge_memory.LANE_REQUEST,
+    reuse:       body.REUSE_ALLOWED,
+    unresolved:  call.BODY_DRAIN,
+    bind:        wire_bind,
+    lend:        wire_lend,
+    credit:      wire_credit,
+    unread:      wire_unread,
+    close_after: wire_close_after,
+    interim:     wire_interim,
+    head:        wire_head,
+    body:        wire_body,
+    end:         wire_end,
+    schedule:    wire_schedule,
+    stop:        wire_stop,
+    reset:       wire_reset,
+    closed:      wire_closed,
+    release:     wire_release,
+};
+
+fun request_for(session: *Session, id: u32) *driver.Request {
+    ret table.find[driver.Request](?session.streams, id);
+}
+
+# the request may be able to move, so it has a turn on the next step
+fun ready(session: *Session, request: *driver.Request) {
+    if (request != nil) { table.ready[driver.Request](?session.streams, ?request.entry); }
+}
+
+# ends a stream whose request was never taken, and gives it back at once, since no
+# request will. its head is only given back once the stream has closed
+fun refuse_stream(session: *Session, event: engine_h2.Event, code: u32) Step {
+    if (!engine_h2.cancel_stream(?session.engine, event.stream_id, code)
+        || !engine_h2.release_event(?session.engine, event.stream_id, event.generation)
+        || !engine_h2.release_stream(?session.engine, event.stream_id, event.generation,
+        session.now)) { ret STEP_ERROR; }
     ret STEP_PROGRESS;
 }
 
-# a client still holding its body back when the response is ready learns the status
-# instead, unless the service reads the body while it responds
-fun settle_expectation(slot: *Slot) {
-    if (slot.body.expectation != expect.HELD) { ret; }
-    slot.body.expectation = expect.NONE;
-    if (call.disposition(?slot.active_call) == call.BODY_DELIVER) {
-        slot.body.expectation = expect.OWED;
-    }
-}
-
-fun begin_response(session: *Session, slot: *Slot) Step {
-    if (slot.headers_sent)        { ret STEP_IDLE; }
-    if (!slot.response.committed) { ret STEP_IDLE; }
-    settle_expectation(slot);
-    val told: Step = send_go_ahead(session, slot);
-    if (told != STEP_IDLE) { ret told; }
-    val final:   bool            = !has_body(slot) && slot.response.trailers.len == 0;
-    val offered: engine_h2.Offer = engine_h2.send_response(?session.engine, slot.id,
-        slot.response.status, ?slot.response.fields, final, true);
-    if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
-    if (offered.status == engine_h2.OFFER_ERROR)   { ret refuse_response(session, slot); }
-    slot.headers_sent = true;
-    if (final) { slot.response_complete = true; }
-    or         { engine_h2.set_writable(?session.engine, slot.id, true, session.now); }
-    ret STEP_PROGRESS;
-}
-
-fun send_trailers(session: *Session, slot: *Slot) Step {
-    if (slot.trailers_sent || slot.response.trailers.len == 0) { ret STEP_IDLE; }
-    val offered: engine_h2.Offer = engine_h2.send_headers(?session.engine, slot.id,
-        slot.response.trailers.items, slot.response.trailers.len, true, true);
-    if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
-    if (offered.status == engine_h2.OFFER_ERROR)   { ret reset_response(session, slot); }
-    slot.trailers_sent     = true;
-    slot.response_complete = true;
-    engine_h2.set_writable(?session.engine, slot.id, false, session.now);
-    ret STEP_PROGRESS;
-}
-
-fun response_body_progress(reader: *body.Reader, output: *u8,
-    capacity: usize) body.Progress {
-    if (reader.pending_kind == body.OP_NONE) {
-        ret body.read(reader, output, capacity);
-    }
-    if (reader.pending_kind == body.OP_READ) {
-        ret body.complete_reader(reader, reader.pending_token);
-    }
-    ret body.failed("response body has a conflicting pending operation",
-        body.REUSE_FORBIDDEN);
-}
-
-# pull from the response body into the staging buffer and offer it to the
-# engine, for the stream its scheduler chose. the engine consumes only what its
-# windows admit, so the unconsumed remainder is offered again before the body is
-# read further.
-fun advance_response(session: *Session, slot: *Slot) Step {
-    if (slot.stage_offset >= slot.stage_length) {
-        slot.stage_offset = 0;
-        slot.stage_length = 0;
-        if (!slot.body_done) {
-            if (has_body(slot)) {
-                val reader:   *body.Reader  = slot.response.body_reader;
-                val progress: body.Progress = response_body_progress(reader,
-                    ?slot.stage[0], STAGE_BYTES);
-                if (progress.status == body.DATA) {
-                    slot.stage_length = progress.count;
-                    call.record_body(?slot.active_call, ?slot.stage[0],
-                        progress.count);
-                }
-                or (progress.status == body.PENDING) {
-                    # the body's wake brings the stream back. until then it has
-                    # nothing to offer, so the scheduler must not name it
-                    engine_h2.set_writable(?session.engine, slot.id, false, session.now);
-                    ret STEP_BLOCKED;
-                }
-                or (progress.status == body.COMPLETE) { slot.body_done = true; }
-                or                                    { ret reset_response(session, slot); }
-            }
-            or {
-                slot.body_done = true;
-            }
-        }
-    }
-    var payload: *u8   = nil;
-    var length:  usize = 0;
-    if (slot.stage_offset < slot.stage_length) {
-        payload = ?slot.stage[slot.stage_offset];
-        length  = slot.stage_length - slot.stage_offset;
-    }
-    val final: bool = slot.body_done && length == 0
-        && slot.response.trailers.len == 0;
-    if (length == 0 && !final) {
-        # nothing left to frame, and trailers close the stream instead
-        if (slot.body_done) { ret send_trailers(session, slot); }
-        ret STEP_BLOCKED;
-    }
-    val offered: engine_h2.Offer = engine_h2.offer_data(?session.engine, slot.id,
-        payload, length, final, session.now);
-    if (offered.status == engine_h2.OFFER_ERROR)   { ret reset_response(session, slot); }
-    if (offered.status == engine_h2.OFFER_BLOCKED) { ret STEP_BLOCKED; }
-    slot.stage_offset = slot.stage_offset + offered.consumed;
-    if (final && offered.status == engine_h2.OFFER_DONE) { slot.response_complete = true; }
-    # the engine clears a stream's writable flag once it has taken everything
-    # offered, so a response with more to send has to say so again
-    engine_h2.set_writable(?session.engine, slot.id, !slot.response_complete, session.now);
-    if (offered.consumed == 0 && offered.produced == 0 && !final) {
-        ret STEP_BLOCKED;
-    }
-    ret STEP_PROGRESS;
-}
-
-fun begin_close_disposition(session: *Session, slot: *Slot) bool {
-    if (slot.close_disposition) { ret true; }
-    slot.close_disposition = true;
-    if (session.state == ACTIVE) {
-        session.state             = CLOSING;
-        session.final_goaway_sent = false;
-        if (!engine_h2.begin_graceful(?session.engine)) { ret false; }
-    }
-    ret session.state == CLOSING;
-}
-
-fun settle_request_body(session: *Session, slot: *Slot) body.Progress {
-    val reader: *body.Reader = slot.request.body;
-    if (body.reader_terminal_state(reader)) { ret body.reader_result(reader); }
-    val chosen: call.Disposition = call.disposition(?slot.active_call);
-    if (chosen == call.BODY_DELIVER) {
-        if (reader.pending_kind != body.OP_NONE) {
-            ret body.pending(reader.pending_token);
-        }
-        ret body.failed("delivered request body was left unresolved",
-            body.REUSE_FORBIDDEN);
-    }
-    if (chosen == call.BODY_DRAIN) {
-        if (reader.pending_kind != body.OP_NONE) {
-            ret body.pending(reader.pending_token);
-        }
-        ret body.drain(reader);
-    }
-    if (chosen == call.BODY_REJECT) {
-        if (reader.pending_kind != body.OP_NONE) {
-            ret body.pending(reader.pending_token);
-        }
-        ret body.reject(reader);
-    }
-    if (chosen == call.BODY_CLOSE) {
-        if (!begin_close_disposition(session, slot)) {
-            ret body.failed("request close disposition could not start",
-                body.REUSE_FORBIDDEN);
-        }
-        ret body.cancel_reader(reader);
-    }
-    ret body.failed("request body disposition is unresolved",
-        body.REUSE_FORBIDDEN);
-}
-
-# the response has left and the client still sends a body nobody reads: it is
-# told to stop, and that nothing went wrong (rfc 9113 section 8.1)
-fun stop_unread(session: *Session, slot: *Slot) Step {
-    val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine, slot.id);
-    if (stream == nil || slot.inbound_complete || !slot.body.discard
-        || stream.state != engine_h2.STREAM_HALF_CLOSED_LOCAL
-        || !engine_h2.stop_receiving(?session.engine, slot.id,
-        engine_h2.H2_NO_ERROR)) { ret STEP_BLOCKED; }
-    slot.inbound_complete = true;
-    if (slot.body.pending_token != 0) {
-        body.complete_reader(slot.request.body, slot.body.pending_token);
-    }
-    ret STEP_PROGRESS;
-}
-
-fun settle_exchange(session: *Session, slot: *Slot) Step {
-    if (!slot.exchange_live) { ret STEP_IDLE; }
-    if (slot.cancelling)     { ret retire_closed_stream(session, slot); }
-    val request: body.Progress = settle_request_body(session, slot);
-    if (request.status == body.PENDING)                 { ret stop_unread(session, slot); }
-    if (!body.reader_terminal_state(slot.request.body)) { ret STEP_ERROR; }
-    if (slot.exchange.state == exchange.RESPONDING) {
-        val finished: exchange.FinishStatus = exchange.finish(?slot.exchange);
-        if (finished == exchange.FINISH_BODY_PENDING) { ret STEP_BLOCKED; }
-        if (finished != exchange.FINISH_OK)           { ret STEP_ERROR; }
-    }
-    if (slot.close_disposition) {
-        val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine,
-            slot.id);
-        if (stream != nil && stream.state != engine_h2.STREAM_CLOSED
-            && !engine_h2.cancel_stream(?session.engine, slot.id,
-            engine_h2.H2_CANCEL)) { ret STEP_ERROR; }
-    }
-    val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine,
-        slot.id);
-    if (stream == nil || stream.generation != slot.generation) { ret STEP_ERROR; }
-    if (stream.state != engine_h2.STREAM_CLOSED)               { ret stop_unread(session, slot); }
-    if (finish_retirement(session, slot, true) != RETIRED)     { ret STEP_ERROR; }
-    ret STEP_PROGRESS;
-}
-
-fun fail_exchange(session: *Session, slot: *Slot, code: status.Status) Step {
-    if (slot.response.committed)                             { ret STEP_ERROR; }
-    if (!call.reset_response_for_failure(?slot.active_call)) { ret STEP_ERROR; }
-    if (message.set_status(?slot.response, code) != message.RESPONSE_OK) {
-        ret STEP_ERROR;
-    }
-    if (call.disposition(?slot.active_call) == call.BODY_UNRESOLVED
-        && !call.resolve_body(?slot.active_call, call.BODY_DRAIN)) { ret STEP_ERROR; }
-    if (service.commit(?slot.active_call) != message.RESPONSE_OK) {
-        ret STEP_ERROR;
-    }
-    ret begin_response(session, slot);
-}
-
-fun start_exchange(session: *Session, slot: *Slot) Step {
-    val served: dispatch.Result = dispatch.serve(session.plan, ?slot.active_call,
-        ?slot.captures[0], CAPTURE_SLOTS, session.budgets, ?slot.charge,
-        clock.instant());
-    if (served.outcome == dispatch.FAILED) {
-        ret fail_exchange(session, slot, status.INTERNAL_SERVER_ERROR);
-    }
-    if (served.outcome == dispatch.PENDING) {
-        slot.service_pending = true;
-        ret STEP_PROGRESS;
-    }
-    drain_unread(slot);
-    ret begin_response(session, slot);
-}
-
-fun resume_exchange(session: *Session, slot: *Slot) Step {
-    val served: dispatch.Result = dispatch.resume(session.plan, ?slot.active_call,
-        session.budgets, ?slot.charge, clock.instant());
-    if (served.outcome == dispatch.PENDING) { ret STEP_BLOCKED; }
-    slot.service_pending = false;
-    if (served.outcome == dispatch.FAILED) {
-        ret fail_exchange(session, slot, status.BAD_GATEWAY);
-    }
-    drain_unread(slot);
-    ret begin_response(session, slot);
-}
-
-# --- events ---
-
-fun open_stream(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
+fun open_request(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
     if (session.state != ACTIVE) {
-        if (!engine_h2.cancel_stream(?session.engine, event.stream_id,
-            engine_h2.H2_REFUSED_STREAM)
-            || !engine_h2.release_event(?session.engine, event.stream_id,
-            event.generation)
-            || !engine_h2.release_stream(?session.engine, event.stream_id,
-            event.generation, session.now)) { ret STEP_ERROR; }
-        ret STEP_PROGRESS;
+        ret refuse_stream(session, event, engine_h2.H2_REFUSED_STREAM);
     }
-    val slot: *Slot = take_slot(session, event.stream_id);
-    if (slot == nil) {
-        # the memory lane counts the refusal, and the peer may send it again
+    val request: *driver.Request = driver.borrow[Session](?WIRE, ?session.host, ?session.streams,
+        event.stream_id::u64, event.stream_id);
+    # the memory lane counts the refusal, and the peer may send the request again
+    if (request == nil) { ret refuse_stream(session, event, engine_h2.H2_REFUSED_STREAM); }
 
+    session.requests = session.requests + 1;
+    val asked: pseudo.Head = pseudo.head_of(event.headers,
+        event.kind == engine_h2.EVENT_REQUEST_OVERSIZED, session.host.limits);
+    var head: driver.Head = driver.Head{
+        number:     event.stream_id,
+        generation: event.generation,
+        index:      event.stream_id::u64,
+        version:    message.version_h2(),
+        method:     asked.method,
+        target:     asked.target,
+        fields:     asked.fields,
+        framing:    declared.of_head(event.headers.has_content_length,
+            event.headers.content_length, event.end_stream),
+        ended:   event.end_stream,
+        refusal: asked.refusal,
+    };
+    val opened: bool = driver.open[Session](?WIRE, session, request, ?session.host, ?head, now);
+    if (!opened) {
         if (!engine_h2.cancel_stream(?session.engine, event.stream_id,
-            engine_h2.H2_REFUSED_STREAM)
-            || !engine_h2.release_event(?session.engine, event.stream_id, event.generation)
-            || !engine_h2.release_stream(?session.engine, event.stream_id,
-            event.generation, session.now)) { ret STEP_ERROR; }
+            engine_h2.H2_INTERNAL_ERROR)) { ret STEP_ERROR; }
+        driver.lose(request);
+    }
+    if (!engine_h2.release_event(?session.engine, event.stream_id, event.generation)) {
+        ret STEP_ERROR;
+    }
+    ret STEP_PROGRESS;
+}
+
+# the engine holds the bytes until a turn reads them
+fun apply_data(session: *Session, event: engine_h2.Event) Step {
+    val request: *driver.Request = request_for(session, event.stream_id);
+    ready(session, request);
+    if (request == nil || !driver.wants(request)) {
+        engine_h2.skip_data(?session.engine, event.stream_id);
+    }
+    if (request != nil) {
+        driver.arrived(request);
+        if (event.end_stream) { driver.ended(request); }
+    }
+    ret STEP_PROGRESS;
+}
+
+# the end of a request's body, with its trailers when it has any. their fields stay
+# where they are until the stream is released
+fun apply_end(session: *Session, event: engine_h2.Event) Step {
+    val request: *driver.Request = request_for(session, event.stream_id);
+    ready(session, request);
+    var taken: bool = true;
+    if (request != nil && event.kind == engine_h2.EVENT_TRAILERS) {
+        val first: usize = event.headers.regular_offset;
+        taken = driver.take_trailers(request, ?event.headers.fields[first],
+            event.headers.count - first);
+    }
+    if (!engine_h2.release_event(?session.engine, event.stream_id, event.generation)
+        && event.kind == engine_h2.EVENT_TRAILERS) { ret STEP_ERROR; }
+    if (request == nil) { ret STEP_PROGRESS; }
+    if (taken) {
+        driver.ended(request);
         ret STEP_PROGRESS;
     }
-    slot.generation       = event.generation;
-    slot.inbound_complete = event.end_stream;
-    if (!make_exchange(session, slot, event, now)) {
-        # a head no exchange was bound to is only given back once its stream closed
-        if (!engine_h2.cancel_stream(?session.engine, event.stream_id,
-            engine_h2.H2_INTERNAL_ERROR)
-            || !engine_h2.release_event(?session.engine, event.stream_id,
-            event.generation)) { ret STEP_ERROR; }
-        val retired: Step = retire_closed_stream(session, slot);
-        if (retired != STEP_PROGRESS) { ret STEP_ERROR; }
-        ret STEP_PROGRESS;
-    }
-    engine_h2.release_event(?session.engine, event.stream_id, event.generation);
-    ret start_exchange(session, slot);
+    driver.lose(request);
+    if (!wire_closed(session, request) && !engine_h2.cancel_stream(?session.engine,
+        event.stream_id, engine_h2.H2_PROTOCOL_ERROR)) { ret STEP_ERROR; }
+    ret STEP_PROGRESS;
 }
 
 fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
@@ -1154,47 +602,17 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
     }
     if (event.kind == engine_h2.EVENT_REQUEST_HEADERS
         || event.kind == engine_h2.EVENT_REQUEST_OVERSIZED) {
-        ret open_stream(session, event, now);
+        ret open_request(session, event, now);
     }
-    if (event.kind == engine_h2.EVENT_DATA) {
-        val slot: *Slot = slot_for(session, event.stream_id);
-        if (slot != nil) {
-            table.ready[Slot](?session.streams, ?slot.entry);
-            slot.body.expectation = expect.NONE;
-            if (event.end_stream) { slot.inbound_complete = true; }
-        }
-        # bytes nobody will read still owe the peer its flow-control window. a
-        # rejected body, a settled exchange and a stream we no longer hold all
-        # reach this
-        if (slot == nil || !slot.exchange_live
-            || body.reader_terminal_state(slot.request.body)) {
-            engine_h2.skip_data(?session.engine, event.stream_id);
-            ret STEP_PROGRESS;
-        }
-        complete_outstanding_body(slot);
-        ret STEP_PROGRESS;
-    }
+    if (event.kind == engine_h2.EVENT_DATA) { ret apply_data(session, event); }
     if (event.kind == engine_h2.EVENT_STREAM_END
-        || event.kind == engine_h2.EVENT_TRAILERS) {
-        val slot: *Slot = slot_for(session, event.stream_id);
-        if (slot != nil) {
-            table.ready[Slot](?session.streams, ?slot.entry);
-            slot.body.expectation = expect.NONE;
-            slot.inbound_complete = true;
-            if (slot.exchange_live) { complete_outstanding_body(slot); }
-        }
-        return_event(session, event);
-        ret STEP_PROGRESS;
-    }
+        || event.kind == engine_h2.EVENT_TRAILERS) { ret apply_end(session, event); }
     if (event.kind == engine_h2.EVENT_STREAM_RESET
         || event.kind == engine_h2.EVENT_STREAM_ERROR) {
-        val slot: *Slot = slot_for(session, event.stream_id);
-        if (slot != nil) {
-            val retired: Step = retire_closed_stream(session, slot);
-            if (retired == STEP_ERROR) {
-                session.state = FAILED;
-                ret STEP_ERROR;
-            }
+        val request: *driver.Request = request_for(session, event.stream_id);
+        if (request != nil) {
+            driver.lose(request);
+            ready(session, request);
             ret STEP_PROGRESS;
         }
         # a stream this plane never took, such as one refused over the stream
@@ -1207,35 +625,8 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         }
         ret STEP_PROGRESS;
     }
-    if (event.kind == engine_h2.EVENT_GOAWAY) {
-        session.state = CLOSING;
-        ret STEP_PROGRESS;
-    }
+    if (event.kind == engine_h2.EVENT_GOAWAY) { session.state = CLOSING; }
     ret STEP_PROGRESS;
-}
-
-# a body the service left to be drained is drained as it comes. the engine reads
-# nothing while it holds a frame, so waiting for the response to end would keep
-# back the window updates that response needs
-fun drain_unread(slot: *Slot) {
-    if (call.disposition(?slot.active_call) == call.BODY_DRAIN
-        && !body.reader_terminal_state(slot.request.body)
-        && slot.request.body.pending_kind == body.OP_NONE) {
-        body.drain(slot.request.body);
-    }
-}
-
-# a pending service completes its own suspended operation when it is resumed,
-# so the host only completes what was left outstanding after the service returned
-fun complete_outstanding_body(slot: *Slot) {
-    if (slot.service_pending) {
-        call.stir(?slot.active_call, call.WAIT_BODY);
-        ret;
-    }
-    if (slot.body.pending_token != 0) {
-        body.complete_reader(slot.request.body, slot.body.pending_token);
-    }
-    drain_unread(slot);
 }
 
 # a wake named the call of stream `id`: the stream has its turn on the next
@@ -1243,140 +634,61 @@ fun complete_outstanding_body(slot: *Slot) {
 # stream that has gone is not found, whoever holds its memory now
 pub fun stir(session: *Session, id: u32) {
     if (session == nil || !session.live) { ret; }
-    val slot: *Slot = slot_for(session, id);
-    if (slot == nil || !slot.exchange_live) { ret; }
-    if (slot.service_pending)               { call.stir(?slot.active_call, call.WAIT_WAKE); }
-    table.ready[Slot](?session.streams, ?slot.entry);
-}
-
-fun return_event(session: *Session, event: engine_h2.Event) {
-    if (event.stream_id == engine_h2.NO_STREAM) { ret; }
-    engine_h2.release_event(?session.engine, event.stream_id,
-        event.generation);
-}
-
-fun pump_slot(session: *Session, slot: *Slot, now: time.Instant) Step {
-    if (!slot.exchange_live) { ret STEP_IDLE; }
-    # a handler that never completes submits no io under the stream scope, so
-    # its request deadline is enforced here or not at all
-    cancel.expire(?slot.scope, now);
-    if (!slot.cancelling && !scope_active(?slot.scope)) {
-        val stream: *engine_h2.Stream = engine_h2.stream_for(?session.engine,
-            slot.id);
-        if (stream != nil && stream.state != engine_h2.STREAM_CLOSED
-            && !engine_h2.cancel_stream(?session.engine, slot.id,
-            engine_h2.H2_CANCEL)) { ret STEP_ERROR; }
-        ret retire_closed_stream(session, slot);
-    }
-    if (slot.cancelling) {
-        ret retire_closed_stream(session, slot);
-    }
-    # a parked service is entered again only once what it waits on has moved
-    if (slot.service_pending) {
-        val told: Step = send_go_ahead(session, slot);
-        if (told != STEP_IDLE && told != STEP_BLOCKED)               { ret told; }
-        if (!call.due(?slot.active_call, time.instant_to_nsec(now))) { ret STEP_BLOCKED; }
-        val resumed: Step = resume_exchange(session, slot);
-        if (resumed != STEP_BLOCKED) { ret resumed; }
-        # a read this turn started may owe the client its go-ahead
-        if (told == STEP_IDLE && slot.body.expectation == expect.OWED) { ret STEP_PROGRESS; }
-        ret STEP_BLOCKED;
-    }
-    if (!slot.headers_sent) {
-        val started: Step = begin_response(session, slot);
-        if (started != STEP_IDLE) { ret started; }
-        ret STEP_BLOCKED;
-    }
-    if (!slot.response_complete) {
-        # the engine's scheduler says when this stream sends
-        engine_h2.set_writable(?session.engine, slot.id, true, session.now);
-        ret STEP_BLOCKED;
-    }
-    ret settle_exchange(session, slot);
-}
-
-# one ready stream's turn, and where the stream waits after it. a stream that
-# moved has another turn. one that could not give the engine its head waits for
-# the engine to take one, which it does one stream at a time. any other is
-# readied by what it waits on
-fun take_turn(session: *Session, slot: *Slot, now: time.Instant) Step {
-    val id:      u32  = slot.id;
-    val stepped: Step = pump_slot(session, slot, now);
-    if (stepped == STEP_ERROR)        { ret STEP_ERROR; }
-    if (slot_for(session, id) == nil) { ret stepped; }
-    table.set_due[Slot](?session.streams, ?slot.entry, due_of(slot));
-    if (stepped == STEP_PROGRESS) { table.ready[Slot](?session.streams, ?slot.entry); }
-    or (slot.exchange_live && !slot.cancelling && !slot.headers_sent
-        && (slot.body.expectation == expect.OWED
-        || (!slot.service_pending && slot.response.committed))) {
-        table.park[Slot](?session.streams, ?slot.entry);
-    }
-    ret stepped;
-}
-
-# when the stream must have a turn for a deadline alone, zero for never: its
-# request's, or a parked service's
-fun due_of(slot: *Slot) u64 {
-    if (!slot.exchange_live || slot.cancelling) { ret 0; }
-    var due:    u64 = slot.deadline_ns;
-    var waited: u64 = 0;
-    if (slot.service_pending && call.wait_deadline(?slot.active_call, ?waited)
-        && (due == 0 || waited < due)) { due = waited; }
-    ret due;
+    val request: *driver.Request = request_for(session, id);
+    if (request == nil) { ret; }
+    driver.stir(request);
+    ready(session, request);
 }
 
 # frames a piece of the response the engine's scheduler chose. a chosen response
 # with nothing to send yet leaves the schedule, and the next one is asked for
-fun send_next(session: *Session) Step {
+# ---
+# ret: MOVED when one sent, WAITS when none can, FAILED when the connection cannot go on
+fun send_next(session: *Session) driver.Turn {
     var last: u32 = engine_h2.NO_STREAM;
     for (true) {
         val id: u32 = engine_h2.writable_stream(?session.engine);
-        if (id == engine_h2.NO_STREAM || id == last) { ret STEP_BLOCKED; }
+        if (id == engine_h2.NO_STREAM || id == last) { ret driver.TURN_WAITS; }
         last = id;
-        val slot: *Slot = slot_for(session, id);
-        if (slot == nil || !slot.headers_sent || slot.response_complete) {
+        val request: *driver.Request = request_for(session, id);
+        if (request == nil) {
             engine_h2.set_writable(?session.engine, id, false, session.now);
             cnt;
         }
-        val stepped: Step = advance_response(session, slot);
-        if (stepped != STEP_ERROR && slot_for(session, id) != nil && slot.response_complete) {
-            table.ready[Slot](?session.streams, ?slot.entry);
+        val stepped: driver.Turn = driver.send[Session](?WIRE, session, request);
+        if (stepped == driver.TURN_FAILED) { ret stepped; }
+        if (stepped == driver.TURN_GONE) {
+            driver.give_back(?session.host, ?session.streams, request);
+            ret driver.TURN_MOVED;
         }
-        if (stepped != STEP_BLOCKED) { ret stepped; }
+        if (driver.answered(request))     { ready(session, request); }
+        if (stepped == driver.TURN_MOVED) { ret stepped; }
     }
-    ret STEP_BLOCKED;
+    ret driver.TURN_WAITS;
 }
 
-fun pump_streams(session: *Session, now: time.Instant) Step {
+# gives the streams that can move their turns, and fills the write buffer
+fun pump_streams(session: *Session, now: time.Instant) driver.Turn {
     var moved: u32 = engine_h2.moved_stream(?session.engine);
     for (moved != engine_h2.NO_STREAM) {
-        val slot: *Slot = slot_for(session, moved);
-        if (slot != nil) { table.ready[Slot](?session.streams, ?slot.entry); }
+        ready(session, request_for(session, moved));
         moved = engine_h2.moved_stream(?session.engine);
     }
-    table.expire[Slot](?session.streams, time.instant_to_nsec(now));
-    if (!session.engine.header_output_active) { table.unpark[Slot](?session.streams); }
-    var progressed: bool  = false;
-    var turns:      usize = session.streams.waiting;
-    for (turns != 0) {
-        val slot: *Slot = table.take_ready[Slot](?session.streams);
-        if (slot == nil) { brk; }
-        val stepped: Step = take_turn(session, slot, now);
-        if (stepped == STEP_ERROR)    { ret STEP_ERROR; }
-        if (stepped == STEP_PROGRESS) { progressed = true; }
-        turns = turns - 1;
-    }
+    if (!session.engine.header_output_active) { table.unpark[driver.Request](?session.streams); }
+    val pumped: driver.Turn = driver.pump[Session](?WIRE, session, ?session.host,
+        ?session.streams, now);
+    if (pumped == driver.TURN_FAILED) { ret pumped; }
+
     # streams take turns filling the write buffer, which one write then carries
     var offers: usize = 0;
     for (offers < MAX_STEPS) {
-        val sent: Step = send_next(session);
-        if (sent == STEP_ERROR)    { ret STEP_ERROR; }
-        if (sent != STEP_PROGRESS) { brk; }
-        progressed = true;
-        offers     = offers + 1;
+        val sent: driver.Turn = send_next(session);
+        if (sent == driver.TURN_FAILED) { ret sent; }
+        if (sent != driver.TURN_MOVED)  { brk; }
+        offers = offers + 1;
     }
-    if (progressed) { ret STEP_PROGRESS; }
-    ret STEP_BLOCKED;
+    if (offers != 0) { ret driver.TURN_MOVED; }
+    ret pumped;
 }
 
 fun runnable(session: *Session) bool {
@@ -1420,7 +732,7 @@ fun earlier(found: bool, candidate: u64, output: *u64) bool {
 # connection asks again after every one
 pub fun next_deadline(session: *Session, output: *u64) bool {
     if (session == nil || output == nil || !runnable(session)) { ret false; }
-    var found:      bool              = table.next_due[Slot](?session.streams, output);
+    var found:      bool              = table.next_due[driver.Request](?session.streams, output);
     val engine_due: deadline.Deadline = engine_h2.next_deadline(?session.engine);
     if (engine_due.active) { found = earlier(found, time.instant_to_nsec(engine_due.at), output); }
     ret found;
@@ -1442,13 +754,13 @@ pub fun step(session: *Session, now: time.Instant) Step {
         }
         ticks = ticks + 1;
     }
-    val pumped: Step = pump_streams(session, now);
-    if (pumped == STEP_ERROR) {
+    val pumped: driver.Turn = pump_streams(session, now);
+    if (pumped == driver.TURN_FAILED) {
         session.state     = FAILED;
         session.last_step = STEP_ERROR;
         ret STEP_ERROR;
     }
-    if (pumped == STEP_PROGRESS) {
+    if (pumped == driver.TURN_MOVED) {
         session.last_step = STEP_PROGRESS;
         ret STEP_PROGRESS;
     }
@@ -1564,310 +876,6 @@ pub fun snapshot(session: *Session) Snapshot {
     ret value;
 }
 
-#[testing]
-rec PendingResponseTest {
-    output:   *u8;
-    capacity: usize;
-    ready:    bool;
-    reader:   body.Reader;
-}
-
-#[testing]
-fun pending_response_read(context: ptr, output: *u8, capacity: usize,
-    trailers: *field.Fields) body.Progress {
-    val state: *PendingResponseTest = context::*PendingResponseTest;
-    if (state.ready) { ret body.complete(body.REUSE_ALLOWED); }
-    state.output   = output;
-    state.capacity = capacity;
-    ret body.pending(43);
-}
-
-#[testing]
-fun pending_response_finish(context: ptr, mode: body.Mode,
-    trailers: *field.Fields) body.Progress {
-    if (mode == body.CANCEL)  { ret body.cancelled(body.REUSE_FORBIDDEN); }
-    if (mode == body.TIMEOUT) { ret body.timed_out(body.REUSE_FORBIDDEN); }
-    if (mode == body.REJECT)  { ret body.rejected(body.REUSE_FORBIDDEN); }
-    ret body.complete(body.REUSE_ALLOWED);
-}
-
-#[testing]
-fun pending_response_complete(context: ptr, token: u64,
-    trailers: *field.Fields) body.Progress {
-    val state: *PendingResponseTest = context::*PendingResponseTest;
-    if (state == nil || token != 43 || state.output == nil || state.capacity < 4) {
-        ret body.failed("pending response completion lost its buffer",
-            body.REUSE_FORBIDDEN);
-    }
-    state.output[0] = 'l';
-    state.output[1] = 'a';
-    state.output[2] = 't';
-    state.output[3] = 'e';
-    state.ready     = true;
-    ret body.data(4);
-}
-
-#[testing]
-fun pending_response_release(context: ptr) {}
-
-test response_body_progress__pending_completes_into_stage {
-    var scope: cancel.Scope;
-    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 1; }
-    var state: PendingResponseTest;
-    state.output   = nil;
-    state.capacity = 0;
-    state.ready    = false;
-    state.reader   = body.init_reader((?state)::ptr, pending_response_read,
-        pending_response_finish, pending_response_complete,
-        pending_response_release, body.OWNER_APPLICATION, 1, true, 4,
-        body.limits(4, 4, 2), nil, ?scope);
-    var output:  [4]u8;
-    val pending: body.Progress = response_body_progress(?state.reader,
-        ?output[0], 4);
-    if (pending.status != body.PENDING
-        || state.reader.pending_kind != body.OP_READ) {
-        operation_ok(cancel.dnit(?scope));
-        ret 2;
-    }
-    val completed: body.Progress = response_body_progress(?state.reader,
-        ?output[0], 4);
-    if (completed.status != body.DATA || completed.count != 4
-        || output[0] != 'l' || output[3] != 'e') {
-        operation_ok(cancel.dnit(?scope));
-        ret 3;
-    }
-    if (response_body_progress(?state.reader, ?output[0], 4).status
-        != body.COMPLETE) {
-        operation_ok(cancel.dnit(?scope));
-        ret 4;
-    }
-    cancel.dnit(?scope);
-    ret 0;
-}
-
-#[testing]
-rec PendingCancelTest {
-    finish_calls:  usize;
-    release_calls: usize;
-    reader:        body.Reader;
-}
-
-#[testing]
-fun pending_cancel_read(context: ptr, output: *u8, capacity: usize,
-    trailers: *field.Fields) body.Progress {
-    ret body.pending(71);
-}
-
-#[testing]
-fun pending_cancel_finish(context: ptr, mode: body.Mode,
-    trailers: *field.Fields) body.Progress {
-    val state: *PendingCancelTest = context::*PendingCancelTest;
-    state.finish_calls = state.finish_calls + 1;
-    if (mode != body.CANCEL) {
-        ret body.failed("unexpected response finish mode", body.REUSE_FORBIDDEN);
-    }
-    if (state.finish_calls == 1) { ret body.pending(72); }
-    ret body.cancelled(body.REUSE_FORBIDDEN);
-}
-
-#[testing]
-fun pending_cancel_complete(context: ptr, token: u64,
-    trailers: *field.Fields) body.Progress {
-    ret body.failed("cancellation must be retried through settlement",
-        body.REUSE_FORBIDDEN);
-}
-
-#[testing]
-fun pending_cancel_release(context: ptr) {
-    val state: *PendingCancelTest = context::*PendingCancelTest;
-    state.release_calls = state.release_calls + 1;
-}
-
-test settle_slot_cancellation__pending_stays_owned {
-    val configured: message.Limits = message.limits_default();
-    var slot:       Slot;
-    if (!operation_ok(cancel.make_root(?slot.scope, opt[time.Instant].none{}))) {
-        ret 1;
-    }
-    slot.scope_live = true;
-    val generation:     u64          = 91;
-    var request_body:   body.Reader  = body.empty_reader(generation);
-    var request_fields: field.Fields = field.init(nil, 0,
-        field.limits(0, 0, 0, 0));
-    var request_trailers: field.Fields = field.init(nil, 0,
-        field.limits(0, 0, 0, 0));
-    var metadata: message.Metadata;
-    metadata.version       = message.version_h2();
-    metadata.secure        = false;
-    metadata.early_data    = false;
-    metadata.peer          = message.unspecified_endpoint();
-    metadata.local         = message.unspecified_endpoint();
-    metadata.received_at   = time.Time{sec: 0, nsec: 0};
-    metadata.deadline      = opt[time.Instant].none{};
-    metadata.request_index = generation;
-    if (!message.init_request(?slot.request, method.from_kind(method.GET),
-        target.origin(view.view("/", 1), view.view("/", 1), view.view(nil, 0)),
-        metadata, request_fields, request_trailers, ?request_body,
-        generation, configured)
-        || !message.init_response(?slot.response, ?slot.response_fields[0],
-        RESPONSE_FIELD_SLOTS, ?slot.response_trailers[0],
-        RESPONSE_TRAILER_SLOTS, generation, configured)) {
-        cancel.dnit(?slot.scope);
-        ret 2;
-    }
-    var state: PendingCancelTest;
-    state.finish_calls  = 0;
-    state.release_calls = 0;
-    state.reader        = body.init_reader((?state)::ptr, pending_cancel_read,
-        pending_cancel_finish, pending_cancel_complete,
-        pending_cancel_release, body.OWNER_APPLICATION, generation,
-        true, 0, configured.response_body, ?slot.response.trailers,
-        ?slot.scope);
-    if (!state.reader.valid
-        || message.set_status(?slot.response, status.OK) != message.RESPONSE_OK
-        || message.set_body_reader(?slot.response, ?state.reader, configured)
-        != message.RESPONSE_OK
-        || !exchange.init(?slot.exchange, ?slot.request, ?slot.response,
-        ?slot.informationals[0], INFORMATIONAL_SLOTS, ?slot.scope,
-        generation, configured)
-        || !exchange.begin(?slot.exchange)
-        || exchange.commit(?slot.exchange, configured) != message.RESPONSE_OK) {
-        cancel.dnit(?slot.scope);
-        ret 3;
-    }
-    slot.exchange_live = true;
-    slot.cancelling    = false;
-    if (settle_slot_cancellation(?slot) != exchange.FINISH_BODY_PENDING
-        || !slot.cancelling || state.finish_calls != 1
-        || slot.exchange.state != exchange.RESPONDING) {
-        cancel.dnit(?slot.scope);
-        ret 4;
-    }
-    if (settle_slot_cancellation(?slot) != exchange.FINISH_OK
-        || slot.exchange.state != exchange.CANCELLED_STATE
-        || state.finish_calls != 2 || state.release_calls != 1) {
-        cancel.dnit(?slot.scope);
-        ret 5;
-    }
-    if (!operation_ok(cancel.dnit(?slot.scope))) { ret 6; }
-    ret 0;
-}
-
-#[testing]
-rec DispositionTest {
-    finish_calls: usize;
-    finish_mode:  body.Mode;
-    reader:       body.Reader;
-}
-
-#[testing]
-fun disposition_read(context: ptr, output: *u8, capacity: usize,
-    trailers: *field.Fields) body.Progress {
-    ret body.pending(81);
-}
-
-#[testing]
-fun disposition_finish(context: ptr, mode: body.Mode,
-    trailers: *field.Fields) body.Progress {
-    val state: *DispositionTest = context::*DispositionTest;
-    state.finish_calls = state.finish_calls + 1;
-    state.finish_mode  = mode;
-    if (mode == body.DRAIN)  { ret body.complete(body.REUSE_ALLOWED); }
-    if (mode == body.REJECT) { ret body.rejected(body.REUSE_ALLOWED); }
-    if (mode == body.CANCEL) { ret body.cancelled(body.REUSE_FORBIDDEN); }
-    ret body.timed_out(body.REUSE_FORBIDDEN);
-}
-
-#[testing]
-fun disposition_complete(context: ptr, token: u64,
-    trailers: *field.Fields) body.Progress {
-    ret body.failed("unexpected disposition completion", body.REUSE_FORBIDDEN);
-}
-
-#[testing]
-fun disposition_release(context: ptr) {}
-
-#[testing]
-fun make_disposition_reader(state: *DispositionTest, scope: *cancel.Scope,
-    generation: u64) body.Reader {
-    state.finish_calls = 0;
-    state.finish_mode  = 0;
-    ret body.init_reader((state)::ptr, disposition_read,
-        disposition_finish, disposition_complete, disposition_release,
-        body.OWNER_APPLICATION, generation, false, 0,
-        body.limits(1024, 1024, 4), nil, scope);
-}
-
-test settle_request_body__dispositions {
-    var scope: cancel.Scope;
-    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) {
-        ret 1;
-    }
-    var slot:  Slot;
-    var state: DispositionTest;
-    state.reader                 = make_disposition_reader(?state, ?scope, 101);
-    slot.request.body            = ?state.reader;
-    slot.active_call.disposition = call.BODY_DRAIN;
-    val drained: body.Progress = settle_request_body(nil, ?slot);
-    if (drained.status != body.COMPLETE || state.finish_calls != 1
-        || state.finish_mode != body.DRAIN) {
-        operation_ok(cancel.dnit(?scope));
-        ret 2;
-    }
-
-    state.reader                 = make_disposition_reader(?state, ?scope, 102);
-    slot.request.body            = ?state.reader;
-    slot.active_call.disposition = call.BODY_REJECT;
-    val rejected: body.Progress = settle_request_body(nil, ?slot);
-    if (rejected.status != body.REJECTED || state.finish_calls != 1
-        || state.finish_mode != body.REJECT) {
-        operation_ok(cancel.dnit(?scope));
-        ret 3;
-    }
-
-    state.reader                 = make_disposition_reader(?state, ?scope, 103);
-    slot.request.body            = ?state.reader;
-    slot.active_call.disposition = call.BODY_DELIVER;
-    val delivered: body.Progress = settle_request_body(nil, ?slot);
-    if (delivered.status != body.ERROR || state.finish_calls != 0
-        || body.reader_terminal_state(?state.reader)) {
-        body.cancel_reader(?state.reader);
-        operation_ok(cancel.dnit(?scope));
-        ret 4;
-    }
-    body.cancel_reader(?state.reader);
-
-    var a: A.Allocator;
-    page.make(?a);
-    var sessions: storage.Table[Session];
-    if (!storage.make_table[Session](?sessions, ?a)) {
-        operation_ok(cancel.dnit(?scope));
-        ret 5;
-    }
-    val index:   usize    = acquire(?sessions);
-    val session: *Session = session_at(?sessions, index);
-    if (session == nil) {
-        operation_ok(cancel.dnit(?scope));
-        ret 5;
-    }
-    session.state                = CLOSING;
-    state.reader                 = make_disposition_reader(?state, ?scope, 104);
-    slot.request.body            = ?state.reader;
-    slot.active_call.disposition = call.BODY_CLOSE;
-    slot.close_disposition       = false;
-    val closed: body.Progress = settle_request_body(session, ?slot);
-    if (closed.status != body.CANCELLED || state.finish_calls != 1
-        || state.finish_mode != body.CANCEL || !slot.close_disposition) {
-        release_status(?sessions, index);
-        operation_ok(cancel.dnit(?scope));
-        ret 6;
-    }
-    if (release_status(?sessions, index) != RELEASE_OK
-        || !storage.destroy_table[Session](?sessions)
-        || !operation_ok(cancel.dnit(?scope))) { ret 7; }
-    ret 0;
-}
-
 test session_table__grows_without_moving {
     var a: A.Allocator;
     page.make(?a);
@@ -1924,7 +932,7 @@ test config_from__stream_bound_and_timeouts {
 # a set measured from a config the engine refuses would leave the engine's share
 # out of every budget derived from it
 test set_bytes__counts_the_engine {
-    val record: usize = hedge_memory.charged($size_of(Slot));
+    val record: usize = driver.request_bytes(STAGE_BYTES);
     if (set_bytes() < record + STREAM_ENCODED_BYTES + STREAM_STRING_BYTES) { ret 1; }
     val fields: field.Limits = message.limits_default().request_fields;
     if (connection_bytes(fields, fields, 100)
