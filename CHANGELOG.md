@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A worker reads its memory counters where they are for each report, and no longer copies its whole pool's on every turn of its loop (#594). A small plaintext request takes 5% fewer instructions.
+
 ## [0.30.1] - 2026-12-24
 
 ### Changed
