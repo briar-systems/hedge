@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A graceful stop or a reload no longer cuts off responses that clients are still reading (#634, #635).** An HTTP/2 client that sends window updates while it reads, as most do, was reset and lost what was still on its way: about half of a slow 6 MB download. Over HTTP/3 every client lost the end, up to 0.5 MB. HTTP/2 connections now linger as HTTP/1.1 ones do, and HTTP/3 connections close once the client has acknowledged everything and has had up to `server.timeouts.linger_ms` to read it.
+- **A graceful stop closes a client that is leaving or has only just connected (#633).** An HTTP/2 or HTTP/3 client that had sent a GOAWAY, or had not sent its preface or settings yet, held the stop for all of `drain_ms`, and over HTTP/2 the process exited 70 or 75. A client's GOAWAY over HTTP/2 also has the connection closed once its requests are done, and not only when it goes idle.
+- A client that sends slowly while its connection closes is no longer cut off after `server.timeouts.linger_ms`. That is now the time without anything from the client, and `keep_alive_ms` bounds the whole (#634).
+
 ## [0.34.2] - 2026-12-25
 
 ### Fixed
