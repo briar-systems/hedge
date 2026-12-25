@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `telemetry.log_format = "json"` writes each log record as a JSON object on one line, with typed values and a lowercase `level`, so a log platform reads each record's severity (#479). `logfmt` stays the default.
+
 ### Changed
+
+- A log record longer than `log_record_bytes` is cut to the leading fields that fit and ends with `truncated` set to true, in either format. It was left out of the log. `target` is now the last field of a request's record, so a long one costs no other field (#479).
 
 - The log goes to standard output, where it went to standard error (#478). Container platforms show standard error as errors, so every request logged looked like one. `telemetry.log_stream = "stderr"` keeps the old stream. Diagnostics outside the log, such as a refused configuration, still go to standard error.
 - `mach-quic` moves to `^0.33.0`. A packet that follows a client's bare acknowledgement is no longer acknowledged at once, so fewer packets carry nothing else.

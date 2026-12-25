@@ -833,6 +833,7 @@ logs = true
 metrics = true
 traces = true
 log_stream = "stdout"
+log_format = "logfmt"
 log_record_bytes = 2048
 log_queue_depth = 256
 metric_series = 1024
@@ -847,7 +848,9 @@ max_response_bytes = 8192
 
 The log goes to standard output, or to standard error with `log_stream = "stderr"`. Diagnostics hedge prints outside the log always go to standard error: a configuration it refuses, a failure to start, a hosted application's failed step.
 
-Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy. `log_record_bytes` is limited to 8192.
+A record is one line, as logfmt or, with `log_format = "json"`, as a JSON object. JSON has the keys logfmt has: `timestamp`, `level`, `message` and every field, with numbers and booleans typed and `level` in lowercase (`info`, `error`). Use it where a log platform reads a record's severity from JSON. The `hedge: ready` line and the diagnostics above are plain text in both formats.
+
+Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy. `log_record_bytes` is at most 8192, and at least 15 for logfmt or 19 for JSON. A longer record keeps the leading fields that fit and ends with `truncated` set to true.
 
 Metric storage is caller-owned and fixed at `metric_series`, which must cover at least the 52 built-in series. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, at most 64 each (see [Telemetry](HOSTING.md#telemetry)). A metric has at most eight sorted labels. Label names and values, histogram buckets and counters are bounded. Registration fails when the series budget is exhausted and exposes the rejection count.
 
