@@ -316,7 +316,9 @@ an accept or a request.
 
 The authority is reached through mach-fetch's client (`fetch.client`), the one
 hosted code uses, and verified for the URL's host against a configured anchor
-bundle. Every client draws its TLS sessions from one bounded
+bundle. Its name is looked up whenever a connection to it is opened, by a
+resolver with a thread of its own, so an authority that moves is followed and a
+lookup holds nothing up. Every client draws its TLS sessions from one bounded
 table of mach-tls client sessions, which keeps secret-welded engine state out
 of callback contexts and lets clients on different threads, and active and
 superseded configuration generations, originate independently. A configured

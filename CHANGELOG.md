@@ -6,6 +6,20 @@
 
 - Responses over TLS tell clients with `alt-svc` when their name is served over HTTP/3 too, so a browser moves to it (#612). Nothing said so before, and a site stayed on HTTP/2 unless its operator added the field. A QUIC listener's `advertise_port` is for a port forward, and `advertise = false` turns it off.
 
+### Changed
+
+- **Breaking:** hosted code that sends requests gets mach-fetch 0.5, which speaks HTTP/2 and HTTP/3, follows redirects and retries when asked to, tries every address of a host and goes through a proxy. Its changelog says what moved.
+- **Breaking:** `acme.manager.attach_driver` takes how names become addresses, a `client.Addresses`.
+
+### Fixed
+
+- Certificates are renewed when their authority's address changes (#614). It was looked up once, at startup, and a server that had been up for a while could not reach an authority that had moved. Every address is tried now, over IPv6 too.
+- Hedge starts without DNS (#614). It refused a configuration whose authority it could not look up at that moment.
+
+### Removed
+
+- **Breaking:** `hedge.http.date` and `hedge.http.retry_after`, which are `http.core.date` and `http.core.retry_after` in mach-http.
+
 ## [0.32.0] - 2026-12-25
 
 ### Changed

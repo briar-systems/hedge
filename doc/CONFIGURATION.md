@@ -836,6 +836,10 @@ since every system bundle carries some. A missing, unreadable or oversized
 bundle, or one with no usable anchor at all, fails manager construction rather
 than opening an unverified connection.
 
+The authority's name is looked up when a connection to it is opened, and each of
+its addresses is tried. Hedge starts and serves without DNS, and an attempt that
+finds none is a failed one, which backs off and is made again.
+
 The authority client accepts ECDSA-SHA384 signatures from P-384 issuers. P-384
 is a chain-verification algorithm here, not a key-exchange group or a local
 client identity. The public staging check covers that WebPKI path, while local
