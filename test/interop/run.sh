@@ -397,6 +397,44 @@ for version in http2 http3-only; do
         "$(pair $version -X AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDD)"
 done
 
+# trailers that arrive with their request, before its upstream is connected, are
+# read while the head they follow is still to be sent
+target="$(timeout 15 python3 - "$fixtures/root.pem" <<'PY'
+import socket, ssl, sys
+
+context = ssl.create_default_context(cafile=sys.argv[1])
+context.set_alpn_protocols(["h2"])
+connection = context.wrap_socket(socket.create_connection(("127.0.0.1", 9443)),
+                                 server_hostname="api.example.com")
+connection.settimeout(10)
+
+
+def frame(kind, flags, stream, payload):
+    return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+
+def field(name, value):
+    size = bytes([len(value)]) if len(value) < 127 else bytes([127, len(value) - 127])
+    return bytes([0, len(name)]) + name + size + value
+
+
+head = b"".join(field(*item) for item in (
+    (b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"api.example.com"),
+    (b":path", b"/public/target/first"), (b"x-kept", b"kept")))
+connection.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"") + frame(1, 4, 1, head)
+                   + frame(0, 0, 1, b"body") + frame(1, 5, 1, field(b"x-late", b"Z" * 200)))
+stream = connection.makefile("rb")
+while len(header := stream.read(9)) == 9:
+    payload = stream.read(int.from_bytes(header[:3], "big"))
+    if header[3] == 0:
+        print(payload.decode())
+        break
+    if header[3] in (3, 7):
+        break
+PY
+)"
+check "TLS h2 trailers leave their request as it was" "/public/target/first kept" "$target"
+
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
     --resolve api.example.com:9443:127.0.0.1 -o "$work/h2-large" \
     https://api.example.com:9443/files/large.txt >/dev/null 2>&1

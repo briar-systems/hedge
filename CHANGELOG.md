@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security
+
+- The trailers of an HTTP/2 request could overwrite its path and header fields while it was being served. A client could have a proxied request routed by one path and sent upstream with another, and a service that read the request after its body began could see other fields than it was routed by. A request now stays as it arrived until it is done. Every version that serves HTTP/2 is affected. A listener that offers only `http/1.1` or `h3` is not.
+
+### Changed
+
+- `mach-http` moves to `^0.30.0` and `mach-acme` to `^0.20.0`. An HTTP/1.1 or HTTP/3 request holds one buffer less.
+
 ### Fixed
 
 - A TRACE request with a body is answered with 400 (#561). HTTP/1.1 closed the connection without a response, and HTTP/2 and HTTP/3 reset the stream with an internal error. A TRACE request without one was reset over HTTP/3 too when its stream ended after its head, and is now served.

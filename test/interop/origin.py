@@ -1,7 +1,8 @@
 # the interop upstream: serves a directory, and answers a request that carries a
 # body with that body, however it was framed. /framing answers how a request
-# without one was framed, /refuse answers with the body unread and closes, and
-# /slow reads nothing for two seconds
+# without one was framed, /refuse answers with the body unread and closes,
+# /slow reads nothing for two seconds, and anything below /target/ answers the
+# target and the x-kept field it was asked with
 import functools
 import sys
 import time
@@ -28,6 +29,9 @@ class Handler(SimpleHTTPRequestHandler):
         self.answer((",".join(framed) or "none").encode())
 
     def do_POST(self):
+        if "/target/" in self.path or "x-kept" in self.headers:
+            self.body()
+            return self.answer(f"{self.path} {self.headers['x-kept']}".encode())
         if self.path.endswith("/refuse"):
             self.close_connection = True
             return self.answer(b"refused", 413)
