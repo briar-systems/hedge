@@ -572,14 +572,21 @@ GOAWAY, HTTP/1 marks its responses for close and stops reading — exchanges
 already in flight are given until the `drain_ms` deadline to finish, whatever
 remains is cancelled, telemetry is flushed, and the resources are released last.
 
-An HTTP/1 connection closing, at a drain or at any other close, lingers after
-its last response: it shuts its write side, then reads and discards what the
-client still sends until the client closes, 1 MiB has arrived, or
-`server.timeouts.linger_ms` (default 5000, 5 seconds; 0 for none) passes.
-Closing over unread input would have the client's stack reset the connection
-under a response it had not read yet. A drain waits for a lingering connection
-like any other, so a client that keeps an idle connection open without reading
-it holds the drain for up to `linger_ms`.
+An HTTP/1 or HTTP/2 connection closing in order, at a drain or at any other
+close, lingers after its last response: it shuts its write side, then reads and
+discards what the client still sends until the client closes, 1 MiB has arrived,
+or the client has sent nothing for `server.timeouts.linger_ms` (default 5000, 5
+seconds; 0 for none). A client that keeps sending is let go after
+`keep_alive_ms` at the latest. Closing over unread input would have the client's
+stack reset the connection under a response it had not read yet, and an HTTP/2
+client sends window updates for as long as it reads. A drain waits for a
+lingering connection like any other, so a client that keeps an idle connection
+open without reading it holds the drain for `linger_ms`.
+
+An HTTP/3 connection closes in order once the client has acknowledged everything
+it was sent, and then gives it up to `linger_ms` to close first. Some clients
+drop what they have not read yet when the server closes, and nothing tells the
+server how far a client has read.
 
 Every hosted application drains alongside the workers, toward the same
 deadline, and is stopped once the last worker has.
