@@ -373,16 +373,28 @@ for version in http1.1 http2 http3-only; do
     done
 done
 rm "$long_file"
-# TRACE carries no body, so no exchange can be made of this request
+# two requests on one connection: how many it opened, and what each was answered
+pair() {
+    local version="$1"
+    shift
+    timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+        -w '%{num_connects} %{http_code}\n' "$@" https://api.example.com:9443/hello \
+        --next -sS --$version --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
+        -w '%{num_connects} %{http_code}\n' https://api.example.com:9443/hello 2>/dev/null \
+        | awk '{ opened += $1; codes = codes " " $2 } END { print opened codes }'
+}
+for version in http1.1 http2 http3-only; do
+    check "$version refuses a TRACE request with a body" "1 400 200" \
+        "$(pair $version -X TRACE -d abc)"
+    check "$version takes a TRACE request without one" "1 200 200" \
+        "$(pair $version -X TRACE)"
+done
+# a method longer than any may be
 for version in http2 http3-only; do
     check "$version resets a request it cannot set up and keeps the connection" "1 000 200" \
-        "$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
-            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
-            -w '%{num_connects} %{http_code}\n' -X TRACE -d abc https://api.example.com:9443/hello \
-            --next -sS --$version --cacert $fixtures/root.pem \
-            --resolve api.example.com:9443:127.0.0.1 -o /dev/null \
-            -w '%{num_connects} %{http_code}\n' https://api.example.com:9443/hello 2>/dev/null \
-            | awk '{ opened += $1; codes = codes " " $2 } END { print opened codes }')"
+        "$(pair $version -X AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDD)"
 done
 
 timeout 30 curl -sS --http2 --cacert $fixtures/root.pem \
