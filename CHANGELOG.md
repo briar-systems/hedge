@@ -5,6 +5,7 @@
 ### Changed
 
 - The log goes to standard output, where it went to standard error (#478). Container platforms show standard error as errors, so every request logged looked like one. `telemetry.log_stream = "stderr"` keeps the old stream. Diagnostics outside the log, such as a refused configuration, still go to standard error.
+- `mach-quic` moves to `^0.33.0`. A packet that follows a client's bare acknowledgement is no longer acknowledged at once, so fewer packets carry nothing else.
 
 ## [0.29.0] - 2026-12-24
 
