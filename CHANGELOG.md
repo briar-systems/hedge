@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-25
+
+### Changed
+
+- **Breaking:** http `^0.33.0`, fetch `^0.6.0` and acme `^0.22.0` are required, so an application that also depends on them moves with it. HTTP/2 and HTTP/3 now keep their streams in one shared table.
+
+### Fixed
+
+- An HTTP/1.1 connection that closed at its header timeout while it waited for memory is counted as shed for memory, also when an answer was written since. It could count as a slow client.
+
 ## [0.33.2] - 2026-12-25
 
 ### Fixed
