@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **A client can no longer hold a closed connection open for ever (#630).** After its last response over HTTP/1.1 hedge waits up to `server.timeouts.linger_ms` for the client to close, and it then never closed the connection itself. Such a client also held a graceful stop for all of `drain_ms`, and the process exited 75.
 - **The cache holds what its configuration says (#628).** `cache.entries` stopped at 128 whatever was configured, and it is now used as given. The default of 256 also takes effect for the first time. `memory_bytes`, `disk_bytes` and `entries` were divided between the workers, so on a host with many CPUs a response well below `max_entry_bytes` was not stored, and one worker's share evicted while the rest stood empty. Every entry may now use all of each budget.
 - A server with more than 64 workers starts with the cache enabled. It stopped with "cache could not be constructed" (#628).
 - Making room in memory no longer evicts entries on disk, nor the other way round, and an entry that is being sent is no longer evicted, which freed nothing (#628).
