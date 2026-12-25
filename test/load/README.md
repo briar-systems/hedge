@@ -82,9 +82,10 @@ always runs, and it is what fails when a change stops HTTP/3 being served at
 all.
 
 One connection then carries two transfers at once: the body, rate limited so
-its stream stays open, and a proxied response whose field section is past what
-HTTP/3 can encode (#388). The refused one must be answered 502 and the body must
-complete, with curl reporting a single connection for both. This is the only
+its stream stays open, and a proxied response whose head is past
+`server.limits.max_response_header_bytes` (#388, #597). The refused one must be
+answered 502 and the body must complete, with curl reporting a single connection
+for both. This is the only
 test that drives a live HTTP/3 session, since no QUIC client links into
 `mach test`. The HTTP/2 counterpart is a `mach test` case in
 `src/test/runtime/protocol.mach`.

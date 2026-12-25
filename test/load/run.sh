@@ -34,8 +34,8 @@ quic_served="${LOAD_QUIC_SERVED:-1}"
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-# an origin behind a proxy route whose every response carries a field section
-# past what hedge's HTTP/3 encoder takes, in two fields the proxy relays whole
+# an origin behind a proxy route whose every response has a head past
+# server.limits.max_response_header_bytes, in two fields that are each within it
 origin_pid=""
 start_origin() {
     python3 -c 'import sys
@@ -46,8 +46,8 @@ class Origin(BaseHTTPRequestHandler):
         pass
     def do_GET(self):
         self.send_response(200)
-        self.send_header("X-Oversized-1", "a" * 3000)
-        self.send_header("X-Oversized-2", "a" * 3000)
+        self.send_header("X-Oversized-1", "a" * 20000)
+        self.send_header("X-Oversized-2", "a" * 20000)
         self.send_header("Content-Length", "2")
         self.end_headers()
         self.wfile.write(b"ok")
@@ -144,7 +144,7 @@ done
 test "$smoke" = 5
 report $? "a small body is served over HTTP/3 ($smoke of 5)"
 
-# a response head HTTP/3 cannot encode fails its own stream alone (#388). curl
+# a response head past its limit fails its own stream alone (#388, #597). curl
 # multiplexes both transfers onto one connection, and the rate limit keeps the
 # body's stream open while the proxied head is refused beside it. the refused
 # one is answered 502 in its place, and the body completes on the connection
@@ -162,7 +162,7 @@ awk -v bytes="$BODY_BYTES" '
         printf "h3-pair: body=%d refused=%d connections=%d\n", body, refused, connects
         exit !(body && refused && connects == 1)
     }' "$work/pair.out"
-report $? "an HTTP/3 head too large to encode fails only its own stream"
+report $? "a response head past its limit fails only its own HTTP/3 stream"
 
 if [ "$quic_served" = 1 ]; then
     # no limit is configured, so every one of these has to be admitted, held open
