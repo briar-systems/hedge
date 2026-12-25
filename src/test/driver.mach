@@ -184,7 +184,6 @@ val WIRE: driver.Wire[Line] = driver.Wire[Line]{
     stage_bytes: STAGE,
     stage_lane:  memory.LANE_IO,
     reuse:       body.REUSE_ALLOWED,
-    unresolved:  call.BODY_DRAIN,
     lend:        line_lend,
     credit:      line_credit,
     unread:      line_unread,
@@ -211,6 +210,8 @@ val FORGETS: Act = 3;
 val WAITS: Act = 4;
 # answers, and wants the connection closed behind it
 val CLOSES: Act = 5;
+# answers with a body that never comes, and that lets go only when asked twice
+val LINGERS: Act = 6;
 
 # the service under every request here
 rec Service {
@@ -220,6 +221,45 @@ rec Service {
     length:    usize;
     finishes:  usize;
     fails_out: bool;
+    lingering: body.Reader;
+    asked:     usize;
+    let_go:    usize;
+}
+
+fun lingering_read(context: ptr, output: *u8, capacity: usize,
+    trailers: *field.Fields) body.Progress {
+    ret body.pending(51);
+}
+
+fun lingering_finish(context: ptr, mode: body.Mode, trailers: *field.Fields) body.Progress {
+    val state: *Service = context::*Service;
+    state.asked = state.asked + 1;
+    if (mode != body.CANCEL) { ret body.failed("only ever cancelled", body.REUSE_FORBIDDEN); }
+    if (state.asked == 1)    { ret body.pending(52); }
+    ret body.cancelled(body.REUSE_FORBIDDEN);
+}
+
+fun lingering_complete(context: ptr, token: u64, trailers: *field.Fields) body.Progress {
+    ret body.pending(token);
+}
+
+fun lingering_release(context: ptr) {
+    val state: *Service = context::*Service;
+    state.let_go = state.let_go + 1;
+}
+
+fun linger(state: *Service, active: *call.Call) exchange.ServiceStatus {
+    val response:   *message.Response = call.response(active);
+    val configured: message.Limits    = call.limits(active);
+    state.lingering = body.init_reader(state::ptr, lingering_read, lingering_finish,
+        lingering_complete, lingering_release, body.OWNER_APPLICATION, response.generation,
+        true, 0, configured.response_body, ?response.trailers, call.scope(active));
+    if (!state.lingering.valid
+        || message.set_status(response, status.OK) != message.RESPONSE_OK
+        || message.set_body_reader(response, ?state.lingering, configured) != message.RESPONSE_OK
+        || !call.resolve_body(active, call.BODY_DELIVER)
+        || service.commit(active) != message.RESPONSE_OK) { ret exchange.SERVICE_FAILED; }
+    ret exchange.SERVICE_COMPLETE;
 }
 
 fun finish(context: ptr, active: *call.Call) bool {
@@ -253,6 +293,7 @@ fun act(context: ptr, active: *call.Call) exchange.ServiceStatus {
         finish: finish})) { ret exchange.SERVICE_FAILED; }
     if (state.act == ECHOES)  { ret echo(state, active); }
     if (state.act == WAITS)   { ret call.park(active, call.WAIT_WAKE, 0); }
+    if (state.act == LINGERS) { ret linger(state, active); }
     if (state.act == ANSWERS) { ret service.respond_with_bytes(active, "hello", 5); }
     if (message.set_status(call.response(active), status.OK) != message.RESPONSE_OK) {
         ret exchange.SERVICE_FAILED;
@@ -381,8 +422,7 @@ fun opened(chosen: Act, expects: bool) *Rig {
     val rig: *Rig = make_rig(chosen);
     if (rig == nil) { ret nil; }
     driver.reset(?rig.request);
-    if (!driver.fund[Line](?WIRE, ?rig.host, ?rig.request)
-        || !open_as(rig, ?rig.request, 1, expects)) { ret nil; }
+    if (!open_as(rig, ?rig.request, 1, expects)) { ret nil; }
     ret rig;
 }
 
@@ -521,6 +561,16 @@ test turn__closes_behind_a_whole_response {
     ret 0;
 }
 
+# bytes that nobody reads yet stay with the protocol, and are no reason for a turn (#620)
+test turn__rests_on_a_body_nobody_reads {
+    val rig: *Rig = opened(WAITS, false);
+    if (rig == nil) { ret 1; }
+    send_all(rig, "hello", 5, 0, 0);
+    if (run(rig) != driver.TURN_WAITS || turn(rig) != driver.TURN_WAITS
+        || rig.service.turns != 1 || rig.line.credited != 0 || rig.line.runs[0] != 5) { ret 2; }
+    ret 0;
+}
+
 test turn__ends_at_its_deadline {
     val rig: *Rig = opened(WAITS, false);
     if (rig == nil || run(rig) != driver.TURN_WAITS || driver.due_of(?rig.request) != 2000) { ret 1; }
@@ -543,6 +593,35 @@ test turn__cancels_what_was_lost {
     if (driver.due_of(?rig.request) != 0 || run(rig) != driver.TURN_GONE
         || rig.line.resets != 0 || rig.service.turns != 1
         || rig.request.exchange.state != exchange.CANCELLED_STATE || !gave_back(rig)) { ret 2; }
+    ret 0;
+}
+
+# a connection that closes under a body which cannot let go yet keeps the request, with
+# all it holds, and asks again
+test cancel_exchange__waits_for_a_body_to_let_go {
+    val rig: *Rig = opened(LINGERS, false);
+    if (rig == nil || run(rig) != driver.TURN_WAITS || rig.line.code != status.OK) { ret 1; }
+    if (driver.cancel_exchange(?rig.request) != exchange.FINISH_BODY_PENDING
+        || !rig.request.live || !rig.request.stage_held || rig.service.finishes != 0
+        || rig.service.asked != 1 || rig.service.let_go != 0) { ret 2; }
+    if (driver.cancel_exchange(?rig.request) != exchange.FINISH_OK
+        || driver.release[Line](?WIRE, ?rig.line, ?rig.request) != driver.TURN_GONE
+        || rig.service.asked != 2 || rig.service.let_go != 1 || !gave_back(rig)) { ret 3; }
+    if (driver.cancel_exchange(?rig.request) != exchange.FINISH_OK || rig.service.asked != 2) { ret 4; }
+    ret 0;
+}
+
+# a connection's only request asks for the memory its body is read into when there are
+# bytes to read, and goes on once there is some
+test turn__borrows_the_stage_it_was_not_given {
+    val rig: *Rig = opened(ANSWERS, false);
+    if (rig == nil || rig.request.stage_held) { ret 1; }
+    val allowed: usize = rig.account.budgets[memory.LANE_IO::usize];
+    rig.account.budgets[memory.LANE_IO::usize] = 0;
+    if (run(rig) != driver.TURN_RETRIES || rig.request.stage_held || rig.line.length != 0
+        || rig.line.resets != 0) { ret 2; }
+    rig.account.budgets[memory.LANE_IO::usize] = allowed;
+    if (run(rig) != driver.TURN_GONE || !wrote(?rig.line, "hello", 5) || !gave_back(rig)) { ret 3; }
     ret 0;
 }
 
