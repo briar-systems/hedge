@@ -500,8 +500,15 @@ default limits that takes 523 KiB, and 956 KiB when a listener serves QUIC. It a
 `memory_bytes` is smaller than one connection's share, or when `max_connections` shares would exceed it.
 
 When memory runs short, hedge sheds load on purpose, so the connections it
-already holds can finish:
+already serves can finish:
 
+- Before new connections have to be refused, those that only wait for their clients
+  are closed to make room, the ones that have waited longest first. A connection
+  waits from when it is accepted until it has sent a whole request, and again once
+  it is answered. One that has waited less than half a second is left alone, and so
+  is a QUIC handshake, which has a deadline of its own. HTTP/2 and HTTP/3 clients
+  are sent GOAWAY. This happens only while clients ask to be let in, whatever else
+  on the host uses its memory.
 - A new connection is admitted only while it leaves an eighth of `memory_bytes`,
   or what is said above of the host's memory. The rest is headroom for open
   connections. A refused TCP connection is closed, and a refused QUIC one is told
@@ -516,7 +523,8 @@ already holds can finish:
 
 `hedge_memory_held_bytes`, `hedge_memory_refusals_total` and
 `hedge_memory_timeouts_total` report each lane, labelled `lane`.
-`hedge_connections_refused_memory_total` counts refused connections, TCP and
+`hedge_connections_closed_memory_total` counts the waiting connections closed to
+make room and `hedge_connections_refused_memory_total` the refused ones, TCP and
 QUIC. While a worker refuses, it logs a `memory_exhausted` error at most once a
 second, with the `connections` and `requests` it refused since the last one.
 `memory_bytes` in it is the most hedge could come to use, as configured or as the
@@ -877,7 +885,7 @@ A record is one line, as logfmt or, with `log_format = "json"`, as a JSON object
 
 Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy, so a record that finds the queue full is lost. At 165,000 requests a second, all the test machine could answer, the default of 512 slots lost up to 0.2% of the records, 256 lost 1% to 2% and 1024 lost none. A slot is 8 KiB, and takes memory from the first time a record uses it: about 2 MiB more for every 256 slots. `log_record_bytes` is at most 8192, and at least 15 for logfmt or 19 for JSON. A longer record keeps the leading fields that fit and ends with `truncated` set to true.
 
-Metric storage is caller-owned and fixed at `metric_series`, which must cover at least the 52 built-in series. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, at most 64 each (see [Telemetry](HOSTING.md#telemetry)). A metric has at most eight sorted labels. Label names and values, histogram buckets and counters are bounded. Registration fails when the series budget is exhausted and exposes the rejection count.
+Metric storage is caller-owned and fixed at `metric_series`, which must cover at least the 53 built-in series. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, at most 64 each (see [Telemetry](HOSTING.md#telemetry)). A metric has at most eight sorted labels. Label names and values, histogram buckets and counters are bounded. Registration fails when the series budget is exhausted and exposes the rejection count.
 
 Each background task (see [Background tasks](HOSTING.md#background-tasks)) is reported under a `task` label naming it, read from its report as `/metrics` streams, so these series take nothing from `metric_series`: `hedge_task_runs_total{outcome,task}` (`completed`, `failed`, `abandoned`, the last counting runs cut at the drain deadline), `hedge_task_coalesced_total` (triggers that joined a run already queued), `hedge_task_running` and `hedge_task_queued` (1 or 0), `hedge_task_last_duration_ns` and `hedge_task_max_duration_ns`, `hedge_task_last_success_age_ns` (how long ago the last completed run ended, absent until one has), and `hedge_task_snapshots_published_total` (the sequence of the task's current snapshot).
 

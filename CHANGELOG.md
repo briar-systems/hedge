@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- When memory runs low, connections that only wait for their clients are closed to make room for new ones, the longest waiting first (#606). New connections were refused while idle ones kept their memory, so one client could keep everybody else out by opening connections and leaving them. `hedge_connections_closed_memory_total` counts them.
+
+### Changed
+
+- `telemetry.metric_series` must be at least 53, which was 52 (#606). The default of 1024 is unaffected.
+
 ## [0.31.0] - 2026-12-25
 
 ### Added
