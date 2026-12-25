@@ -13,6 +13,7 @@ mach-std
   <- mach-http
   <- mach-quic
   <- mach-tls
+  <- mach-fetch
 
 mach-crypto
   <- mach-tls
@@ -21,15 +22,21 @@ mach-crypto
 mach-tls
   <- mach-quic
   <- mach-acme
+  <- mach-fetch
   <- hedge
 
 mach-http
   <- mach-acme
+  <- mach-fetch
   <- laurel
   <- hedge
 
 mach-quic
   <- hedge
+
+mach-fetch
+  <- hedge
+  <- applications
 
 mach-acme
   <- hedge
@@ -84,7 +91,11 @@ HTTP owns protocol semantics and wire engines:
 - client and server connection engines
 - routing primitives that do not require the application framework
 
-It does not own daemon configuration, certificates, static-file policy, application sessions, templates, or database integration.
+It does not own an HTTP client, daemon configuration, certificates, static-file policy, application sessions, templates, or database integration.
+
+## `mach-fetch`
+
+Fetch is the HTTP client. It resolves names, connects, verifies the peer, keeps connections for the next request, and reads responses whole or as a stream. Hedge reaches ACME authorities through it, and so do hosted applications and background tasks. It speaks each version through `mach-http`'s engines and has no wire format of its own.
 
 ## `mach-quic`
 

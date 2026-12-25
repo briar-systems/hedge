@@ -314,9 +314,9 @@ per manager on the subsystem's own completion runtime, one protocol decision
 per round, and every wait expressed as a wake time. Nothing in the path blocks
 an accept or a request.
 
-The authority is reached through hedge's outbound client (`hedge.outbound`),
-the same facility hosted code uses, and verified for the URL's host against a
-configured anchor bundle. Every client draws its TLS sessions from one bounded
+The authority is reached through mach-fetch's client (`fetch.client`), the one
+hosted code uses, and verified for the URL's host against a configured anchor
+bundle. Every client draws its TLS sessions from one bounded
 table of mach-tls client sessions, which keeps secret-welded engine state out
 of callback contexts and lets clients on different threads, and active and
 superseded configuration generations, originate independently. A configured

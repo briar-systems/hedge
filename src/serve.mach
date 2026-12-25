@@ -18,8 +18,7 @@ use hedge_idle: hedge.idle;
 use hedge.lifecycle;
 use hedge.listener;
 use hedge_memory: hedge.memory;
-use hedge.operation;
-use h3_session: hedge.protocol.h3.session;
+use h3_session:   hedge.protocol.h3.session;
 use hedge.protocol.prologue;
 use quic_keys:    hedge.protocol.quic.keys;
 use quic_runtime: hedge.protocol.quic.runtime;
@@ -30,16 +29,17 @@ use hedge_storage: hedge.storage;
 use hedge.telemetry;
 use telemetry_health: hedge.telemetry.health;
 use hedge_timer:      hedge.timer;
-use hedge_wake:       hedge.wake;
 use http.core.message;
 use A: std.allocator;
 use std.allocator.page;
 use std.chrono.time;
+use io_wake: std.io.wake;
 use std.net.ip;
 use std.system.panic;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.size.usize;
 use std.types.string.str;
 
@@ -172,7 +172,7 @@ pub rec Runtime {
     # every deadline this worker decides, whichever protocol owns it
     timers: hedge_timer.Wheel;
     # every owner something outside its own io has made runnable again
-    wakes: hedge_wake.Queue;
+    wakes: io_wake.Queue;
     # the TCP slots with work, in the order they got it
     ready_head:     usize;
     ready_tail:     usize;
@@ -308,11 +308,11 @@ pub fun make(
         || active_plan == nil || !plan.sealed(active_plan) || graph == nil
         || !connection.make_storage(?runtime.storage, a, worker)
         || !hedge_timer.make(?runtime.timers, a, clock.monotonic_ns())
-        || !hedge_wake.make(?runtime.wakes, a)
         || !hedge_memory.make(?runtime.memory, graph.limits.memory_bytes, a)
         || !hedge_storage.make_table[Slot](?runtime.slots, a)) {
         ret false;
     }
+    io_wake.init(?runtime.wakes, a);
     runtime.worker        = worker;
     runtime.owns_process  = true;
     runtime.caps          = no_caps();
@@ -613,7 +613,7 @@ fun fail_start(controls: *quic_runtime.ControlView, runtime: *Runtime) bool {
 # the listener's io runtime is what a post from another thread wakes, so the
 # wake queue lets go of it before the listener destroys it
 fun stop_listener(runtime: *Runtime) bool {
-    hedge_wake.detach_runtime(?runtime.wakes);
+    io_wake.detach_runtime(?runtime.wakes);
     ret listener.stop(?runtime.owner);
 }
 
@@ -685,10 +685,7 @@ pub fun start(controls: *quic_runtime.ControlView, runtime: *Runtime, generation
         reuse_port: runtime.reuse_port, endpoints: runtime.endpoints})) { ret false; }
     # another thread's completion (the cache's store worker) reaches this
     # worker through its wake queue, and ends its wait through this runtime
-    if (!hedge_wake.attach_runtime(?runtime.wakes, ?runtime.owner.runtime)) {
-        fail_start(controls, runtime);
-        ret false;
-    }
+    io_wake.attach_runtime(?runtime.wakes, ?runtime.owner.runtime);
     if (runtime.quic != nil && !quic_runtime.bind_admission(runtime.quic,
         listener.admission_manager(?runtime.owner))) {
         fail_start(controls, runtime);
@@ -696,10 +693,6 @@ pub fun start(controls: *quic_runtime.ControlView, runtime: *Runtime, generation
     }
     if (runtime.quic != nil && !quic_runtime.bind_read_on(runtime.quic,
         read_on, (runtime)::ptr)) {
-        fail_start(controls, runtime);
-        ret false;
-    }
-    if (!listener.attach_connections(?runtime.owner, nil, operation.complete)) {
         fail_start(controls, runtime);
         ret false;
     }
@@ -915,7 +908,7 @@ fun admit(runtime: *Runtime, now: time.Instant) usize {
             token, source, runtime.plan, runtime.active_budgets,
             runtime.configured, runtime.limits, owned, policy,
             ?runtime.storage, ?runtime.memory,
-            hedge_wake.waker(?runtime.wakes, tcp_owner(index)), now)) {
+            io_wake.waker(?runtime.wakes, tcp_owner(index)), now)) {
             runtime.rejected = runtime.rejected + 1;
             if (connection.refused_memory(?slot.connection)) {
                 hedge_memory.refuse_connection(?runtime.memory);
@@ -942,7 +935,7 @@ fun admit(runtime: *Runtime, now: time.Instant) usize {
         val allowance: usize          = listener_budget(runtime, source.listener_index);
         val outcome:   budget.Outcome = budget.charge(slot.budgets, allowance,
             $size_of(connection.Connection), now, ?slot.charge,
-            hedge_wake.waker(?runtime.wakes, tcp_owner(index)));
+            io_wake.waker(?runtime.wakes, tcp_owner(index)));
         if (outcome == budget.QUEUED) {
             slot.waiting   = true;
             runtime.queued = runtime.queued + 1;
@@ -994,7 +987,7 @@ fun arm_waiting(runtime: *Runtime, index: usize) {
     var deadline: time.Instant;
     var armed:    hedge_timer.Status = hedge_timer.OK;
     if (budget.deadline(?slot.charge, ?deadline)) {
-        armed = hedge_timer.arm(?runtime.timers, slot.timer, clock.to_ns(deadline));
+        armed = hedge_timer.arm(?runtime.timers, slot.timer, time.instant_to_nsec(deadline));
     }
     or { armed = hedge_timer.disarm(?runtime.timers, slot.timer); }
     if (armed != hedge_timer.OK) {
@@ -1051,10 +1044,13 @@ fun retire(runtime: *Runtime, index: usize) {
     if (runtime.live > 0) { runtime.live = runtime.live - 1; }
 }
 
-val TCP_TAG:  u64 = 0x5443000000000000;
-val TAG_MASK: u64 = 0xffff000000000000;
+# an owner no protocol routes. waking it only gives the worker a turn, which is
+# all a plane that is driven every turn needs
+val PLANE_OWNER: u64 = 0x504c000000000000;
+val TCP_TAG:     u64 = 0x5443000000000000;
+val TAG_MASK:    u64 = 0xffff000000000000;
 # the wheel entry the runtime itself owns for the previous generation's drain;
-# the plane's entry is owned by hedge_wake.PLANE_OWNER, the owner its wakes use
+# the plane's entry is owned by PLANE_OWNER, the owner its wakes use
 val DRAIN_OWNER: u64 = 0x5244000000000000;
 # the wheel entry for the shutdown's drain deadline. firing it only ends the
 # wait: the turn's advance_shutdown steps the sequence past the deadline
@@ -1096,13 +1092,13 @@ fun take_ready(runtime: *Runtime) usize {
 
 # a waker for the plane, held by whatever completes on the worker's driver
 # outside a connection
-pub fun plane_waker(runtime: *Runtime) hedge_wake.Waker {
-    ret hedge_wake.waker(?runtime.wakes, hedge_wake.PLANE_OWNER);
+pub fun plane_waker(runtime: *Runtime) io_wake.Waker {
+    ret io_wake.waker(?runtime.wakes, PLANE_OWNER);
 }
 
 fun has_ready(runtime: *Runtime) bool {
     ret runtime.ready_head != NO_SLOT || runtime.plane_due
-        || hedge_wake.pending(?runtime.wakes)
+        || io_wake.pending(?runtime.wakes)
         || hedge_memory.has_woken(?runtime.memory);
 }
 
@@ -1112,14 +1108,14 @@ fun route_owner(controls: *quic_runtime.ControlView, runtime: *Runtime, owner: u
     woken_call: u32) {
     if (owns_tcp(owner)) {
         val index: usize = (owner & ~TAG_MASK)::usize;
-        if (woken_call != hedge_wake.NO_CALL
+        if (woken_call != io_wake.NO_CALL
             && index < hedge_storage.table_capacity[Slot](?runtime.slots)) {
             val slot: *Slot = slot_at(runtime, index);
             if (slot.live) { connection.stir(?slot.connection, woken_call); }
         }
         mark_ready(runtime, index);
     }
-    or (owner == hedge_wake.PLANE_OWNER) { runtime.plane_due = true; }
+    or (owner == PLANE_OWNER) { runtime.plane_due = true; }
     or (quic_runtime.owns(owner) && runtime.quic != nil && !runtime.quic_released) {
         quic_runtime.wake(controls, runtime.quic, owner, woken_call);
     }
@@ -1141,15 +1137,24 @@ fun route_funded(controls: *quic_runtime.ControlView, runtime: *Runtime, owner: 
     or (quic_runtime.owns(owner) && runtime.quic != nil && !runtime.quic_released) {
         quic_runtime.funded(controls, runtime.quic, owner);
     }
-    or { route_owner(controls, runtime, owner, hedge_wake.NO_CALL); }
+    or { route_owner(controls, runtime, owner, io_wake.NO_CALL); }
+}
+
+fun memory_ok(outcome: err[A.Error]) bool {
+    ret sel outcome.ok;
+}
+
+# settle what other threads posted. a post no wake could be queued for stays
+# posted, and the next turn goes on with it
+fun receive_wakes(runtime: *Runtime) {
+    val received: err[A.Error] = io_wake.receive(?runtime.wakes);
+    if (sel received.err) { runtime.teardown_failures = runtime.teardown_failures + 1; }
 }
 
 # hand every woken owner to the protocol that owns it, whether a waiter woke it
 # or the buffer pool funded its account again
 fun route_wakes(controls: *quic_runtime.ControlView, runtime: *Runtime) {
-    if (!hedge_wake.receive(?runtime.wakes)) {
-        runtime.teardown_failures = runtime.teardown_failures + 1;
-    }
+    receive_wakes(runtime);
     var owners: [WAKE_BATCH]u64;
     for {
         val funded: usize = hedge_memory.woken(?runtime.memory, ?owners[0], WAKE_BATCH);
@@ -1160,9 +1165,9 @@ fun route_wakes(controls: *quic_runtime.ControlView, runtime: *Runtime) {
         }
         if (funded < WAKE_BATCH) { brk; }
     }
-    var wakes: [WAKE_BATCH]hedge_wake.Wake;
+    var wakes: [WAKE_BATCH]io_wake.Wake;
     for {
-        val taken: usize = hedge_wake.take(?runtime.wakes, ?wakes[0], WAKE_BATCH);
+        val taken: usize = io_wake.take(?runtime.wakes, ?wakes[0], WAKE_BATCH);
         var i:     usize = 0;
         for (i < taken) {
             route_owner(controls, runtime, wakes[i].owner, wakes[i].call);
@@ -1203,7 +1208,7 @@ fun drive(runtime: *Runtime, index: usize, now: time.Instant) bool {
             runtime.teardown_failures = runtime.teardown_failures + 1;
         }
     }
-    connection.expire(?slot.connection, clock.to_ns(now));
+    connection.expire(?slot.connection, time.instant_to_nsec(now));
     val progress: connection.Step = connection.advance(?slot.connection, now);
     if (progress == connection.STEP_DONE || progress == connection.STEP_ERROR) {
         retire(runtime, index);
@@ -1211,7 +1216,7 @@ fun drive(runtime: *Runtime, index: usize, now: time.Instant) bool {
     }
     if (progress == connection.STEP_PROGRESS) { mark_ready(runtime, index); }
     arm_slot(runtime, index);
-    note_wait(runtime, index, clock.to_ns(now));
+    note_wait(runtime, index, time.instant_to_nsec(now));
     ret false;
 }
 
@@ -1287,8 +1292,8 @@ fun fire_timers(controls: *quic_runtime.ControlView, runtime: *Runtime, now_ns: 
                 && !runtime.quic_released) {
                 quic_runtime.fire(controls, runtime.quic, owners[i], now_ns);
             }
-            or (owners[i] == DRAIN_OWNER)            { cancel_previous(runtime); }
-            or (owners[i] == hedge_wake.PLANE_OWNER) { runtime.plane_due = true; }
+            or (owners[i] == DRAIN_OWNER) { cancel_previous(runtime); }
+            or (owners[i] == PLANE_OWNER) { runtime.plane_due = true; }
             i = i + 1;
         }
         total = total + fired;
@@ -1315,7 +1320,7 @@ fun drive_plane(runtime: *Runtime, now: time.Instant) {
     if (runtime.plane_deadline(runtime.plane_ctx, ?deadline)) {
         # the entry is claimed at the first deadline there is to hold
         if (runtime.plane_timer.index == hedge_timer.NONE) {
-            runtime.plane_timer = hedge_timer.claim(?runtime.timers, hedge_wake.PLANE_OWNER);
+            runtime.plane_timer = hedge_timer.claim(?runtime.timers, PLANE_OWNER);
         }
         armed = hedge_timer.STALE;
         if (runtime.plane_timer.index != hedge_timer.NONE) {
@@ -1343,7 +1348,7 @@ pub fun poll(controls: *quic_runtime.ControlView, runtime: *Runtime, timeout_ms:
     val poll_started_at: time.Instant = clock.instant();
     var deadline:        u64          = 0;
     if (hedge_timer.next_deadline(?runtime.timers, ?deadline)) {
-        val current: u64 = clock.to_ns(poll_started_at);
+        val current: u64 = time.instant_to_nsec(poll_started_at);
         var wait_ms: u64 = 0;
         if (deadline > current) {
             val remaining: u64 = deadline - current;
@@ -1552,7 +1557,7 @@ fun signal_list(runtime: *Runtime, list: *LiveList) bool {
 # the monotonic instant the shutdown's drain is cut at, or now for a drain the
 # configuration gives no time
 fun shutdown_drain_ns(runtime: *Runtime) u64 {
-    if (runtime.shutdown.has_deadline) { ret clock.to_ns(runtime.shutdown.deadline); }
+    if (runtime.shutdown.has_deadline) { ret time.instant_to_nsec(runtime.shutdown.deadline); }
     ret clock.monotonic_ns();
 }
 
@@ -1639,7 +1644,7 @@ pub fun begin_shutdown(controls: *quic_runtime.ControlView, runtime: *Runtime, n
         runtime.shutdown_timer = hedge_timer.claim(?runtime.timers, SHUTDOWN_OWNER);
         if (runtime.shutdown_timer.index == hedge_timer.NONE
             || hedge_timer.arm(?runtime.timers, runtime.shutdown_timer,
-            clock.after_ns(clock.to_ns(now), runtime.drain_timeout_ns))
+            clock.after_ns(time.instant_to_nsec(now), runtime.drain_timeout_ns))
             != hedge_timer.OK) {
             runtime.teardown_failures = runtime.teardown_failures + 1;
         }
@@ -1925,7 +1930,7 @@ pub fun stop(controls: *quic_runtime.ControlView, runtime: *Runtime) bool {
                         || !release_pool(runtime)
                         || !hedge_timer.destroy(?runtime.timers)
                         || !hedge_memory.destroy(?runtime.memory)
-                        || !hedge_wake.destroy(?runtime.wakes)) {
+                        || !memory_ok(io_wake.dnit(?runtime.wakes))) {
                         runtime.teardown_failures = runtime.teardown_failures + 1;
                     }
                 }
@@ -1985,10 +1990,8 @@ pub fun stop(controls: *quic_runtime.ControlView, runtime: *Runtime) bool {
             # what another thread completed for the plane is settled here, on
             # this thread, before the plane looks at it
             var idle: bool = listener.dispatched(?runtime.owner) == dispatched
-                && !hedge_wake.posted(?runtime.wakes);
-            if (!hedge_wake.receive(?runtime.wakes)) {
-                runtime.teardown_failures = runtime.teardown_failures + 1;
-            }
+                && !io_wake.posted(?runtime.wakes);
+            receive_wakes(runtime);
             if (!idle) { deadline = clock.after_ns(clock.monotonic_ns(), runtime.stop_timeout_ns); }
             val settled: time.Instant = clock.instant();
             if (runtime.plane::usize != 0) {

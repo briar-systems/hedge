@@ -67,7 +67,7 @@ mach test . --all
 
 ## Related projects
 
-Hedge is built from libraries that work without it, such as [mach-http](https://github.com/briar-systems/mach-http), [mach-tls](https://github.com/briar-systems/mach-tls) and [mach-quic](https://github.com/briar-systems/mach-quic). [Laurel](https://github.com/briar-systems/laurel) is a web framework that runs in it through [graft](https://github.com/briar-systems/graft). [Project boundaries](doc/PROJECTS.md) says which one owns what.
+Hedge is built from libraries that work without it, such as [mach-http](https://github.com/briar-systems/mach-http), [mach-tls](https://github.com/briar-systems/mach-tls), [mach-quic](https://github.com/briar-systems/mach-quic) and [mach-fetch](https://github.com/briar-systems/mach-fetch). [Laurel](https://github.com/briar-systems/laurel) is a web framework that runs in it through [graft](https://github.com/briar-systems/graft). [Project boundaries](doc/PROJECTS.md) says which one owns what.
 
 ## License
 
