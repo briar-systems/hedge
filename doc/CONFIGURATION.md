@@ -473,9 +473,9 @@ room the others leave.
   is a limit and not a reservation: a connection borrows a stream's memory when
   the stream opens and returns it when it ends. hedge never offers more streams
   than the connection's memory funds, about 44 KiB for each over HTTP/2 and
-  85 KiB over HTTP/3, the transport's part included.
+  77 KiB over HTTP/3, the transport's part included.
 
-A connection that may hold 2 MiB funds about 33 requests over HTTP/2 and 9 over
+A connection that may hold 2 MiB funds about 33 requests over HTTP/2 and 11 over
 HTTP/3.
 
 A connection's budget is split into lanes:
@@ -502,7 +502,7 @@ A connection's budget is split into lanes:
 
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
 request with the longest head allowed, answered with the longest one allowed. With the
-default limits that takes 523 KiB, and 956 KiB when a listener serves QUIC. It also fails when a configured
+default limits that takes 523 KiB, and 940 KiB when a listener serves QUIC. It also fails when a configured
 `memory_bytes` is smaller than one connection's share, or when `max_connections` shares would exceed it.
 
 When memory runs short, hedge sheds load on purpose, so the connections it
