@@ -6,6 +6,7 @@ machine is a different number.
 
 | run | hedge | notes |
 | --- | --- | --- |
+| [2026-12-25-D00-0.33.0](2026-12-25-D00-0.33.0.md) | 0.33.0 | the machine was busier than in the run before, most of all during HTTP/3, so compare the servers in it with each other only |
 | [2026-12-25-D00-0.31.0](2026-12-25-D00-0.31.0.md) | 0.31.0 | the machine was in ordinary use, so the rates of all three servers are lower than in the run before. CPU per request compares |
 | [2026-12-24-D00-0.28.0](2026-12-24-D00-0.28.0.md) | 0.28.0 | the third run of the day, started and finished with nothing else busy on the machine |
 | [2026-12-24-D00-0.27.0](2026-12-24-D00-0.27.0.md) | 0.27.0 | the second run of a day carries its hedge version in the name. Built with mach 8.24.6 where the one before used 8.24.5 |
