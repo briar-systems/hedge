@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-25
+
 ### Fixed
 
 - **A body without a stated length no longer costs an HTTP/1.1 client its connection (#623).** An application's body, and one an upstream sent chunked, went out with neither a `Content-Length` nor chunking, so only the close ended it. hedge now states the length where it is known and sends the rest chunked.
