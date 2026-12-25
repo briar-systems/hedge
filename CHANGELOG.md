@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The access log costs 3 to 4 µs of CPU a request and cost about 9 (#590). Its writer lets the records of a busy server gather for about half a millisecond and writes them together, where it was woken for nearly every one. A record that comes alone is written at once.
+- `telemetry.log_queue_depth` is 512 by default and was 256 (#590), which takes about 2 MiB more once the log has been used. A server at the most requests it can answer lost 1% to 2% of its access log to a full queue, and loses up to 0.2%.
+- A request's header fields are read once as they come in and once as they go out, and no longer by every layer between (briar-systems/mach-http#288).
+
+### Dependencies
+
+- mach-std `^11.9.0` and mach-http `^0.30.4`.
+
 ## [0.30.0] - 2026-12-24
 
 ### Added

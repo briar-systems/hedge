@@ -74,11 +74,11 @@ pin_quic="${LOAD_SCALE_PIN_QUIC:-37116}"
 # linux-x86_64, at 1k, 10k and 20k connections (#235), where TCP kept 2,320,
 # 3,928 and 3,932 KiB and TLS 2,820, 4,428 and 4,440 KiB.
 #
-# telemetry's log queue: log_queue_depth (256 by default) records of
+# telemetry's log queue: log_queue_depth (512 by default) records of
 # std.log.sink.QueuedRecord (8,192 bytes of record and its length). it is
 # allocated at start and its pages become resident as access-log records
 # first pass through it, so it is charged once whatever the peak
-KEEP_LOG_QUEUE=$((256 * 8200))
+KEEP_LOG_QUEUE=$((512 * 8200))
 # the slack a peak leaves in std's tables: one empty chunk above the lowest,
 # kept on purpose so a load crossing a chunk boundary never reallocates
 # (mach-std#868 for io.runtime, #874 for net.async). io.runtime's slots
