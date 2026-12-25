@@ -83,7 +83,6 @@ pub val STREAM_PENDING_ENTRIES: usize = 32;
 pub val STAGE_BYTES: usize = 16384;
 # the most frames one write carries, which is a full batch of TLS records
 pub val BATCH_BYTES:            usize = hedge_memory.TLS_BATCH_RECORDS * 16384;
-pub val REQUEST_FIELD_SLOTS:    usize = 40;
 pub val RESPONSE_FIELD_SLOTS:   usize = head.FIELD_SLOTS;
 pub val RESPONSE_TRAILER_SLOTS: usize = head.TRAILER_SLOTS;
 pub val INFORMATIONAL_SLOTS:    usize = 4;
@@ -140,9 +139,6 @@ rec Slot {
     body:              Body;
     request:           message.Request;
     response:          message.Response;
-    request_items:     [REQUEST_FIELD_SLOTS]field.Field;
-    request_fields:    field.Fields;
-    request_trailers:  field.Fields;
     response_fields:   [RESPONSE_FIELD_SLOTS]field.Field;
     response_trailers: [RESPONSE_TRAILER_SLOTS]field.Field;
     informationals:    [INFORMATIONAL_SLOTS]message.Informational;
@@ -456,19 +452,33 @@ pub fun release_status(sessions: *storage.Table[Session], index: usize) ReleaseS
 pub fun config_from(limits: message.Limits, max_streams: usize,
     timeouts: Timeouts) engine_h2.Config {
     var configured: engine_h2.Config = engine_h2.config_default();
-    configured.max_streams                   = max_streams;
-    configured.local.max_concurrent_streams  = max_streams::u32;
-    configured.local.enable_push             = 0;
-    configured.local.max_frame_size          = FRAME_PAYLOAD_BYTES::u32;
-    configured.max_frame_payload             = FRAME_PAYLOAD_BYTES;
-    configured.hpack.max_header_count        = STREAM_FIELD_SLOTS;
-    configured.hpack.max_encoded_block_bytes = HEADER_OUTPUT_BYTES;
+    configured.max_streams                  = max_streams;
+    configured.local.max_concurrent_streams = max_streams::u32;
+    configured.local.enable_push            = 0;
+    configured.local.max_frame_size         = FRAME_PAYLOAD_BYTES::u32;
+    configured.max_frame_payload            = FRAME_PAYLOAD_BYTES;
     if (configured.hpack.max_dynamic_table_bytes > TABLE_STORAGE_BYTES) {
         configured.hpack.max_dynamic_table_bytes = TABLE_STORAGE_BYTES;
     }
-    if (configured.hpack.max_header_list_bytes > STREAM_STRING_BYTES) {
-        configured.hpack.max_header_list_bytes = STREAM_STRING_BYTES;
-    }
+    # a request's head may be as long as is configured, and few outgrow the room a
+    # stream has at first. a block past its limit ends the connection, so it may be
+    # twice as long as the head it can hold, and most that hold more are answered
+    val head_bytes: usize = limits.request_fields.max_bytes;
+    configured.hpack.max_header_count = limits.request_fields.max_count
+        + pseudo.REQUEST_PSEUDO_FIELDS;
+    configured.hpack.max_header_list_bytes   = head_bytes;
+    configured.hpack.max_string_bytes        = head_bytes;
+    configured.hpack.max_encoded_block_bytes = 2 * head_bytes;
+    configured.first_header_count            = STREAM_FIELD_SLOTS;
+    configured.first_header_bytes            = STREAM_STRING_BYTES;
+    configured.report_oversized              = true;
+    # and a response's as long as its names have room to be written in lowercase
+    configured.outbound_hpack = hpack.Limits{
+        max_header_list_bytes:   names.NAME_BYTES,
+        max_header_count:        STREAM_FIELD_SLOTS,
+        max_string_bytes:        names.NAME_BYTES,
+        max_encoded_block_bytes: HEADER_OUTPUT_BYTES,
+    };
     configured.local.header_table_size    = configured.hpack.max_dynamic_table_bytes::u32;
     configured.local.max_header_list_size = configured.hpack.max_header_list_bytes::u32;
     configured.write_bytes                = FRAME_PAYLOAD_BYTES + 9;
@@ -497,20 +507,30 @@ pub fun config_from(limits: message.Limits, max_streams: usize,
 pub fun set_bytes() usize {
     var source: buffers.Source = hedge_memory.measurement_source();
     ret hedge_memory.charged($size_of(Slot))
-        + engine_h2.stream_footprint(?source, measured_config(INITIAL_STREAMS));
+        + engine_h2.stream_footprint(?source,
+        measured_config(message.limits_default().request_fields, INITIAL_STREAMS));
 }
 
 # the most I/O-lane bytes an HTTP/2 session's engine borrows at once while it
 # serves `max_streams` streams
-pub fun connection_bytes(max_streams: usize) usize {
+pub fun connection_bytes(fields: field.Limits, max_streams: usize) usize {
     var source: buffers.Source = hedge_memory.measurement_source();
-    ret engine_h2.connection_footprint(?source, measured_config(max_streams));
+    ret engine_h2.connection_footprint(?source, measured_config(fields, max_streams));
+}
+
+# what a stream borrows beside its set for a request whose fields are as long as
+# `fields` lets them be
+pub fun long_head_bytes(fields: field.Limits) usize {
+    var source: buffers.Source = hedge_memory.measurement_source();
+    ret engine_h2.wide_footprint(?source, measured_config(fields, INITIAL_STREAMS));
 }
 
 # the engine measures only a config it would run, and no buffer it borrows
 # depends on a timeout
-fun measured_config(max_streams: usize) engine_h2.Config {
-    ret config_from(message.limits_default(), max_streams,
+fun measured_config(fields: field.Limits, max_streams: usize) engine_h2.Config {
+    var limits: message.Limits = message.limits_default();
+    limits.request_fields = fields;
+    ret config_from(limits, max_streams,
         Timeouts{header_ns: 1, request_ns: 1, idle_ns: 1, write_ns: 1});
 }
 
@@ -690,36 +710,6 @@ fun body_release(context: ptr) {
 
 # --- exchange construction ---
 
-# the regular fields are copied out of the engine's decoding storage into the
-# slot's own, and `:authority` is written back as a Host field.
-#
-# RFC 9113 makes `:authority` the authority of the request, and every part of
-# hedge that asks who a request was addressed to reads a Host field: the router,
-# the proxy's forwarded metadata, the access log. translating once here is what
-# keeps HTTP/2 requests routable by the same virtual-host rules as HTTP/1.
-fun copy_fields(slot: *Slot, block: engine_h2.HeaderBlock,
-    limits: field.Limits) bool {
-    slot.request_fields = field.init(?slot.request_items[0], REQUEST_FIELD_SLOTS,
-        limits);
-    if (!slot.request_fields.valid) { ret false; }
-    var has_host: bool  = false;
-    var i:        usize = block.regular_offset;
-    for (i < block.count) {
-        if (field.name_equal(block.fields[i].name, view.view("host", 4))) {
-            has_host = true;
-        }
-        if (field.append(?slot.request_fields, block.fields[i]) != field.ADD_OK) {
-            ret false;
-        }
-        i = i + 1;
-    }
-    if (has_host || block.authority.len == 0) { ret true; }
-    ret field.append(?slot.request_fields, field.Field{
-        name:      view.view("host", 4), value: block.authority,
-        sensitive: false
-    }) == field.ADD_OK;
-}
-
 fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     now: time.Instant) bool {
     session.requests = session.requests + 1;
@@ -733,7 +723,9 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     # wheel entry is what enforces it on a service that submits no io
     if (!operation_ok(cancel.make_child(?slot.scope, session.engine_scope,
         clock.deadline(slot.deadline_ns)))) { ret false; }
-    slot.scope_live            = true;
+    slot.scope_live = true;
+    val requested: pseudo.Head = pseudo.head_of(event.headers,
+        event.kind == engine_h2.EVENT_REQUEST_OVERSIZED, session.limits);
     slot.body.session          = session;
     slot.body.slot             = slot;
     slot.body.pending_output   = nil;
@@ -750,7 +742,7 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     var framing: declared.Framing = declared.Framing.open{};
     if (length_known) { framing = declared.Framing.bytes{length}; }
     val taken: declared.Declared = declared.of_request(
-        pseudo.method_of(event.headers.method).kind, framing, session.limits.request_body);
+        requested.method.kind, framing, session.limits.request_body);
     slot.body.reader = body.init_reader(
         (?slot.body)::ptr,
         body_read,
@@ -766,12 +758,9 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
         ?slot.scope,
     );
     if (!slot.body.reader.valid) { ret false; }
-    if (!copy_fields(slot, event.headers, session.limits.request_fields)) {
-        ret false;
-    }
-    slot.body.expectation = expect.of_request(message.version_h2(), ?slot.request_fields,
+    var fields: field.Fields = requested.fields;
+    slot.body.expectation = expect.of_request(message.version_h2(), ?fields,
         !length_known || length != 0);
-    slot.request_trailers = field.init(nil, 0, session.limits.request_trailers);
     var metadata: message.Metadata;
     metadata.version    = message.version_h2();
     metadata.secure     = session.secure;
@@ -783,9 +772,9 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     metadata.deadline    = clock.deadline(slot.deadline_ns);
     # the engine binds an exchange only when its request index is the stream id
     metadata.request_index = event.stream_id::u64;
-    if (!message.init_request(?slot.request, pseudo.method_of(event.headers.method),
-        pseudo.target_of(event.headers.path), metadata, slot.request_fields,
-        slot.request_trailers, ?slot.body.reader, event.generation,
+    if (!message.init_request(?slot.request, requested.method, requested.target, metadata,
+        fields, field.init(nil, 0, session.limits.request_trailers),
+        ?slot.body.reader, event.generation,
         session.limits)) { ret false; }
     if (!message.init_response(?slot.response, ?slot.response_fields[0],
         RESPONSE_FIELD_SLOTS, ?slot.response_trailers[0], RESPONSE_TRAILER_SLOTS,
@@ -806,7 +795,8 @@ fun make_exchange(session: *Session, slot: *Slot, event: engine_h2.Event,
     if (!call.bind(?slot.active_call, ?slot.exchange, ?slot.memory, ?slot.trace,
         session.plan.generation, session.listener_name, session.vouched,
         hedge_wake.for_call(session.waker, slot.id))) { ret false; }
-    call.refuse(?slot.active_call, taken.refusal);
+    if (requested.refusal != 0) { call.refuse(?slot.active_call, requested.refusal); }
+    or                          { call.refuse(?slot.active_call, taken.refusal); }
     slot.exchange_live = true;
     ret true;
 }
@@ -1162,7 +1152,8 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         session.state = CLOSING;
         ret STEP_DONE;
     }
-    if (event.kind == engine_h2.EVENT_REQUEST_HEADERS) {
+    if (event.kind == engine_h2.EVENT_REQUEST_HEADERS
+        || event.kind == engine_h2.EVENT_REQUEST_OVERSIZED) {
         ret open_stream(session, event, now);
     }
     if (event.kind == engine_h2.EVENT_DATA) {
@@ -1923,7 +1914,7 @@ test config_from__stream_bound_and_timeouts {
         || configured.local.max_concurrent_streams != 1) { ret 1; }
     # a header list whose names outgrow the lowering scratch is over the list
     # limit too, so the scratch never refuses one HTTP/2 could send (#376)
-    if (configured.hpack.max_header_list_bytes > names.NAME_BYTES) { ret 5; }
+    if (configured.outbound_hpack.max_header_list_bytes > names.NAME_BYTES) { ret 5; }
     ret 0;
 }
 
@@ -1932,6 +1923,12 @@ test config_from__stream_bound_and_timeouts {
 test set_bytes__counts_the_engine {
     val record: usize = hedge_memory.charged($size_of(Slot));
     if (set_bytes() < record + STREAM_ENCODED_BYTES + STREAM_STRING_BYTES) { ret 1; }
-    if (connection_bytes(100) <= connection_bytes(INITIAL_STREAMS))        { ret 2; }
+    val fields: field.Limits = message.limits_default().request_fields;
+    if (connection_bytes(fields, 100) <= connection_bytes(fields, INITIAL_STREAMS)) { ret 2; }
+    # a stream's set is one size whatever a head may be, and only a long one adds to it
+    val longer: field.Limits = field.limits(fields.max_count, 65536, 65536, 65536);
+    if (long_head_bytes(longer) < 65536 || long_head_bytes(longer) <= long_head_bytes(fields)) {
+        ret 3;
+    }
     ret 0;
 }

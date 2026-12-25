@@ -15,7 +15,7 @@ point of hedge. Each directory pairs with a row of the registry in
 | | `arrivals` | `protocol.quic.arrivals`: `class_of`, `hold`, `take` |
 | | `stateless` | `protocol.quic.sends`: `claim`, `release` |
 | | `pending-initial` | `protocol.quic.holding`: `hold`, `release`, `move` |
-| | `h3-request-headers` | `protocol.h3.session.copy_request_fields` |
+| | `h3-request-headers` | `protocol.pseudo.head_of` |
 | | `h3-response-headers` | `protocol.head.of_response`, which HTTP/2 uses too |
 | request line and headers | `pseudo-method`, `pseudo-target` | `protocol.pseudo.method_of`, `target_of`, for HTTP/2 and HTTP/3 |
 | | `dispatch` | `dispatch.plan.match` against a fixed plan |

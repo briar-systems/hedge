@@ -23,10 +23,12 @@ use std.types.bool.bool;
 use std.types.option.opt;
 use std.types.size.usize;
 
-# hedge's own HTTP/1 parser bounds beside the configured ones
-pub val LINE_BYTES:     usize = 4096;
-pub val TRAILER_FIELDS: usize = 16;
-pub val TRAILER_BYTES:  usize = 8192;
+# hedge's own HTTP/1 parser bounds beside the configured ones. a chunk's line, and
+# what a start line holds beside its target: a method, a version and the spaces
+pub val CHUNK_LINE_BYTES: usize = 4096;
+val     START_LINE_BYTES: usize = 64;
+pub val TRAILER_FIELDS:   usize = 16;
+pub val TRAILER_BYTES:    usize = 8192;
 # a serialized response head
 pub val SCRATCH_BYTES: usize = 16384;
 # the least I/O lane, for the read, write, and staging buffers of every engine a
@@ -59,13 +61,20 @@ pub fun h1_limits(limits: *schema.Limits) parser.Limits {
     parsing.max_header_bytes = limits.max_header_bytes;
     parsing.max_headers      = limits.max_header_count;
     # the body's reader bounds it, so that a longer one can be answered
-    parsing.max_body_bytes    = (-1)::u64;
-    parsing.max_start_line    = LINE_BYTES;
-    parsing.max_header_line   = LINE_BYTES;
-    parsing.max_chunk_line    = LINE_BYTES;
+    parsing.max_body_bytes = (-1)::u64;
+    # a line is read where it stays, so one may be as long as all of them
+    parsing.max_start_line    = parsing.max_target_bytes + START_LINE_BYTES;
+    parsing.max_header_line   = limits.max_header_bytes;
+    parsing.max_chunk_line    = CHUNK_LINE_BYTES;
     parsing.max_trailers      = TRAILER_FIELDS;
     parsing.max_trailer_bytes = TRAILER_BYTES;
     ret parsing;
+}
+
+# the bounds of a request's fields, over any protocol
+pub fun request_fields(limits: *schema.Limits) field.Limits {
+    ret field.limits(limits.max_header_count, limits.max_header_bytes,
+        limits.max_header_bytes, limits.max_header_bytes);
 }
 
 # parsed target, field and trailer bytes of one request
@@ -76,7 +85,7 @@ pub fun h1_storage_bytes(parsing: parser.Limits) usize {
 # what one HTTP/1 request slot borrows, all or nothing
 pub fun h1_set_bytes(limits: *schema.Limits) usize {
     val parsing: parser.Limits = h1_limits(limits);
-    ret LINE_BYTES + h1_storage_bytes(parsing)
+    ret h1_storage_bytes(parsing)
         + (parsing.max_headers + parsing.max_trailers) * $size_of(field.Field)
         + SCRATCH_BYTES;
 }
@@ -122,7 +131,7 @@ pub fun io_bytes(limits: *schema.Limits) usize {
     val streams: usize = lesser(limits.max_concurrent_streams,
         (total - fixed_bytes()) / h2.set_bytes());
     if (streams == 0) { ret IO_BUDGET; }
-    val needed: usize = h2.connection_bytes(streams);
+    val needed: usize = h2.connection_bytes(request_fields(limits), streams);
     if (needed > IO_BUDGET) { ret needed; }
     ret IO_BUDGET;
 }
@@ -132,7 +141,7 @@ pub fun io_bytes(limits: *schema.Limits) usize {
 # connection too small for it reads no further until the service does
 fun kept_bytes(limits: *schema.Limits) usize {
     val total: usize = connection_bytes(limits);
-    val taken: usize = memory.TLS_BUDGET + io_bytes(limits) + per_stream_bytes(limits);
+    val taken: usize = memory.TLS_BUDGET + io_bytes(limits) + most_request_bytes(limits);
     if (total <= taken) { ret 0; }
     ret lesser(window(total / RECEIVE_DIVISOR), total - taken);
 }
@@ -148,10 +157,19 @@ fun lesser(a: usize, b: usize) usize {
 }
 
 # the streams an HTTP/2 connection offers: what is configured, as far as its
-# request lane funds them
+# request lane funds them beside one with a long head
 pub fun h2_streams(limits: *schema.Limits) usize {
-    ret lesser(limits.max_concurrent_streams,
-        memory.request_capacity(budgets(limits), h2.set_bytes()));
+    ret lesser(limits.max_concurrent_streams, streams_beside(budgets(limits),
+        h2.set_bytes(), h2.long_head_bytes(request_fields(limits))));
+}
+
+# how many sets of `set_bytes` a request lane funds when one of them borrows
+# `long_bytes` more. a second long head waits for no one: its stream is refused
+# where the lane is full, and the client may send it again
+fun streams_beside(split: memory.Budgets, set_bytes: usize, long_bytes: usize) usize {
+    val lane: usize = split.lanes[memory.LANE_REQUEST::usize];
+    if (lane < long_bytes) { ret 0; }
+    ret (lane - long_bytes) / set_bytes;
 }
 
 # what a QUIC connection offers its peer
@@ -198,14 +216,15 @@ pub fun apply_offer(config: *assembly.Config, offer: *Offer) {
 # records grow with the requests offered, so the offer is the most requests that
 # fit beside what they need. it is zero requests when the cap funds none
 pub fun quic_plan(limits: *schema.Limits) QuicPlan {
-    val total: usize = connection_bytes(limits);
-    var least: usize = 0;
-    var most:  usize = lesser(limits.max_concurrent_streams, h3.MAX_REQUESTS);
+    val total:     usize = connection_bytes(limits);
+    val long_head: usize = h3.long_head_bytes(request_fields(limits));
+    var least:     usize = 0;
+    var most:      usize = lesser(limits.max_concurrent_streams, h3.MAX_REQUESTS);
     for (least < most) {
         val middle: usize          = least + (most - least + 1) / 2;
         val split:  memory.Budgets = quic_budgets(quic_offer(middle, total), total);
-        if (memory.request_capacity(split, h3.set_bytes()) >= middle) { least = middle; }
-        or                                                            { most = middle - 1; }
+        if (streams_beside(split, h3.set_bytes(), long_head) >= middle) { least = middle; }
+        or                                                              { most = middle - 1; }
     }
     val offer: Offer = quic_offer(least, total);
     ret QuicPlan{offer: offer, budgets: quic_budgets(offer, total)};
@@ -233,9 +252,21 @@ pub fun per_stream_bytes(limits: *schema.Limits) usize {
     ret most;
 }
 
-# whether one connection's budget funds its fixed lanes and a request set
+# the most one request can borrow, over the protocol where that is the most. an
+# HTTP/1 request's set has room for the longest head there is
+pub fun most_request_bytes(limits: *schema.Limits) usize {
+    val fields:   field.Limits = request_fields(limits);
+    var most:     usize        = h1_set_bytes(limits);
+    val h2_bytes: usize        = h2.set_bytes() + h2.long_head_bytes(fields);
+    val h3_bytes: usize        = h3.set_bytes() + h3.long_head_bytes(fields);
+    if (h2_bytes > most) { most = h2_bytes; }
+    if (h3_bytes > most) { most = h3_bytes; }
+    ret most;
+}
+
+# whether one connection's budget funds its fixed lanes and any request there is
 pub fun funds_request(limits: *schema.Limits) bool {
-    ret memory.request_capacity(budgets(limits), per_stream_bytes(limits)) != 0;
+    ret memory.request_capacity(budgets(limits), most_request_bytes(limits)) != 0;
 }
 
 test budgets__limit_share_and_cap {
@@ -275,11 +306,12 @@ test budgets__configured_connection {
     schema.reset_graph(graph);
     val limits: *schema.Limits = ?graph.limits;
     # a configured budget is both the share and the cap
-    limits.connection_memory_bytes = fixed_bytes() + per_stream_bytes(limits);
+    val least: usize = memory.TLS_BUDGET + io_bytes(limits) + most_request_bytes(limits);
+    limits.connection_memory_bytes = least;
     if (!funds_request(limits) || share_bytes(limits) != limits.connection_memory_bytes
         || connection_bytes(limits) != limits.connection_memory_bytes
         || h2_streams(limits) == 0) { ret 1; }
-    limits.connection_memory_bytes = fixed_bytes() + per_stream_bytes(limits) - 1;
+    limits.connection_memory_bytes = fixed_bytes() + most_request_bytes(limits) - 1;
     if (funds_request(limits)) { ret 2; }
     # the lanes of a budget never sum past it, however many streams it offers
     limits.connection_memory_bytes = 4194304;
@@ -287,7 +319,8 @@ test budgets__configured_connection {
     if (split.lanes[memory.LANE_TLS::usize] + split.lanes[memory.LANE_IO::usize]
         + split.lanes[memory.LANE_RECEIVE::usize]
         + split.lanes[memory.LANE_REQUEST::usize] != 4194304
-        || split.lanes[memory.LANE_IO::usize] < h2.connection_bytes(h2_streams(limits))) { ret 3; }
+        || split.lanes[memory.LANE_IO::usize] < h2.connection_bytes(request_fields(limits),
+        h2_streams(limits))) { ret 3; }
     ret 0;
 }
 
