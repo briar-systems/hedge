@@ -23,7 +23,7 @@ point of hedge. Each directory pairs with a row of the registry in
 | | `trace` | `telemetry.trace.parse` and `parse_bounded` |
 | | `admin` | `telemetry.admin.handle` and `authenticate_bearer` |
 | HTTP semantics | `range` | `http.range.resolve` |
-| | `http-date` | `http.date.parse` |
+| | `http-date` | `http.core.date.parse` |
 | | `cache-control` | `http.cache_control.parse`, and `cache.policy.reuse` under the result |
 | | `validator` | `http.validator.strong_match`, `weak_match` and `evaluate` |
 | | `cache-key`, `vary` | `cache.key.make`, `select`, `matches` |

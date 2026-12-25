@@ -26,3 +26,7 @@ certificate profile when an order names neither, so the issued lifetime varies
 between runs. A test that compares a renewal lead against the issued lifetime
 is a coin toss, and it presents as flakiness rather than as a configuration
 problem. State the lead in the test instead.
+
+`harness/by-name.sh` runs the built hedge itself, against an authority that it knows
+only by name and reaches over HTTPS, first with a name server that never answers. It
+needs no stack started and says at its head how it is run.
