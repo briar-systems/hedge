@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A QUIC client that resends its first packet to a busy server no longer leaves a second connection behind, which held its memory until the handshake timeout (#569). A worker that answered one copy with a Retry could serve the next one a second later, when it had room again. It now answers every copy with a Retry. A copy read after the handshake was done could also pass for a new client, and now goes to the connection it belongs to.
+
 ## [0.28.0] - 2026-12-24
 
 ### Changed
