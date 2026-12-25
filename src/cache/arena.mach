@@ -1,0 +1,500 @@
+# the memory cached bodies are kept in
+#
+# The arena is a budget of equal pieces, and a body is a chain of them. A body
+# reserves every piece it will need before a byte of it is written, so a
+# reservation that is granted is always filled, and the budget is a bound on what
+# is held at every instant.
+#
+# A piece never moves while a body holds it. Whoever owns a body therefore writes
+# it, and whoever keeps a body from being let go reads it, without a lock. The
+# arena's own lock covers its free chain and nothing else: giving a whole body
+# back is one splice, and taking pieces is bounded by TAKE_PIECES.
+#
+# What this costs is the unused end of each body's last piece, less than a piece
+# per body, and four bytes per piece for the chains.
+
+use std.allocator;
+use std.allocator.page;
+use std.memory;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+
+# the size of a piece unless a store is given another
+pub val PIECE_BYTES: usize = 1024;
+
+# what a freed piece holds in debug builds, so a read of bytes that no longer
+# belong to the body being read shows up as a wrong body rather than a quiet one
+pub val POISON: u8 = 0xdb;
+
+# the most pieces taken off the free chain under one hold of the lock
+val TAKE_PIECES: usize = 16;
+
+# no piece: the end of a chain
+val NONE: u32 = 0xffffffff;
+
+# a budget of pieces
+# ---
+# lock:   held to change `free`, `fresh` and `spare`, and the links of free pieces
+# source: what `bytes` and `links` were allocated from
+# bytes:  the pieces, `count` of `piece` bytes each. nil when there are none
+# links:  for each piece, the one after it in the chain it is in
+# piece:  the size of one piece
+# count:  how many pieces there are
+# free:   the first piece of the chain of pieces given back
+# fresh:  the first piece never handed out. it and those after it have no link
+# spare:  the pieces no body has reserved
+pub rec Arena {
+    lock:   mutex.Mutex;
+    source: *allocator.Allocator;
+    bytes:  *u8;
+    links:  *u32;
+    piece:  usize;
+    count:  usize;
+    free:   u32;
+    fresh:  usize;
+    spare:  usize;
+}
+
+# the bytes one entry holds in an arena. it is written by its owner alone
+# ---
+# first:    the first piece of its chain
+# last:     the last piece of its chain
+# open:     the piece the next byte goes in, or none when the chain is full
+# reserved: the pieces it was granted
+# taken:    how many of those are in its chain
+# length:   the bytes written
+pub rec Body {
+    first:    u32;
+    last:     u32;
+    open:     u32;
+    reserved: usize;
+    taken:    usize;
+    length:   usize;
+}
+
+# a reader's place in a body's chain, so reading on does not walk it again
+# ---
+# piece: the piece the place is in, or none before the first read
+# start: the offset in the body of that piece's first byte
+pub rec Cursor {
+    piece: u32;
+    start: usize;
+}
+
+# an arena that owns nothing and grants nothing
+pub fun empty() Arena {
+    var arena: Arena;
+    arena.lock   = mutex.make();
+    arena.source = nil;
+    arena.bytes  = nil;
+    arena.links  = nil;
+    arena.piece  = PIECE_BYTES;
+    arena.count  = 0;
+    arena.free   = NONE;
+    arena.fresh  = 0;
+    arena.spare  = 0;
+    ret arena;
+}
+
+# a body that holds nothing
+pub fun no_body() Body {
+    ret Body{first: NONE, last: NONE, open: NONE, reserved: 0, taken: 0, length: 0};
+}
+
+# a place before the first byte of any body
+pub fun at_start() Cursor {
+    ret Cursor{piece: NONE, start: 0};
+}
+
+# allocate the pieces that fit in `budget` bytes. a budget smaller than a piece
+# makes an arena that holds only empty bodies
+# ---
+# arena:  where the arena is made. on failure it is an empty one
+# source: what its memory is allocated from, and given back to by `close`
+# budget: the most bytes its bodies may hold together
+# piece:  the size of a piece
+# ret:    false when the memory could not be had or there would be too many pieces
+pub fun make(arena: *Arena, source: *allocator.Allocator, budget: usize, piece: usize) bool {
+    if (arena == nil) { ret false; }
+    @arena = empty();
+    if (source == nil || piece == 0) { ret false; }
+    val count: usize = budget / piece;
+    if (count >= NONE::usize) { ret false; }
+    arena.source = source;
+    arena.piece  = piece;
+    if (count == 0) { ret true; }
+
+    val bytes: res[*u8, allocator.Error] = allocator.allocate[u8](source, count * piece);
+    if (sel bytes.err) { ret false; }
+    val links: res[*u32, allocator.Error] = allocator.allocate[u32](source, count);
+    if (sel links.err) {
+        allocator.deallocate[u8](source, bytes.ok, count * piece);
+        ret false;
+    }
+    arena.bytes = bytes.ok;
+    arena.links = links.ok;
+    arena.count = count;
+    arena.spare = count;
+    ret true;
+}
+
+# give the arena's memory back. no body may be read or written afterwards
+pub fun close(arena: *Arena) {
+    if (arena.bytes != nil) {
+        allocator.deallocate[u8](arena.source, arena.bytes, arena.count * arena.piece);
+        allocator.deallocate[u32](arena.source, arena.links, arena.count);
+    }
+    @arena = empty();
+}
+
+# the pieces a body of `length` bytes needs
+fun pieces_for(arena: *Arena, length: usize) usize {
+    if (length == 0) { ret 0; }
+    ret (length - 1) / arena.piece + 1;
+}
+
+# whether a body of `length` bytes could ever be held
+pub fun holds(arena: *Arena, length: usize) bool {
+    ret pieces_for(arena, length) <= arena.count;
+}
+
+# the bytes the reserved pieces come to
+pub fun used(arena: *Arena) usize {
+    mutex.lock(?arena.lock);
+    val pieces: usize = arena.count - arena.spare;
+    mutex.unlock(?arena.lock);
+    ret pieces * arena.piece;
+}
+
+# grant a body the pieces for `length` bytes, or none of them
+# ---
+# arena:  the arena
+# length: the most bytes that will be appended to the body
+# body:   where the granted body is put, for its owner to `release`
+# ret:    false when too few pieces are spare, and `body` then holds nothing
+pub fun reserve(arena: *Arena, length: usize, body: *Body) bool {
+    @body = no_body();
+    val needed: usize = pieces_for(arena, length);
+    mutex.lock(?arena.lock);
+    val granted: bool = needed <= arena.spare;
+    if (granted) { arena.spare = arena.spare - needed; }
+    mutex.unlock(?arena.lock);
+    if (granted) { body.reserved = needed; }
+    ret granted;
+}
+
+# move up to `wanted` of the body's granted pieces into its chain, which is full
+fun take(arena: *Arena, body: *Body, wanted: usize) {
+    var left: usize = wanted;
+    if (left > TAKE_PIECES) { left = TAKE_PIECES; }
+    mutex.lock(?arena.lock);
+    for (left != 0) {
+        var piece: u32 = arena.free;
+        if (piece != NONE) { arena.free = arena.links[piece]; }
+        or {
+            piece       = arena.fresh::u32;
+            arena.fresh = arena.fresh + 1;
+        }
+        arena.links[piece] = NONE;
+        if (body.taken == 0)   { body.first = piece; }
+        or                     { arena.links[body.last] = piece; }
+        if (body.open == NONE) { body.open = piece; }
+        body.last  = piece;
+        body.taken = body.taken + 1;
+        left       = left - 1;
+    }
+    mutex.unlock(?arena.lock);
+}
+
+# add bytes to the end of a body
+# ---
+# arena:  the arena the body was reserved in
+# body:   the body, which only the caller may be using
+# data:   the bytes
+# length: how many
+# ret:    false when they would run past the reservation, and nothing was added
+pub fun append(arena: *Arena, body: *Body, data: *u8, length: usize) bool {
+    if (length > body.reserved * arena.piece - body.length) { ret false; }
+    var at: usize = 0;
+    for (at < length) {
+        if (body.open == NONE) { take(arena, body, pieces_for(arena, length - at)); }
+
+        val inside: usize = body.length % arena.piece;
+        var run:    usize = arena.piece - inside;
+        if (run > length - at) { run = length - at; }
+        memory.raw_copy((?arena.bytes[body.open::usize * arena.piece + inside])::ptr,
+            (?data[at])::ptr, run);
+        body.length = body.length + run;
+        at          = at + run;
+
+        if (inside + run == arena.piece) { body.open = arena.links[body.open]; }
+    }
+    ret true;
+}
+
+# copy out what a body holds from `offset` on, as much as `capacity` takes
+# ---
+# arena:    the arena the body is in
+# body:     the body, which must be whole and not be let go meanwhile
+# place:    the reader's place in this body. reading on from where it stands is
+#           direct, and reading before it starts again from the first piece
+# offset:   the first byte wanted
+# output:   where the bytes go
+# capacity: the most bytes to copy
+# ret:      how many were copied. 0 at the body's end
+pub fun read(arena: *Arena, body: *Body, place: *Cursor, offset: usize, output: *u8,
+    capacity: usize) usize {
+    if (offset >= body.length) { ret 0; }
+    var count: usize = body.length - offset;
+    if (count > capacity) { count = capacity; }
+
+    if (place.piece == NONE || offset < place.start) {
+        place.piece = body.first;
+        place.start = 0;
+    }
+    var at: usize = 0;
+    for (at < count) {
+        # a place left at the end of its piece moves on only when more is read,
+        # as the body may end there
+        for (offset + at - place.start >= arena.piece) {
+            place.piece = arena.links[place.piece];
+            place.start = place.start + arena.piece;
+        }
+        val inside: usize = offset + at - place.start;
+        var run:    usize = arena.piece - inside;
+        if (run > count - at) { run = count - at; }
+        memory.raw_copy((?output[at])::ptr,
+            (?arena.bytes[place.piece::usize * arena.piece + inside])::ptr, run);
+        at = at + run;
+    }
+    ret count;
+}
+
+# give everything a body was granted back, whether or not it was written
+# ---
+# arena: the arena it was reserved in
+# body:  the body, which nobody may be reading. it holds nothing afterwards
+pub fun release(arena: *Arena, body: *Body) {
+    if (body.reserved == 0)                    { ret; }
+    $if ($mach.build.mode == $mach.mode.debug) { poison(arena, body); }
+
+    mutex.lock(?arena.lock);
+    if (body.taken != 0) {
+        arena.links[body.last] = arena.free;
+        arena.free             = body.first;
+    }
+    arena.spare = arena.spare + body.reserved;
+    mutex.unlock(?arena.lock);
+    @body = no_body();
+}
+
+# overwrite the pieces a body is about to let go
+fun poison(arena: *Arena, body: *Body) {
+    var piece: u32 = body.first;
+    for (piece != NONE) {
+        memory.raw_fill((?arena.bytes[piece::usize * arena.piece])::ptr, POISON, arena.piece);
+        piece = arena.links[piece];
+    }
+}
+
+# --- tests ---
+
+# whether every piece ever handed out is either in one of the bodies that hold
+# `taken` of them or in the free chain, where a debug build finds it poisoned
+#[testing]
+pub fun intact(arena: *Arena, taken: usize) bool {
+    var piece: u32   = arena.free;
+    var freed: usize = 0;
+    for (piece != NONE) {
+        $if ($mach.build.mode == $mach.mode.debug) {
+            var i: usize = 0;
+            for (i < arena.piece) {
+                if (arena.bytes[piece::usize * arena.piece + i] != POISON) { ret false; }
+                i = i + 1;
+            }
+        }
+        freed = freed + 1;
+        piece = arena.links[piece];
+    }
+    ret freed + taken == arena.fresh;
+}
+
+# whether nothing holds any of the arena
+#[testing]
+fun untouched(arena: *Arena) bool {
+    ret arena.spare == arena.count && intact(arena, 0);
+}
+
+#[testing]
+fun make_paged(arena: *Arena, pages: *allocator.Allocator, budget: usize, piece: usize) bool {
+    val made: err[allocator.Error] = page.make(pages);
+    ret sel made.ok && make(arena, pages, budget, piece);
+}
+
+#[testing]
+fun pattern(seed: usize, i: usize) u8 {
+    ret ((seed * 31 + i * 7) % 251)::u8;
+}
+
+# append `length` bytes of a seed's pattern, `step` at a time
+#[testing]
+fun append_pattern(arena: *Arena, body: *Body, seed: usize, length: usize, step: usize) bool {
+    var bytes: [64]u8;
+    var at:    usize = 0;
+    for (at < length) {
+        var count: usize = length - at;
+        if (count > step) { count = step; }
+        var i: usize = 0;
+        for (i < count) {
+            bytes[i] = pattern(seed, at + i);
+            i        = i + 1;
+        }
+        if (!append(arena, body, ?bytes[0], count)) { ret false; }
+        at = at + count;
+    }
+    ret true;
+}
+
+# whether a body reads back as its seed's pattern from `offset` to its end
+#[testing]
+fun reads_pattern(arena: *Arena, body: *Body, place: *Cursor, seed: usize, offset: usize,
+    step: usize) bool {
+    var bytes: [64]u8;
+    var at:    usize = offset;
+    for {
+        val count: usize = read(arena, body, place, at, ?bytes[0], step);
+        if (count == 0) { ret at == body.length; }
+        var i: usize = 0;
+        for (i < count) {
+            if (bytes[i] != pattern(seed, at + i)) { ret false; }
+            i = i + 1;
+        }
+        at = at + count;
+    }
+}
+
+test append__reads_back_across_pieces {
+    var pages: allocator.Allocator;
+    var arena: Arena;
+    if (!make_paged(?arena, ?pages, 512, 8)) { ret 2; }
+    fin { close(?arena); }
+    # lengths at, before and past a piece's end, written and read in steps that
+    # do and do not line up with pieces
+    var length: usize = 0;
+    for (length <= 34) {
+        var step: usize = 1;
+        for (step <= 40) {
+            var body: Body;
+            if (!reserve(?arena, length, ?body))                      { ret 3; }
+            if (!append_pattern(?arena, ?body, length, length, step)) { ret 4; }
+            var place: Cursor = at_start();
+            if (!reads_pattern(?arena, ?body, ?place, length, 0, step)) { ret 5; }
+            # the same reader goes back, and forward past whole pieces
+            if (!reads_pattern(?arena, ?body, ?place, length, length / 3, step)) { ret 6; }
+            var late: Cursor = at_start();
+            if (!reads_pattern(?arena, ?body, ?late, length, length - length / 4, step)) { ret 7; }
+            release(?arena, ?body);
+            step = step + 7;
+        }
+        length = length + 1;
+    }
+    if (!untouched(?arena)) { ret 8; }
+    ret 0;
+}
+
+test reserve__all_or_nothing {
+    var pages: allocator.Allocator;
+    var arena: Arena;
+    # four pieces of eight, and three bytes too few for a fifth
+    if (!make_paged(?arena, ?pages, 35, 8) || used(?arena) != 0) { ret 2; }
+    fin { close(?arena); }
+    if (!holds(?arena, 32) || holds(?arena, 33)) { ret 3; }
+    var first:  Body;
+    var second: Body;
+    if (!reserve(?arena, 17, ?first) || used(?arena) != 24) { ret 4; }
+    if (reserve(?arena, 9, ?second) || used(?arena) != 24)  { ret 5; }
+    # a refused body holds nothing, so letting it go changes nothing
+    release(?arena, ?second);
+    if (used(?arena) != 24)                                 { ret 6; }
+    if (!reserve(?arena, 8, ?second) || used(?arena) != 32) { ret 7; }
+    # an empty body needs no piece, even from a full arena
+    var none: Body;
+    if (!reserve(?arena, 0, ?none) || append(?arena, ?none, "x"::*u8, 1)) { ret 8; }
+    # a reservation that was never written comes back whole
+    release(?arena, ?first);
+    release(?arena, ?second);
+    release(?arena, ?none);
+    if (used(?arena) != 0 || !untouched(?arena)) { ret 9; }
+    ret 0;
+}
+
+test append__past_reservation_refused {
+    var pages: allocator.Allocator;
+    var arena: Arena;
+    if (!make_paged(?arena, ?pages, 64, 8)) { ret 2; }
+    fin { close(?arena); }
+    var body:      Body;
+    var neighbour: Body;
+    if (!reserve(?arena, 8, ?body) || !reserve(?arena, 8, ?neighbour)) { ret 3; }
+    if (!append_pattern(?arena, ?body, 1, 5, 5))                       { ret 4; }
+    if (!append_pattern(?arena, ?neighbour, 2, 8, 8))                  { ret 5; }
+    if (append(?arena, ?body, "abcd"::*u8, 4) || body.length != 5)     { ret 6; }
+    var place: Cursor = at_start();
+    var other: Cursor = at_start();
+    if (!reads_pattern(?arena, ?body, ?place, 1, 0, 8)
+        || !reads_pattern(?arena, ?neighbour, ?other, 2, 0, 8)) { ret 7; }
+    release(?arena, ?body);
+    release(?arena, ?neighbour);
+    ret 0;
+}
+
+# bodies let go in any order leave room for a body of any size that fits, since
+# no body needs its pieces side by side
+test release__leaves_no_fragments {
+    var pages: allocator.Allocator;
+    var arena: Arena;
+    if (!make_paged(?arena, ?pages, 256, 8)) { ret 2; }
+    fin { close(?arena); }
+    var bodies: [32]Body;
+    var i:      usize = 0;
+    for (i < 32) {
+        if (!reserve(?arena, 8, ?bodies[i]) || !append_pattern(?arena, ?bodies[i], i, 8, 3)) { ret 3; }
+        i = i + 1;
+    }
+    # every other one goes
+    i = 0;
+    for (i < 32) {
+        release(?arena, ?bodies[i]);
+        i = i + 2;
+    }
+    var large: Body;
+    if (!reserve(?arena, 128, ?large) || !append_pattern(?arena, ?large, 99, 128, 50)) { ret 4; }
+    # and nothing that stayed was moved or written over
+    i = 1;
+    for (i < 32) {
+        var place: Cursor = at_start();
+        if (!reads_pattern(?arena, ?bodies[i], ?place, i, 0, 8)) { ret 5; }
+        release(?arena, ?bodies[i]);
+        i = i + 2;
+    }
+    var place: Cursor = at_start();
+    if (!reads_pattern(?arena, ?large, ?place, 99, 0, 64)) { ret 6; }
+    release(?arena, ?large);
+    if (!untouched(?arena)) { ret 7; }
+    ret 0;
+}
+
+test make__budget_below_a_piece {
+    var pages: allocator.Allocator;
+    var arena: Arena;
+    if (!make_paged(?arena, ?pages, 7, 8)) { ret 2; }
+    fin { close(?arena); }
+    var body: Body;
+    if (holds(?arena, 1) || reserve(?arena, 1, ?body) || !reserve(?arena, 0, ?body)) { ret 3; }
+    ret 0;
+}

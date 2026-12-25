@@ -130,7 +130,7 @@ rec Recording {
     writer:              store.Writer;
     declared:            usize;
     written:             usize;
-    revalidating_index:  usize;
+    revalidating:        *store.Entry;
     revalidation:        store.Pin;
     conditioned:         bool;
     request_field_len:   usize;
@@ -232,16 +232,21 @@ test scope_key__disjoint_generations {
     ret 0;
 }
 
-# `shards` divides the store between locks. one is the unsharded store. `key`
-# is the secret a request's shard is chosen by
-pub fun make(layer: *Layer, entries: *store.Entry, capacity: usize, body_storage: *u8,
-    body_capacity: usize, limits: store.Limits, freshness: policy.Limits,
-    shards: usize, key: siphash.Key) bool {
+# make a layer over an empty store
+# ---
+# layer:     where the layer is made, which must not move while it is live
+# source:    what the store's memory is allocated from
+# limits:    the store's budgets
+# freshness: what decides whether and for how long a response is stored
+# shards:    how many locks the store's index is divided between
+# key:       the secret a request's shard is chosen by
+# ret:       false when the store could not be made
+pub fun make(layer: *Layer, source: *allocator.Allocator, limits: store.Limits,
+    freshness: policy.Limits, shards: usize, key: siphash.Key) bool {
     if (layer == nil) { ret false; }
     layer.limits = freshness;
     layer.worker = store_worker.idle();
-    if (!store.make(?layer.backing, entries, capacity, body_storage, body_capacity, limits,
-        shards, key)) {
+    if (!store.make(?layer.backing, source, limits, shards, key)) {
         layer.live = false;
         ret false;
     }
@@ -255,7 +260,7 @@ pub fun make(layer: *Layer, entries: *store.Entry, capacity: usize, body_storage
 pub fun attach_disk(layer: *Layer, root_path: str, scratch: *allocator.Allocator) bool {
     if (layer == nil || !layer.live) { ret false; }
     if (!store_worker.start(?layer.worker, ?layer.backing.disk, STORE_STREAMS,
-        layer.backing.capacity + 1)) { ret false; }
+        layer.backing.limits.entries + 1)) { ret false; }
     if (!store.attach_disk(?layer.backing, root_path, scratch,
         store_worker.executor(?layer.worker))) {
         store_worker.stop(?layer.worker, 0);
@@ -366,14 +371,14 @@ pub fun make_recorders(recorders: *Recorders, layer: *Layer, source: *allocator.
     var i: usize = 0;
     for (i < MAX_RECORDERS) {
         val state: *Recording = ?recorders.slots[i];
-        state.layer              = layer;
-        state.recorders          = recorders;
-        state.active             = false;
-        state.closing            = false;
-        state.owner              = nil;
-        state.revalidation       = store.no_pin();
-        state.revalidating_index = store.NO_ENTRY;
-        state.stage              = nil;
+        state.layer        = layer;
+        state.recorders    = recorders;
+        state.active       = false;
+        state.closing      = false;
+        state.owner        = nil;
+        state.revalidation = store.no_pin();
+        state.revalidating = nil;
+        state.stage        = nil;
         if (recorders.staging != nil) { state.stage = ?recorders.staging[i * STAGE_BYTES]; }
         state.stage_filled   = 0;
         state.stage_inflight = 0;
@@ -752,102 +757,104 @@ fun weak_etag(value: view.View) bool {
         && value.data[0] == 'W' && value.data[1] == '/';
 }
 
-fun initially_selectable(candidate: *store.Entry, selected: *store.Entry,
-    request: *message.Request) bool {
-    ret candidate != nil && selected != nil && request != nil
-        && key.equal(?candidate.identity, ?selected.identity)
-        && key.matches(?candidate.dimensions, request);
-}
-
 fun response_time(entry: *store.Entry) time.Time {
     if (entry.metadata.has_date) { ret entry.metadata.date; }
     ret entry.metadata.received_at;
 }
 
-# every entry a validation response refreshes, found with the shard held
+# the next entry from `from` on that a response to this request could have been
+# selected from: one filed under its key, whose selecting values it carries
+fun selectable_from(from: *store.Entry, request: *message.Request) *store.Entry {
+    var candidate: *store.Entry = from;
+    for (candidate != nil && !key.matches(?candidate.dimensions, request)) {
+        candidate = store.next_match(candidate);
+    }
+    ret candidate;
+}
+
+fun selectable_after(entry: *store.Entry, request: *message.Request) *store.Entry {
+    ret selectable_from(store.next_match(entry), request);
+}
+
+# every selectable entry whose strong validator the response names, chained
+fun strongly_matched(first: *store.Entry, selected: *store.Entry, request: *message.Request,
+    received: validator.Validators) *store.Entry {
+    var chain:             *store.Entry = nil;
+    var includes_selected: bool         = false;
+    var candidate:         *store.Entry = first;
+    for (candidate != nil) {
+        val stored: validator.Validators = stored_validators(entry_fields(candidate));
+        if (validator.strong_match(received.etag, stored.etag)) {
+            candidate.refresh_next = chain;
+            chain                  = candidate;
+            if (candidate == selected) { includes_selected = true; }
+        }
+        candidate = selectable_after(candidate, request);
+    }
+    if (!includes_selected) { ret nil; }
+    ret chain;
+}
+
+# whether an entry is a later response than another, the one stored last being
+# the later of two with the same date
+fun later(entry: *store.Entry, other: *store.Entry) bool {
+    val entry_time: time.Time = response_time(entry);
+    val other_time: time.Time = response_time(other);
+    ret time.time_after(entry_time, other_time)
+        || (time.time_equal(entry_time, other_time) && entry.stored_at > other.stored_at);
+}
+
+# the latest selectable entry that a weak validator or a modification date in
+# the response matches
+fun weakly_matched(first: *store.Entry, request: *message.Request,
+    received: validator.Validators) *store.Entry {
+    var chosen:    *store.Entry = nil;
+    var candidate: *store.Entry = first;
+    for (candidate != nil) {
+        val stored:  validator.Validators = stored_validators(entry_fields(candidate));
+        var matches: bool                 = false;
+        if (received.etag.data != nil && received.etag.len != 0) {
+            matches = validator.weak_match(received.etag, stored.etag);
+        }
+        or {
+            matches = stored.has_modified
+                && time.time_equal(stored.modified, received.modified);
+        }
+        if (matches && (chosen == nil || later(candidate, chosen))) { chosen = candidate; }
+        candidate = selectable_after(candidate, request);
+    }
+    ret chosen;
+}
+
+# the entries a validation response refreshes, found with the shard held
+# ---
+# shard:    the shard of the entry that was validated
+# selected: that entry
+# request:  the request that validated it
+# response: the origin's answer
+# ret:      the entries, chained by `refresh_next`, with `selected` among them.
+#           nil when the response does not say that `selected` is still good
 fun refresh_targets(shard: *store.Shard, selected: *store.Entry,
-    request: *message.Request, response: *message.Response,
-    targets: *usize) usize {
-    if (shard == nil || selected == nil || request == nil
-        || response == nil || targets == nil) { ret 0; }
-    val received:            validator.Validators = response_validators(?response.fields);
-    val selected_validators: validator.Validators = stored_validators(entry_fields(selected));
-    var count:               usize                = 0;
-    var i:                   usize                = 0;
-    if (received.etag.data != nil && received.etag.len != 0
-        && !weak_etag(received.etag)) {
-        var includes_selected: bool = false;
-        for (i < shard.capacity) {
-            val candidate: *store.Entry = store.entry_at(shard, i);
-            var matches:   bool         = false;
-            if (initially_selectable(candidate, selected, request)) {
-                val stored: validator.Validators = stored_validators(entry_fields(candidate));
-                matches = validator.strong_match(received.etag, stored.etag);
-            }
-            if (matches) {
-                targets[count] = i;
-                count          = count + 1;
-                if (candidate == selected) { includes_selected = true; }
-            }
-            i = i + 1;
-        }
-        if (!includes_selected) { ret 0; }
-        ret count;
+    request: *message.Request, response: *message.Response) *store.Entry {
+    if (shard == nil || selected == nil || request == nil || response == nil) { ret nil; }
+    val received: validator.Validators = response_validators(?response.fields);
+    val tagged:   bool                 = received.etag.data != nil && received.etag.len != 0;
+    val first:    *store.Entry         =
+        selectable_from(store.first_match(shard, ?selected.identity), request);
+    if (tagged && !weak_etag(received.etag)) {
+        ret strongly_matched(first, selected, request, received);
     }
-    if ((received.etag.data != nil && received.etag.len != 0)
-        || received.has_modified) {
-        var chosen:          usize     = store.NO_ENTRY;
-        var newest_time:     time.Time = time.Time{sec: 0, nsec: 0};
-        var newest_sequence: u64       = 0;
-        for (i < shard.capacity) {
-            val candidate: *store.Entry = store.entry_at(shard, i);
-            if (initially_selectable(candidate, selected, request)) {
-                val stored:  validator.Validators = stored_validators(entry_fields(candidate));
-                var matches: bool                 = false;
-                if (received.etag.data != nil && received.etag.len != 0) {
-                    matches = validator.weak_match(received.etag, stored.etag);
-                }
-                or {
-                    matches = stored.has_modified
-                        && time.time_equal(stored.modified, received.modified);
-                }
-                val candidate_time: time.Time = response_time(candidate);
-                if (matches && (chosen == store.NO_ENTRY
-                    || time.time_after(candidate_time, newest_time)
-                    || (time.time_equal(candidate_time, newest_time)
-                    && candidate.stored_at > newest_sequence))) {
-                    chosen          = i;
-                    newest_time     = candidate_time;
-                    newest_sequence = candidate.stored_at;
-                }
-            }
-            i = i + 1;
-        }
-        if (chosen == store.NO_ENTRY
-            || store.entry_at(shard, chosen) != selected) { ret 0; }
-        targets[0] = chosen;
-        ret 1;
+
+    # anything weaker than a strong validator speaks for one entry only
+    selected.refresh_next = nil;
+    if (tagged || received.has_modified) {
+        if (weakly_matched(first, request, received) != selected) { ret nil; }
+        ret selected;
     }
-    if (selected_validators.etag.data != nil || selected_validators.has_modified) {
-        ret 0;
-    }
-    var selected_count: usize = 0;
-    for (i < shard.capacity) {
-        if (initially_selectable(store.entry_at(shard, i),
-            selected, request)) {
-            selected_count = selected_count + 1;
-        }
-        i = i + 1;
-    }
-    if (selected_count != 1) { ret 0; }
-    for (i < shard.capacity) {
-        if (store.entry_at(shard, i) == selected) {
-            targets[0] = i;
-            ret 1;
-        }
-        i = i + 1;
-    }
-    ret 0;
+    val stored: validator.Validators = stored_validators(entry_fields(selected));
+    if (stored.etag.data != nil || stored.has_modified)               { ret nil; }
+    if (first != selected || selectable_after(first, request) != nil) { ret nil; }
+    ret selected;
 }
 
 # RFC 9110 section 15.4.5: a 304 carries the metadata a cache would have updated,
@@ -951,27 +958,27 @@ val REFRESH_UPDATED:     RefreshStatus = 1;
 val REFRESH_INVALIDATED: RefreshStatus = 2;
 val REFRESH_FAILED:      RefreshStatus = 3;
 
-fun invalidate_refreshed(state: *Recording, shard: *store.Shard, index: usize) RefreshStatus {
-    if (!store.discard_entry(shard, index)) {
+fun invalidate_refreshed(state: *Recording, shard: *store.Shard,
+    entry: *store.Entry) RefreshStatus {
+    if (!store.discard_entry(shard, entry)) {
         ret REFRESH_FAILED;
     }
-    if (index == state.revalidating_index) {
-        state.revalidating_index = store.NO_ENTRY;
+    if (entry == state.revalidating) {
+        state.revalidating = nil;
     }
     ret REFRESH_INVALIDATED;
 }
 
 # refresh one stored entry from a validation response, with its shard held
 fun refresh_entry(state: *Recording, shard: *store.Shard, active: *call.Call,
-    now: time.Time, index: usize, apply: bool) RefreshStatus {
-    val entry:    *store.Entry      = store.entry_at(shard, index);
+    now: time.Time, entry: *store.Entry, apply: bool) RefreshStatus {
     val response: *message.Response = call.response(active);
     val request:  *message.Request  = call.request(active);
-    if (entry == nil || response == nil || request == nil) { ret REFRESH_FAILED; }
+    if (!store.current(entry) || response == nil || request == nil) { ret REFRESH_FAILED; }
     val refresh_directives: directives.Directives = directives.parse(?response.fields);
     if (policy.set_cookie_unsafe(?response.fields, refresh_directives)) {
         if (!apply) { ret REFRESH_INVALIDATED; }
-        ret invalidate_refreshed(state, shard, index);
+        ret invalidate_refreshed(state, shard, entry);
     }
     var merged: RefreshedFields;
     if (!merge_refreshed(entry, ?response.fields, refresh_directives, ?merged)) {
@@ -985,7 +992,7 @@ fun refresh_entry(state: *Recording, shard: *store.Shard, active: *call.Call,
     if (policy.storable(request, ?fields, entry.status, request_directives,
         response_directives, state.layer.limits) != policy.STORE) {
         if (!apply) { ret REFRESH_INVALIDATED; }
-        ret invalidate_refreshed(state, shard, index);
+        ret invalidate_refreshed(state, shard, entry);
     }
     var dimensions: key.Dimensions;
     if (!key.select(request, ?fields, ?dimensions) || !dimensions.valid) {
@@ -1011,7 +1018,7 @@ fun refresh_entry(state: *Recording, shard: *store.Shard, active: *call.Call,
     entry.field_length = merged.length;
     entry.dimensions   = dimensions;
     entry.metadata     = metadata;
-    if (!store.mark_refreshed(shard, index)) {
+    if (!store.mark_refreshed(shard, entry)) {
         ret REFRESH_FAILED;
     }
     ret REFRESH_UPDATED;
@@ -1054,19 +1061,17 @@ fun request_header(request: *message.Request, name: str, length: usize) view.Vie
 # copy what the response needs into the call's arena and pin it for its body.
 # with `defer_disk` a hit that may have to read its body off the disk is left
 # uncounted, since a refused read makes it a miss (`counts_later`)
-fun take_hit(shard: *store.Shard, active: *call.Call, index: usize, snap: *store.Snapshot,
-    held: *store.Pin, defer_disk: bool) bool {
-    val entry: *store.Entry = store.entry_at(shard, index);
-    if (entry == nil) { ret false; }
+fun take_hit(shard: *store.Shard, active: *call.Call, entry: *store.Entry,
+    snap: *store.Snapshot, held: *store.Pin, defer_disk: bool) bool {
+    if (!store.current(entry)) { ret false; }
     var fields: *u8 = nil;
     if (entry.field_length != 0) {
         fields = service.arena_bytes(active, entry.field_length);
         if (fields == nil) { ret false; }
     }
     if (!store.snapshot(entry, fields, snap)) { ret false; }
-    @held = store.pin(shard, index);
-    if (!held.held) { ret false; }
-    store.touch(shard, index);
+    @held = store.pin(shard, entry);
+    if (!held.held)                         { ret false; }
     if (!defer_disk || !counts_later(snap)) { store.record_hit(shard); }
     ret true;
 }
@@ -1334,12 +1339,12 @@ fun commit_stored(layer: *Layer, active: *call.Call, snap: *store.Snapshot, held
 # first read is issued here, so a refused one (no free read slot, no room on the
 # store worker, a failed read) is a miss served from the origin rather than a
 # response that fails part way through its body
-fun serve_stored(binding: *Binding, shard: *store.Shard, active: *call.Call, index: usize,
-    now: time.Time) exchange.ServiceStatus {
+fun serve_stored(binding: *Binding, shard: *store.Shard, active: *call.Call,
+    entry: *store.Entry, now: time.Time) exchange.ServiceStatus {
     val layer: *Layer    = binding.layer;
     var snap:  store.Snapshot;
     var held:  store.Pin = store.no_pin();
-    val taken: bool      = take_hit(shard, active, index, ?snap, ?held, true);
+    val taken: bool      = take_hit(shard, active, entry, ?snap, ?held, true);
     store.release(shard);
     if (!taken) {
         if (held.held) { store.unpin(?held); }
@@ -1433,7 +1438,7 @@ fun restore_request_fields(state: *Recording) bool {
         || request.fields.bytes < state.request_field_bytes + condition_bytes) {
         ret false;
     }
-    var found: usize = store.NO_ENTRY;
+    var found: usize = request.fields.len;
     var i:     usize = state.request_field_len;
     for (i < request.fields.len) {
         val item: *field.Field = ?request.fields.items[i];
@@ -1446,7 +1451,7 @@ fun restore_request_fields(state: *Recording) bool {
         }
         or { i = i + 1; }
     }
-    if (found == store.NO_ENTRY) { ret false; }
+    if (found == request.fields.len) { ret false; }
     i = found;
     for (i + 1 < request.fields.len) {
         request.fields.items[i] = request.fields.items[i + 1];
@@ -1603,10 +1608,10 @@ fun stop_recording(state: *Recording, keep: bool) {
     if (!state.active) { ret; }
     restore_request_fields(state);
     if (state.revalidation.held) { store.end_revalidation(?state.revalidation); }
-    state.revalidating_index = store.NO_ENTRY;
-    state.active             = false;
-    state.keep               = keep;
-    state.closing            = true;
+    state.revalidating = nil;
+    state.active       = false;
+    state.keep         = keep;
+    state.closing      = true;
     advance_closing(state);
 }
 
@@ -1627,8 +1632,8 @@ fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
     internal_condition: bool, snap: *store.Snapshot, held: *store.Pin,
     stop: *bool) call.Interception {
     val response: *message.Response = call.response(active);
-    val entry:    *store.Entry      = store.entry_at(shard, state.revalidating_index);
-    if (response == nil || entry == nil) { ret call.INTERCEPT_FAILED; }
+    val entry:    *store.Entry      = state.revalidating;
+    if (response == nil || !store.current(entry)) { ret call.INTERCEPT_FAILED; }
     val now: time.Time = wall_now();
     # a 304 belongs to the party that supplied its condition. cache conditions
     # are consumed here, client conditions are forwarded, and no-condition 304s
@@ -1644,26 +1649,26 @@ fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
     val refresh: bool = response.status == status.NOT_MODIFIED
         && (internal_condition || client_matches);
     if (refresh) {
-        var targets:      [store.MAX_ENTRIES]usize;
-        val target_count: usize = refresh_targets(shard, entry,
-            call.request(active), response, ?targets[0]);
-        if (target_count == 0) { ret call.INTERCEPT_FAILED; }
+        val targets: *store.Entry = refresh_targets(shard, entry, call.request(active),
+            response);
+        if (targets == nil) { ret call.INTERCEPT_FAILED; }
+        # every target is planned before any is changed, so a response that one
+        # of them cannot take changes none
         var selected_result: RefreshStatus = REFRESH_FAILED;
-        var i:               usize         = 0;
-        for (i < target_count) {
-            val selected_target: bool          = targets[i] == state.revalidating_index;
-            val planned:         RefreshStatus = refresh_entry(state, shard, active, now,
-                targets[i], false);
+        var target:          *store.Entry  = targets;
+        for (target != nil) {
+            val planned: RefreshStatus = refresh_entry(state, shard, active, now, target, false);
             if (planned == REFRESH_FAILED) { ret call.INTERCEPT_FAILED; }
-            if (selected_target)           { selected_result = planned; }
-            i = i + 1;
+            if (target == entry)           { selected_result = planned; }
+            target = target.refresh_next;
         }
-        i = 0;
-        for (i < target_count) {
-            val applied: RefreshStatus = refresh_entry(state, shard, active, now,
-                targets[i], true);
+        target = targets;
+        for (target != nil) {
+            # applying may let the entry go
+            val next:    *store.Entry  = target.refresh_next;
+            val applied: RefreshStatus = refresh_entry(state, shard, active, now, target, true);
             if (applied == REFRESH_FAILED) { ret call.INTERCEPT_FAILED; }
-            i = i + 1;
+            target = next;
         }
         # the client's condition still earned this 304 even when its metadata
         # makes the matching stored response unusable. only a synthetic cache
@@ -1684,7 +1689,7 @@ fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
     # a response the origin answered in full is recorded, so the recording stays
     # live for it
     if (!replace) { ret call.INTERCEPT_CONTINUE; }
-    if (!take_hit(shard, active, state.revalidating_index, snap, held, false)) {
+    if (!take_hit(shard, active, entry, snap, held, false)) {
         ret call.INTERCEPT_FAILED;
     }
     ret call.INTERCEPT_REPLACED;
@@ -1693,7 +1698,7 @@ fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
 fun intercept(context: ptr, active: *call.Call) call.Interception {
     val state: *Recording = context::*Recording;
     if (state == nil || !state.active || state.owner != active
-        || state.revalidating_index == store.NO_ENTRY
+        || state.revalidating == nil
         || !state.revalidation.held) { ret call.INTERCEPT_FAILED; }
     val internal_condition: bool = state.conditioned;
     if (!restore_request_fields(state)) { ret fail_interception(state); }
@@ -1912,46 +1917,32 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     # filed under it is a candidate and the selecting values decide which answers.
     # taking the first match instead would serve a representation negotiated for
     # somebody else, and would leave every other variant permanently unreachable.
-    var index:           usize     = store.NO_ENTRY;
-    var newest_time:     time.Time = time.Time{sec: 0, nsec: 0};
-    var newest_sequence: u64       = 0;
-    var candidate:       usize     = store.find_from(shard, ?identity, 0);
-    for (candidate != store.NO_ENTRY) {
-        val held: *store.Entry = store.entry_at(shard, candidate);
-        if (held != nil && key.matches(?held.dimensions, request)) {
-            val held_time: time.Time = response_time(held);
-            if (index == store.NO_ENTRY
-                || time.time_after(held_time, newest_time)
-                || (time.time_equal(held_time, newest_time)
-                && held.stored_at > newest_sequence)) {
-                index           = candidate;
-                newest_time     = held_time;
-                newest_sequence = held.stored_at;
-            }
-        }
-        candidate = store.find_from(shard, ?identity, candidate + 1);
+    var entry:     *store.Entry = nil;
+    var candidate: *store.Entry = selectable_from(store.first_match(shard, ?identity), request);
+    for (candidate != nil) {
+        if (entry == nil || later(candidate, entry)) { entry = candidate; }
+        candidate = selectable_after(candidate, request);
     }
     var revalidation: store.Pin = store.no_pin();
     var condition:    Condition = no_condition();
-    if (index != store.NO_ENTRY) {
-        val entry: *store.Entry = store.entry_at(shard, index);
+    if (entry != nil) {
         # a shared cache is not the origin authority for state-changing
         # preconditions, even when it has a fresh representation.
         if (has_origin_precondition(request)) { ret forward_miss(binding, shard, active); }
         val decision: policy.Reuse = policy.reuse(entry.metadata, request_directives, now);
         if (decision == policy.FRESH || decision == policy.STALE_SERVABLE) {
-            ret serve_stored(binding, shard, active, index, now);
+            ret serve_stored(binding, shard, active, entry, now);
         }
         if (decision == policy.REVALIDATE) {
             if (entry.revalidating) {
                 if (policy.servable_on_error(entry.metadata, now)) {
-                    ret serve_stored(binding, shard, active, index, now);
+                    ret serve_stored(binding, shard, active, entry, now);
                 }
                 ret forward_miss(binding, shard, active);
             }
-            # the revalidation pins what it revalidates, so the slot it names
+            # the revalidation pins what it revalidates, so the slot it is in
             # cannot be reused by another entry while the origin answers
-            revalidation = store.pin(shard, index);
+            revalidation = store.pin(shard, entry);
             if (revalidation.held) {
                 entry.revalidating = true;
                 condition          = take_condition(entry, active);
@@ -1965,18 +1956,18 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         if (revalidation.held) { store.end_revalidation(?revalidation); }
         ret pass(binding, active);
     }
-    state.layer              = layer;
-    state.active             = true;
-    state.closing            = false;
-    state.keep               = false;
-    state.owner              = active;
-    state.generation         = binding.generation;
-    state.requested_at       = now;
-    state.declared           = 0;
-    state.written            = 0;
-    state.revalidation       = revalidation;
-    state.revalidating_index = store.NO_ENTRY;
-    if (revalidation.held) { state.revalidating_index = revalidation.index; }
+    state.layer        = layer;
+    state.active       = true;
+    state.closing      = false;
+    state.keep         = false;
+    state.owner        = active;
+    state.generation   = binding.generation;
+    state.requested_at = now;
+    state.declared     = 0;
+    state.written      = 0;
+    state.revalidation = revalidation;
+    state.revalidating = nil;
+    if (revalidation.held) { state.revalidating = revalidation.entry; }
     state.conditioned         = false;
     state.request_field_len   = 0;
     state.request_field_bytes = 0;
@@ -1984,9 +1975,7 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     state.condition_value     = view.view(nil, 0);
     state.stage_filled        = 0;
     state.stage_inflight      = 0;
-    state.writer              = store.Writer{store: nil, shard: nil, index: store.NO_ENTRY,
-        active:  false, placement: store.IN_MEMORY, reserved: 0, written: 0, pending: false,
-        request: disk.idle()};
+    state.writer              = store.no_writer();
     if (!call.attach_recorder(active, call.Recorder{
         ctx:     (state)::ptr,
         on_head: on_head,
@@ -2079,9 +2068,16 @@ pub fun wrapper(context: ptr, configured: *schema.Service, inner: service.Handle
 
 # build a layer from configuration; a configuration with caching off constructs
 # nothing and reports that plainly
-pub fun from_config(layer: *Layer, configured: *schema.Cache, entries: *store.Entry,
-    capacity: usize, body_storage: *u8, body_capacity: usize, shards: usize,
-    key: siphash.Key, scratch: *allocator.Allocator) bool {
+# ---
+# layer:      where the layer is made, which must not move while it is live
+# configured: the cache's configuration
+# shards:     how many locks the store's index is divided between
+# key:        the secret a request's shard is chosen by
+# source:     what the layer's memory is allocated from
+# ret:        false when caching is off, or the store or its disk root could not
+#             be made
+pub fun from_config(layer: *Layer, configured: *schema.Cache, shards: usize,
+    key: siphash.Key, source: *allocator.Allocator) bool {
     if (layer == nil || configured == nil) { ret false; }
     if (!configured.enabled) {
         layer.live    = false;
@@ -2093,15 +2089,11 @@ pub fun from_config(layer: *Layer, configured: *schema.Cache, entries: *store.En
     limits.disk_bytes      = configured.disk_bytes;
     limits.max_entry_bytes = configured.max_entry_bytes;
     limits.entries         = configured.entries;
-    if (limits.memory_bytes > body_capacity) { limits.memory_bytes = body_capacity; }
     var freshness: policy.Limits = policy.default_limits();
     freshness.heuristic_percent = configured.heuristic_percent;
-    if (!make(layer, entries, capacity, body_storage, body_capacity, limits, freshness, shards,
-        key)) {
-        ret false;
-    }
+    if (!make(layer, source, limits, freshness, shards, key)) { ret false; }
     if (configured.disk_bytes != 0 && configured.disk_root.len != 0) {
-        if (!attach_disk(layer, schema.text(?configured.disk_root), scratch)) {
+        if (!attach_disk(layer, schema.text(?configured.disk_root), source)) {
             close(layer, 0);
             ret false;
         }
