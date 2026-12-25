@@ -2,11 +2,12 @@
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-25
+
 ### Changed
 
 - An HTTP/3 request holds 8 KiB less, so a connection that may hold 2 MiB offers 11 at once, which was 9, and `connection_memory_bytes` may be as low as 940 KiB with the default limits (#599).
 - An upload takes about half the CPU over HTTP/1.1 and HTTP/3, and a fifth less over HTTP/2 (#599, #620, and mach-tls 0.21.2).
-- `BODY_CLOSE` closes the connection behind the response on every protocol, whether or not the request had a body (#599). Over HTTP/1.1 it did nothing for a request without one, and the client is told with `Connection: close`.
 
 ### Fixed
 
@@ -15,6 +16,7 @@
 - A request's trailers reach its service over HTTP/2, as they did over HTTP/3 (#599).
 - A service that answers without reading a body it asked for no longer fails the client's whole HTTP/2 connection (#599). The rest of the body is dropped.
 - The 500 for a service that failed says it has no content (#599). An HTTP/1.1 client had to wait for its connection to close to see that, and lost the connection.
+- `BODY_CLOSE` closes the connection behind the response on every protocol, whether or not the request had a body (#599). Over HTTP/1.1 it did nothing for a request without one, and the client is told with `Connection: close`.
 
 ## [0.33.0] - 2026-12-25
 
