@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `server.limits.max_header_bytes` and `max_header_count` hold for every protocol (#576). HTTP/2 and HTTP/3 took a request head of up to 4 KiB and 32 or 40 fields whatever was configured, so a client with large cookies was served over HTTP/1.1 alone, and one HTTP/1.1 field could not be longer than 4 KiB. A head may now be as long as the limits say, 32 KiB and 128 fields by default.
+- A request over HTTP/2 or HTTP/3 whose head is past a limit is answered with 431, 414 for its target or 400 for its method, and the connection stays open (#576). It was reset, and could end the connection.
+- `connection_memory_bytes` must fund a request with the longest head allowed (#576). With the default limits that takes 414 KiB, and 885 KiB where a listener serves QUIC, which was 832 KiB. A configuration below that no longer loads. A connection that may hold 2 MiB offers about 34 HTTP/2 streams, which was 42.
+- `mach-http` moves to `^0.30.2`. An HTTP/1.1 request of too many fields is answered with 431, which was 400.
+
+### Fixed
+
+- A proxied request may have as many fields and as long a head as the limits allow (#576). One of more than about 60 fields or 16 KiB was answered with 502, and counted as a failure of its upstream, which could take a healthy upstream out of service.
+
 ## [0.28.2] - 2026-12-24
 
 ### Security

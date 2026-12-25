@@ -391,9 +391,35 @@ for version in http1.1 http2 http3-only; do
     check "$version takes a TRACE request without one" "1 200 200" \
         "$(pair $version -X TRACE)"
 done
+# a head longer than most, and one past the limit. HTTP/1.1 closes after the second
+long_cookie="Cookie: a=$(head -c 20000 /dev/zero | tr '\0' b)"
+over_cookie="Cookie: a=$(head -c 40000 /dev/zero | tr '\0' b)"
+many_fields="$(for i in $(seq 140); do echo "x-$i: 1"; done)"
+for version in http1.1 http2 http3-only; do
+    opened=1
+    if [ "$version" = http1.1 ]; then opened=2; fi
+    check "$version serves a 20 KB cookie" "1 200 200" "$(pair $version -H "$long_cookie")"
+    check "$version answers a head past the limit with 431" "$opened 431 200" \
+        "$(pair $version -H "$over_cookie")"
+    check "$version answers a target past the limit with 414" "$opened 414 200" \
+        "$(pair $version --url-query "$(head -c 9000 /dev/zero | tr '\0' b)")"
+    # what the origin answers with is what it was sent
+    kept="$(head -c 20000 /dev/zero | tr '\0' k)"
+    if [ "/public/target/long $kept" = "$(timeout 30 curl -sS --$version \
+        --cacert $fixtures/root.pem --resolve api.example.com:9443:127.0.0.1 \
+        -H "x-kept: $kept" -d body https://api.example.com:9443/public/target/long)" ]; then
+        check "$version passes a 20 KB field on" ok ok
+    else
+        check "$version passes a 20 KB field on" ok differs
+    fi
+    check "$version answers a head of too many fields with 431" "$opened 431 200" \
+        "$(pair $version -H @- <<< "$many_fields")"
+done
 # a method longer than any may be
-for version in http2 http3-only; do
-    check "$version resets a request it cannot set up and keeps the connection" "1 000 200" \
+for version in http1.1 http2 http3-only; do
+    opened=1
+    if [ "$version" = http1.1 ]; then opened=2; fi
+    check "$version answers a method past the limit with 400" "$opened 400 200" \
         "$(pair $version -X AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDD)"
 done
 
