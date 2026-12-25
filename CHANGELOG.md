@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-24
+
 ### Changed
 
 - The access log costs 3 to 4 µs of CPU a request and cost about 9 (#590). Its writer lets the records of a busy server gather for about half a millisecond and writes them together, where it was woken for nearly every one. A record that comes alone is written at once.
