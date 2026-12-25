@@ -1,8 +1,9 @@
 # the interop upstream: serves a directory, and answers a request that carries a
 # body with that body, however it was framed. /framing answers how a request
 # without one was framed, /refuse answers with the body unread and closes,
-# /slow reads nothing for two seconds, and anything below /target/ answers the
-# target and the x-kept field it was asked with
+# /slow reads nothing for two seconds, anything below /target/ answers the target and
+# the x-kept field it was asked with, and /head/<count>/<size> answers with that many
+# fields of that many bytes
 import functools
 import sys
 import time
@@ -23,6 +24,9 @@ class Handler(SimpleHTTPRequestHandler):
         return b"".join(pieces)
 
     def do_GET(self):
+        if "/head/" in self.path:
+            count, size = map(int, self.path.split("/")[-2:])
+            return self.answer(b"ok", fields={f"x-part-{i}": "v" * size for i in range(count)})
         if not self.path.endswith("/framing"):
             return super().do_GET()
         framed = [n for n in ("transfer-encoding", "content-length") if n in self.headers]
@@ -40,8 +44,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.answer(str(len(self.body())).encode())
         self.answer(self.body())
 
-    def answer(self, body, status=200):
+    def answer(self, body, status=200, fields={}):
         self.send_response(status)
+        for name, value in fields.items():
+            self.send_header(name, value)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

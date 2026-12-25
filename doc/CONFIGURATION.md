@@ -389,8 +389,24 @@ when its target is longer than 8192 bytes. HTTP/1.1 then closes the connection, 
 HTTP/2 and HTTP/3 keep it. A head more than about twice as long as the limit ends an
 HTTP/2 connection, and resets its stream over HTTP/3.
 
-Most heads are short, so an HTTP/2 or HTTP/3 stream starts with room for 4 KiB and
-borrows more only for one that is longer.
+`server.limits.max_response_header_bytes` and `server.limits.max_response_header_count`
+are the same for a response, 32768 and 128 by default and the same over every version.
+They are apart from a request's because they guard against something else: a request
+comes from anyone, and a response from an upstream you chose. The fields hedge adds
+itself, such as `date`, are not held against them. A request whose upstream answers with
+a head past either limit gets 502 and the connection stays open. The failure counts
+against the upstream, and the log says which limit it was: an error with
+`code = "response_head_refused"`, the route and the `limit`. A response the
+cache has no room for, which is one of more than 32 fields or 4096 bytes of them, is
+passed on whole and not stored.
+
+Most heads are short, so an HTTP/2 or HTTP/3 stream starts with room for a request's of
+4 KiB, and a request over any version with room for a response's of 4 KiB or more. A
+longer one borrows what it needs until it is done with. The same code is logged, without
+a `limit`, when a connection has no memory for a response's head or its client says that
+it takes none that long, and the client gets 502. Past 32 fields a response also takes 40
+bytes a field of the request's memory, so a much larger `max_response_header_count` may
+call for more `call_memory_bytes`.
 
 ## Request memory
 
@@ -428,13 +444,13 @@ a budget, and borrows against it as it needs memory.
 
 - `server.limits.memory_bytes` is the pool's total budget, for each worker's
   pool. It defaults to `max_connections` connections' shares, or 256 shares
-  (about 228 MiB) when `max_connections` is not set, and to no fewer than 16. A
-  share is about 0.9 MiB
+  (about 197 MiB) when `max_connections` is not set, and to no fewer than 16. A
+  share is about 0.8 MiB
   with the default limits: what a connection's fixed lanes need and ten requests
   of the protocol that needs most for one.
 - `server.limits.connection_memory_bytes` is the most one connection may hold on
   any protocol, QUIC's own buffers included, and sets the share as well. Without
-  it a connection may hold a 16th of `memory_bytes` (about 14 MiB by default),
+  it a connection may hold a 16th of `memory_bytes` (about 12 MiB by default),
   and at least 2 MiB as far as `memory_bytes` goes. Few connections use even their
   share, and the 16th bounds what a client that takes all it is offered keeps from
   the others.
@@ -447,7 +463,7 @@ a budget, and borrows against it as it needs memory.
 
 A `max_connections` below 256 shrinks the default `memory_bytes`, and with it what
 one connection may hold. At 32 or fewer a connection may hold 2 MiB, which funds
-about 34 requests over HTTP/2 and 10 over HTTP/3. Set `memory_bytes` to offer more.
+about 33 requests over HTTP/2 and 9 over HTTP/3. Set `memory_bytes` to offer more.
 
 A connection's budget is split into lanes:
 
@@ -456,7 +472,7 @@ A connection's budget is split into lanes:
   handshake alone.
 - the I/O lane gets 96 KiB, for the read and write buffers of whichever protocol
   engine runs, and more when the HTTP/2 streams offered need it for their
-  records (298 KiB at 100). An idle HTTP/3 connection holds about 4 KiB of it. The buffers for
+  records (356 KiB at 100). An idle HTTP/3 connection holds about 4 KiB of it. The buffers for
   the client's control and QPACK streams, and the QPACK table, are held only while
   there is something in them.
 - the request lane gets the rest, for per-request memory such as a parsed HTTP/1
@@ -472,8 +488,8 @@ A connection's budget is split into lanes:
   bounds. Both of its lanes have room to keep track of every stream offered.
 
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
-request with the longest head allowed. With the default limits that takes 397 KiB, and
-885 KiB when a listener serves QUIC. It also fails when `memory_bytes` is smaller than
+request with the longest head allowed, answered with the longest one allowed. With the
+default limits that takes 523 KiB, and 956 KiB when a listener serves QUIC. It also fails when `memory_bytes` is smaller than
 one connection's share, or when `max_connections` shares would exceed `memory_bytes`.
 
 When the pool runs short, hedge sheds load on purpose, so the connections it

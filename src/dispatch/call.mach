@@ -23,6 +23,7 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.view;
 
 # request body disposition is decided once by the service that owns the request
 
@@ -312,6 +313,21 @@ pub fun record_end(active: *Call, complete: bool) {
     active.recorder_live = false;
 }
 
+# what kept a response's head from being sent as its service made it
+pub def HeadFault: u8;
+pub val HEAD_FAULT_NONE: HeadFault = 0;
+# past `server.limits.max_response_header_bytes`
+pub val HEAD_FAULT_BYTES: HeadFault = 1;
+# past `server.limits.max_response_header_count`
+pub val HEAD_FAULT_COUNT: HeadFault = 2;
+# the connection had no memory for it, or its client takes none that long
+pub val HEAD_FAULT_REFUSED: HeadFault = 3;
+
+# what hedge adds to a head itself, such as its date and framing, which is not held
+# against what a service may send
+pub val OWN_FIELDS:      usize = 16;
+pub val OWN_FIELD_BYTES: usize = 2048;
+
 # a call binds one exchange to one route for one generation. `vouched` is
 # whether the peer that wrote the request is trusted to speak for another, which
 # is what lets its forwarding fields reach an upstream
@@ -329,6 +345,8 @@ pub rec Call {
     vouched:    bool;
     # the status the request is answered with in place of a service, zero for none
     refusal: status.Status;
+    # why the client was not sent the head a service made
+    head_fault: HeadFault;
     # the monotonic instant the call was bound at receipt. durations are
     # measured from it, never from the calendar `received_at`
     received_ns:          u64;
@@ -468,6 +486,7 @@ pub fun bind(
     call.secure               = active.request.metadata.secure;
     call.vouched              = vouched;
     call.refusal              = 0;
+    call.head_fault           = HEAD_FAULT_NONE;
     call.disposition          = BODY_UNRESOLVED;
     call.recorder             = no_recorder();
     call.recorder_live        = false;
@@ -771,6 +790,64 @@ pub fun response(call: *Call) *message.Response {
     ret call.exchange.response;
 }
 
+# notes why a head could not be sent, for the log. the first reason is the one that
+# holds, since what follows it is hedge's own answer
+pub fun note_head_fault(call: *Call, fault: HeadFault) {
+    if (call == nil || call.head_fault != HEAD_FAULT_NONE) { ret; }
+    call.head_fault = fault;
+}
+
+pub fun head_fault(call: *Call) HeadFault {
+    if (call == nil) { ret HEAD_FAULT_NONE; }
+    ret call.head_fault;
+}
+
+# makes room for `count` more fields in a response's head. most heads fit in what the
+# connection has for one, and a longer one moves to the call's memory
+# ---
+# call:  the call, whose response is not committed
+# count: how many are to be added, as far as the limit goes
+# ret:   whether there is room for them, or for all that the limit allows
+pub fun reserve_fields(call: *Call, count: usize) bool {
+    val response: *message.Response = response(call);
+    if (response == nil || response.committed) { ret false; }
+    val fields: *field.Fields = ?response.fields;
+    var needed: usize         = fields.limits.max_count;
+    if (count < needed - fields.len) { needed = fields.len + count; }
+    if (needed <= fields.capacity)   { ret true; }
+
+    val from: *allocator.Allocator = allocator_of(call);
+    if (from == nil) { ret false; }
+    val moved: res[*field.Field, allocator.Error] = allocator.allocate[field.Field](from, needed);
+    if (sel moved.err) { ret false; }
+    if (fields.len != 0) {
+        mem.raw_copy(moved.ok::ptr, fields.items::ptr, fields.len * $size_of(field.Field));
+    }
+    fields.items    = moved.ok;
+    fields.capacity = needed;
+    ret true;
+}
+
+# adds a field to a response's head. every field a head has goes through here, so
+# that one past a limit is known by the limit
+# ---
+# call: the call, whose response is not committed
+# item: the field, whose bytes have to stay until the head is sent
+# ret:  whether it was added. one that is refused leaves the head as it was
+pub fun add_field(call: *Call, item: field.Field) bool {
+    val response: *message.Response = response(call);
+    if (response == nil) { ret false; }
+    val fields: *field.Fields = ?response.fields;
+    # twice as many each time, so that a long head moves only a few times
+    if (fields.len == fields.capacity && !reserve_fields(call, fields.capacity + 1)) { ret false; }
+
+    val added: field.AddStatus = message.add_field(response, item);
+    if (added == field.ADD_COUNT_LIMIT) { note_head_fault(call, HEAD_FAULT_COUNT); }
+    or (added == field.ADD_BYTE_LIMIT || added == field.ADD_NAME_LIMIT
+        || added == field.ADD_VALUE_LIMIT) { note_head_fault(call, HEAD_FAULT_BYTES); }
+    ret added == field.ADD_OK;
+}
+
 pub fun limits(call: *Call) message.Limits {
     ret call.exchange.limits;
 }
@@ -1002,6 +1079,55 @@ test intercept_response__pending_cancel_uncommitted {
         ret 5;
     }
     if (!operation_ok(cancel.dnit(?scope))) { ret 6; }
+    ret 0;
+}
+
+test add_field__a_long_head_moves_to_the_call_memory {
+    var heap: allocator.Allocator;
+    page.make(?heap);
+    var chunks: storage.Chunks;
+    var memory: Memory;
+    if (!storage.make_chunks(?chunks, ?heap)
+        || !make_memory(?memory, ?chunks, storage.MIN_CHUNK)) { ret 1; }
+    var configured: message.Limits = message.limits_default();
+    configured.response_fields = field.limits(9, 60, 60, 60);
+    var inline:   [2]field.Field;
+    var trailers: [1]field.Field;
+    var response: message.Response;
+    if (!message.init_response(?response, ?inline[0], 2, ?trailers[0], 1, 7, configured)) { ret 2; }
+    var active_exchange: exchange.Exchange;
+    active_exchange.response = ?response;
+    active_exchange.limits   = configured;
+    var active: Call;
+    active.exchange = ?active_exchange;
+    active.memory   = ?memory;
+    active.bound    = true;
+
+    # what fits stays, and takes nothing of the call's
+    val item: field.Field = field.Field{name: view.view("x-a", 3), value: view.view("bc", 2)};
+    if (!add_field(?active, item) || !add_field(?active, item)
+        || response.fields.items != ?inline[0] || memory.held != 0) { ret 3; }
+    if (!add_field(?active, item) || response.fields.items == ?inline[0]
+        || response.fields.len != 3 || response.fields.items[0].value.len != 2
+        || memory.held != storage.MIN_CHUNK) { ret 4; }
+
+    # room is made as far as the limit goes, and a field past it is refused by name
+    if (!reserve_fields(?active, 100) || response.fields.capacity != 9) { ret 5; }
+    var i: usize = 3;
+    for (i < 9) {
+        if (!add_field(?active, item)) { ret 6; }
+        i = i + 1;
+    }
+    if (add_field(?active, item) || response.fields.len != 9
+        || head_fault(?active) != HEAD_FAULT_COUNT) { ret 7; }
+
+    # the first reason is the one that is kept
+    response.fields.len   = 2;
+    response.fields.bytes = 58;
+    if (add_field(?active, item) || head_fault(?active) != HEAD_FAULT_COUNT) { ret 8; }
+    active.head_fault = HEAD_FAULT_NONE;
+    if (add_field(?active, item) || head_fault(?active) != HEAD_FAULT_BYTES) { ret 9; }
+    if (!reset_memory(?memory, 0) || !storage.destroy_chunks(?chunks))       { ret 10; }
     ret 0;
 }
 

@@ -117,7 +117,7 @@ PROJECTION=100000
 DEPTH=2
 # a connection budget that funds its fixed lanes and exactly one HTTP/3
 # request: what the request lane looked like before #219 derived it
-ONE_REQUEST_BYTES=917504
+ONE_REQUEST_BYTES=983040
 
 prepare_load
 if ! resolve_h3load; then exit 1; fi
