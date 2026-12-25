@@ -832,6 +832,7 @@ key = "HEDGE_ADMIN_TOKEN"
 logs = true
 metrics = true
 traces = true
+log_stream = "stdout"
 log_record_bytes = 2048
 log_queue_depth = 256
 metric_series = 1024
@@ -843,6 +844,8 @@ listener = "admin"
 auth_secret = "admin-token"
 max_response_bytes = 8192
 ```
+
+The log goes to standard output, or to standard error with `log_stream = "stderr"`. Diagnostics hedge prints outside the log always go to standard error: a configuration it refuses, a failure to start, a hosted application's failed step.
 
 Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy. `log_record_bytes` is limited to 8192.
 

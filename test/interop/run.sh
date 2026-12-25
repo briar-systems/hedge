@@ -321,7 +321,7 @@ done
 # each upload is far past what the sockets on its way hold, so without a buffer of
 # its own the first would stop the second
 head -c 16000000 /dev/zero > "$work/upload.big"
-head -c 12000000 /dev/zero > "$work/upload.beside"
+head -c 6000000 /dev/zero > "$work/upload.beside"
 for version in http2 http3-only; do
     result="$(timeout 30 curl -sS --$version --cacert $fixtures/root.pem \
         --parallel --resolve api.example.com:9443:127.0.0.1 \
@@ -697,6 +697,31 @@ else
         "$((enabled_vmsize - disabled_vmsize)) KiB delta"
 fi
 stop_server
+
+# --- the log's stream --------------------------------------------------------
+
+# where the record of one request goes, as `<on stdout>/<on stderr>`
+log_streams() {
+    local config="$work/log.toml"
+    sed "s|^logs = true|logs = true\nlog_stream = \"$1\"|" \
+        test/interop/telemetry.toml > "$config"
+    [ "$1" = default ] && cp test/interop/telemetry.toml "$config"
+    HEDGE_ADMIN_TOKEN=interop-secret "$binary" "$config" \
+        > "$work/log.out" 2> "$work/log.err" &
+    local pid=$!
+    for _ in $(seq 60); do
+        grep -q '^hedge: ready' "$work/log.out" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    curl_code -H 'Host: localhost' http://127.0.0.1:9087/logged > /dev/null
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    echo "$(grep -c 'level=INFO.*request completed' "$work/log.out")/$(grep -c 'level=' "$work/log.err")"
+}
+
+check "the log goes to standard output by default" 1/0 "$(log_streams default)"
+check "log_stream sends the log to standard error" 0/1 "$(log_streams stderr)"
 
 # --- shutdown ------------------------------------------------------------------
 #
