@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-25
+
+### Fixed
+
+- On Windows an upstream that cannot be reached at all, such as an IPv6 address where there is no IPv6, fails at once. It took until the connect timeout. mach-std `^11.12.1` has the fix.
+
+### Changed
+
+- The client that asks a certificate authority for certificates resumes TLS with the tickets it is given, through mach-fetch `^0.6.2`.
+
 ## [0.34.0] - 2026-12-25
 
 ### Changed
