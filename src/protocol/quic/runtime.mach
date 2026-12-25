@@ -73,6 +73,7 @@ use hedge.config.lanes;
 use hedge.config.schema;
 use hedge_connection: hedge.connection;
 use hedge.dispatch.plan;
+use hedge.idle;
 use hedge.listener;
 use hedge.memory;
 use hedge_operation: hedge.operation;
@@ -526,6 +527,8 @@ pub rec Connection {
     # next deadline and the drain deadline once closing
     timer:           wheel.Handle;
     transport_timer: qt.Timer;
+    # its place among the worker's connections that wait for their clients
+    idle: idle.Entry;
     # when a release step that could not finish is tried again, zero when none
     retry_ns: u64;
     # the connections with work, in arrival order
@@ -2302,9 +2305,10 @@ fun acquire_connection(controls: *ControlView, runtime: *Runtime, pump_index: us
     # is not the sentinel for the link fields, so normalize it before arming
     val value: *Connection = connection_at(controls, index);
     reset_connection(value);
-    var idle: qt.Timer;
+    var unarmed: qt.Timer;
     value.timer                   = handle;
-    value.transport_timer         = idle;
+    value.transport_timer         = unarmed;
+    value.idle                    = idle.Entry{};
     value.storage                 = storage;
     runtime.connection_generation = next_generation(runtime.connection_generation);
     value.generation              = runtime.connection_generation;
@@ -2395,6 +2399,7 @@ fun free_connection(controls: *ControlView, runtime: *Runtime, index: usize) {
     unmark_ready(controls, runtime, index);
     holding.release(?runtime.held, ?value.held);
     wheel.release(runtime.timers, value.timer);
+    idle.leave(?runtime.memory.idle, ?value.idle);
     value.timer = wheel.no_handle();
     value.live  = false;
     unlink_live(controls, runtime, index);
@@ -3998,9 +4003,7 @@ fun unfunded(controls: *ControlView, runtime: *Runtime, value: *Connection) bool
         || (value.state != CONNECTION_LIVE && value.state != CONNECTION_GRACEFUL)) {
         ret false;
     }
-    ret value.h3_session == h3_session.NO_SESSION || h3_session.snapshot(
-        h3_session.session_at(?runtime.sessions, controls.sessions,
-        value.h3_session)).active_requests == 0;
+    ret session_of(controls, runtime, value).active_requests == 0;
 }
 
 fun progress_connection(controls: *ControlView, runtime: *Runtime, index: usize,
@@ -4026,7 +4029,48 @@ fun progress_connection(controls: *ControlView, runtime: *Runtime, index: usize,
         && !release_handshake(controls, runtime, index, true, now_ns)) { ret false; }
     observe_memory(value, now_ns);
     if (!refresh_timer(controls, runtime, index)) { ret false; }
+    note_wait(controls, runtime, index, now_ns);
     ret h3_ok && sends_ok;
+}
+
+# a connection past its handshake with no request open is listed with those that
+# wait for their clients. handshakes have a bound and a deadline of their own
+fun note_wait(controls: *ControlView, runtime: *Runtime, index: usize, now_ns: u64) {
+    val value:   *Connection         = connection_at(controls, index);
+    val session: h3_session.Snapshot = session_of(controls, runtime, value);
+    if (value.state == CONNECTION_LIVE && !value.close_started && session.active_requests == 0) {
+        idle.note(?runtime.memory.idle, ?value.idle, timer_owner(index), session.requests, now_ns);
+    }
+    or (value.idle.listed) { idle.leave(?runtime.memory.idle, ?value.idle); }
+}
+
+# what the connection's HTTP/3 session has done, nothing where it has none
+fun session_of(controls: *ControlView, runtime: *Runtime, value: *Connection) h3_session.Snapshot {
+    ret h3_session.snapshot(h3_session.session_at(?runtime.sessions, controls.sessions,
+        value.h3_session));
+}
+
+# close a connection that waits for its client, for its memory
+# ---
+# entry:  the connection's, from the worker's list
+# now_ns: the time now
+# ret:    the bytes its close gives back
+pub fun shed(controls: *ControlView, runtime: *Runtime, entry: *idle.Entry, now_ns: u64) usize {
+    val index: usize       = (entry.owner & ~TIMER_MASK)::usize;
+    val value: *Connection = connection_at(controls, index);
+    val bytes: usize       = memory.charge_of(?value.assembly.account);
+    idle.close(?runtime.memory.idle, entry, bytes);
+    if (!finish(controls, runtime, index, now_ns)) { fail_connection(controls, runtime, index, now_ns); }
+    ret bytes;
+}
+
+# have a live connection finish what it has and close. false when it cannot
+fun finish(controls: *ControlView, runtime: *Runtime, index: usize, now_ns: u64) bool {
+    val value: *Connection = connection_at(controls, index);
+    value.state = CONNECTION_GRACEFUL;
+    mark_ready(controls, runtime, index);
+    ret value.h3_session != h3_session.NO_SESSION
+        || begin_transport_close(value, h3.H3_NO_ERROR, now_ns);
 }
 
 fun deliver_known(controls: *ControlView, runtime: *Runtime, received: *net_types.Packet,
@@ -5044,12 +5088,7 @@ pub fun graceful_pump(controls: *ControlView, runtime: *Runtime, handle: PumpHan
         if (value.pump == handle.index
             && value.pump_generation == handle.generation) {
             if (value.state == CONNECTION_LIVE) {
-                value.state = CONNECTION_GRACEFUL;
-                mark_ready(controls, runtime, i);
-                if (value.h3_session == h3_session.NO_SESSION
-                    && !begin_transport_close(value, h3.H3_NO_ERROR, now_ns)) {
-                    ret FAILED;
-                }
+                if (!finish(controls, runtime, i, now_ns)) { ret FAILED; }
             }
             # a handshake still running at drain cannot be served after it,
             # so it ends now rather than at its idle timeout
@@ -5639,6 +5678,38 @@ test update__retires_superseded_gracefully {
         || !begin_retire(?pump0.admissions[1])
         || !reap_admission(?pump0.admissions[1])) { ret 3; }
     ret 0;
+}
+
+# a connection past its handshake waits for its client, and one that is closed for
+# its memory is asked to finish and counts until it is gone
+test shed__finishes_a_waiting_connection {
+    var fixture:      TestControls;
+    val controls:     *ControlView = test_controls(?fixture);
+    var runtime:      Runtime;
+    var pump_storage: PumpStorage;
+    if (!test_make(?fixture, ?runtime, test_allocator())) { ret 90; }
+    val index: usize = acquire_connection(controls, ?runtime, 0, 0,
+        process_admission.no_lease());
+    if (index == NO_CONNECTION) { ret 1; }
+    val value:   *Connection = connection_at(controls, index);
+    val waiting: *idle.List  = ?fixture.memory.idle;
+    note_wait(controls, ?runtime, index, 1);
+    if (waiting.count != 0) { ret 2; }
+    value.state = CONNECTION_LIVE;
+    note_wait(controls, ?runtime, index, 1);
+    if (idle.oldest(waiting, 1 + idle.GRACE_NS) != ?value.idle || value.idle.owner != timer_owner(index)) { ret 3; }
+
+    # a session, which finishes in its own time, and an account that holds something
+    value.h3_session               = 0;
+    value.assembly.account.reserve = 4096;
+    if (shed(controls, ?runtime, ?value.idle, 2) != 4096
+        || value.state != CONNECTION_GRACEFUL || !value.ready) { ret 4; }
+    note_wait(controls, ?runtime, index, 3);
+    if (waiting.count != 0 || waiting.closing != 4096) { ret 5; }
+    value.h3_session               = h3_session.NO_SESSION;
+    value.assembly.account.reserve = 0;
+    return_connection(controls, ?runtime, index);
+    if (waiting.closing != 0 || waiting.closed != 1) { ret 6; }
 }
 
 # everything a server connection's assembly takes, kept in one place so the

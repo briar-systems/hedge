@@ -14,6 +14,7 @@ use hedge.config.schema;
 use hedge.connection;
 use hedge.dispatch.plan;
 use hedge.handoff;
+use hedge_idle: hedge.idle;
 use hedge.lifecycle;
 use hedge.listener;
 use hedge_memory: hedge.memory;
@@ -81,6 +82,8 @@ pub rec Slot {
     # slot is taken and released when it is returned so a receding pool frees it
     timer:      hedge_timer.Handle;
     timer_live: bool;
+    # its place among the connections that wait for their clients
+    idle: hedge_idle.Entry;
     # accepted and holding a place in its budget's queue, not yet being served
     waiting:   bool;
     token:     listener.ConnectionToken;
@@ -850,6 +853,7 @@ fun free_slot(runtime: *Runtime) usize {
     slot.charge     = budget.no_charge();
     slot.ready      = false;
     slot.ready_next = NO_SLOT;
+    slot.idle       = hedge_idle.Entry{};
     slot.timer      = hedge_timer.claim(?runtime.timers, tcp_owner(index));
     slot.timer_live = slot.timer.index != hedge_timer.NONE;
     ret index;
@@ -1003,8 +1007,11 @@ fun retire(runtime: *Runtime, index: usize) {
     val slot: *Slot = slot_at(runtime, index);
     if (!slot.live) { ret; }
     if (!slot.retiring) {
-        slot.retiring    = true;
-        slot.waiting     = false;
+        slot.retiring = true;
+        slot.waiting  = false;
+        # one that ends by itself waits for nobody, and one closed for its memory
+        # is counted until that is back
+        if (slot.idle.listed) { hedge_idle.leave(?runtime.memory.idle, ?slot.idle); }
         runtime.retiring = runtime.retiring + 1;
     }
     # an H2 body or transport cancellation may need a later completion. the
@@ -1029,6 +1036,7 @@ fun retire(runtime: *Runtime, index: usize) {
     }
     slot.live     = false;
     slot.retiring = false;
+    hedge_idle.leave(?runtime.memory.idle, ?slot.idle);
     if (runtime.retiring != 0) { runtime.retiring = runtime.retiring - 1; }
     if (slot.timer_live)       { hedge_timer.disarm(?runtime.timers, slot.timer); }
     val list: *LiveList = list_of(runtime, slot);
@@ -1203,7 +1211,45 @@ fun drive(runtime: *Runtime, index: usize, now: time.Instant) bool {
     }
     if (progress == connection.STEP_PROGRESS) { mark_ready(runtime, index); }
     arm_slot(runtime, index);
+    note_wait(runtime, index, clock.to_ns(now));
     ret false;
+}
+
+# a connection that owes its client nothing is listed with those that wait, unless
+# it was asked to finish and is going anyway
+fun note_wait(runtime: *Runtime, index: usize, now_ns: u64) {
+    val slot: *Slot = slot_at(runtime, index);
+    if (!slot.signalled && connection.waits(?slot.connection)) {
+        hedge_idle.note(?runtime.memory.idle, ?slot.idle, tcp_owner(index),
+            connection.taken(?slot.connection), now_ns);
+    }
+    or (slot.idle.listed) { hedge_idle.leave(?runtime.memory.idle, ?slot.idle); }
+}
+
+# where memory runs out for new connections, close this worker's part of those that
+# have waited for their clients longest
+fun shed(controls: *quic_runtime.ControlView, runtime: *Runtime, now_ns: u64) {
+    val waiting: *hedge_idle.List = ?runtime.memory.idle;
+    var wanted:  usize            = hedge_memory.wanted(?runtime.memory, now_ns);
+    for (wanted != 0) {
+        val entry: *hedge_idle.Entry = hedge_idle.oldest(waiting, now_ns);
+        if (entry == nil) { ret; }
+        var given: usize = 0;
+        if (owns_tcp(entry.owner)) {
+            val index: usize = (entry.owner & ~TAG_MASK)::usize;
+            val slot:  *Slot = slot_at(runtime, index);
+            given = connection.charge_of(?slot.connection);
+            hedge_idle.close(waiting, entry, given);
+            slot.signalled = true;
+            if (!connection.shed(?slot.connection)) {
+                runtime.teardown_failures = runtime.teardown_failures + 1;
+            }
+            mark_ready(runtime, index);
+        }
+        or                   { given = quic_runtime.shed(controls, runtime.quic, entry, now_ns); }
+        if (given >= wanted) { ret; }
+        wanted = wanted - given;
+    }
 }
 
 # drive or retire the connections that have work. what they queue while this
@@ -1343,7 +1389,10 @@ pub fun poll(controls: *quic_runtime.ControlView, runtime: *Runtime, timeout_ms:
     # connection holds its pool slot until it is retired. admitting before that
     # refuses an arrival for a slot that this turn already freed
     run_ready(controls, runtime, now);
-    if (lifecycle.serving(?runtime.shutdown)) { admit(runtime, now); }
+    if (lifecycle.serving(?runtime.shutdown)) {
+        admit(runtime, now);
+        shed(controls, runtime, clock.monotonic_ns());
+    }
     drive_plane(runtime, now);
     run_ready(controls, runtime, now);
     # plane and tcp progress can release shared budget capacity for quic
