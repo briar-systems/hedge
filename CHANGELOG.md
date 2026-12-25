@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-25
+
 ### Added
 
 - `server.limits.max_response_header_bytes` and `max_response_header_count` say how long a response's head may be, 32768 bytes and 128 fields by default (#597). A head past one is answered with 502, and the log has an error with `code = "response_head_refused"` that names the limit.
