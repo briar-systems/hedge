@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Responses over TLS tell clients with `alt-svc` when their name is served over HTTP/3 too, so a browser moves to it (#612). Nothing said so before, and a site stayed on HTTP/2 unless its operator added the field. A QUIC listener's `advertise_port` is for a port forward, and `advertise = false` turns it off.
+
 ## [0.32.0] - 2026-12-25
 
 ### Changed
