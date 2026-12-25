@@ -93,7 +93,6 @@ pub rec Loan {
 # stage_bytes: the most of a response body read ahead of the wire
 # stage_lane:  the memory lane that is borrowed from
 # reuse:       what refusing a request's body leaves of the connection
-# unresolved:  what becomes of the body of a request whose service failed first
 # bind:        ties the exchange to its stream before the exchange begins
 # lend:        the oldest unread bytes of the request's body
 # credit:      takes that many of them as read
@@ -123,7 +122,6 @@ pub rec Wire[S] {
     stage_bytes: usize;
     stage_lane:  u8;
     reuse:       body.Reuse;
-    unresolved:  call.Disposition;
     bind:        fun(*S, *Request) bool;
     lend:        fun(*S, *Request) Loan;
     credit:      fun(*S, *Request, usize) bool;
@@ -319,15 +317,17 @@ pub fun reset(request: *Request) {
     request.charge = budget.no_charge();
 }
 
-# borrows what a response's body is read into. a request has it before its service is
-# entered, so one that was taken can be answered
+# borrows what a response's body is read into. a request of many has it before its
+# service is entered, so one that was taken can be answered. a connection's only request
+# borrows it when it has bytes to read, which one sent from a file never has
 # ---
-# ret: false when the account cannot fund it. nothing waits for the memory
-pub fun fund[S](wire: *Wire[S], host: *Host, request: *Request) bool {
-    request.host = host;
-    val got: buffers.Acquired = buffers.source_acquire(?host.source, host.account,
+# waits: whether to be woken once there is memory again
+# ret:   false when the account cannot fund it
+fun fund[S](wire: *Wire[S], request: *Request, waits: bool) bool {
+    val host: *Host            = request.host;
+    val got:  buffers.Acquired = buffers.source_acquire(?host.source, host.account,
         buffers.Request{bytes: wire.stage_bytes, align: 0, lane: wire.stage_lane,
-        secret: false}, false);
+        secret: false}, waits);
     if (!(sel got.status.ok)) { ret false; }
     request.stage      = got.chunk;
     request.stage_held = true;
@@ -354,8 +354,9 @@ pub fun borrow[S](wire: *Wire[S], host: *Host, live: *table.Table[Request], id: 
     std_memory.raw_zero((request)::ptr, $size_of(Request));
     reset(request);
     request.chunk = got.chunk;
+    request.host  = host;
     request.id    = id;
-    if (!fund[S](wire, host, request)) {
+    if (!fund[S](wire, request, false)) {
         buffers.source_release(?host.source, host.account, got.chunk);
         ret nil;
     }
@@ -534,7 +535,7 @@ fun end_loan[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 
 # builds the exchange of a request from its head
 # ---
-# request: a record in the state `reset` leaves, and funded
+# request: a record in the state `reset` leaves
 # now:     when it arrived
 # ret:     false when it cannot be served. its stream is then to be reset and the
 #          request lost, and its turns give back what it holds
@@ -653,14 +654,13 @@ fun settle_expectation[S](wire: *Wire[S], session: *S, request: *Request) {
 fun settle_unwanted[S](wire: *Wire[S], session: *S, request: *Request) bool {
     val chosen: call.Disposition = call.disposition(?request.active_call);
     val reader: *body.Reader     = request.request.body;
+    if (chosen == call.BODY_CLOSE && !wire.close_after(session, request)) { ret false; }
+
     if (body.reader_terminal_state(reader) || reader.pending_kind == body.OP_FINISH) { ret true; }
     if (chosen == call.BODY_DRAIN)                                                   { body.drain(reader); }
     or (chosen == call.BODY_REJECT)                                                  { body.reject(reader); }
-    or (chosen == call.BODY_CLOSE) {
-        if (!wire.close_after(session, request)) { ret false; }
-        body.cancel_reader(reader);
-    }
-    or { ret true; }
+    or (chosen == call.BODY_CLOSE)                                                   { body.cancel_reader(reader); }
+    or                                                                               { ret true; }
     ret end_loan[S](wire, session, request) != TURN_FAILED;
 }
 
@@ -715,8 +715,9 @@ fun schedule[S](wire: *Wire[S], session: *S, request: *Request, more: bool) {
 fun fill_stage[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     request.stage_offset = 0;
     request.stage_length = 0;
-    if (request.response.body_kind != message.BODY_READER) { request.body_done = true; }
-    if (request.body_done)                                 { ret TURN_MOVED; }
+    if (request.response.body_kind != message.BODY_READER)    { request.body_done = true; }
+    if (request.body_done)                                    { ret TURN_MOVED; }
+    if (!request.stage_held && !fund[S](wire, request, true)) { ret TURN_RETRIES; }
 
     val progress: body.Progress = read_response(request.response.body_reader,
         request.stage.data, wire.stage_bytes);
@@ -778,8 +779,9 @@ fun fail_exchange[S](wire: *Wire[S], session: *S, request: *Request, code: statu
     val active: *call.Call = ?request.active_call;
     if (request.response.committed || !call.reset_response_for_failure(active)
         || message.set_status(?request.response, code) != message.RESPONSE_OK
+        || !service.declare_empty(active)
         || (call.disposition(active) == call.BODY_UNRESOLVED
-        && !call.resolve_body(active, wire.unresolved))
+        && !call.resolve_body(active, call.BODY_DRAIN))
         || service.commit(active) != message.RESPONSE_OK) {
         ret reset_response[S](wire, session, request);
     }
@@ -940,7 +942,9 @@ fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Insta
 
     # a service that never completes submits no io under the request's scope, so its
     # deadline is enforced here or not at all
-    cancel.expire(?request.scope, now);
+    if (request.deadline_ns != 0 && time.instant_to_nsec(now) >= request.deadline_ns) {
+        cancel.expire(?request.scope, now);
+    }
     if (!scope_active(?request.scope)) {
         if (!wire.reset(session, request, RESET_CANCELLED)) { ret TURN_FAILED; }
         ret cancelled[S](wire, session, request);
@@ -992,6 +996,16 @@ pub fun send[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 # something woke the request's call
 pub fun stir(request: *Request) {
     if (request.live && request.parked) { call.stir(?request.active_call, call.WAIT_WAKE); }
+}
+
+# whether something its parked service waits on has moved
+pub fun stirred(request: *Request) bool {
+    ret request.live && request.parked && call.stirred(?request.active_call);
+}
+
+# whether its client waits to be told to send the body
+pub fun owes_go_ahead(request: *Request) bool {
+    ret request.live && request.inbound.expectation == expect.OWED;
 }
 
 # whether the response is whole and only the end of the request is left

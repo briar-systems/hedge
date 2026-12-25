@@ -176,8 +176,11 @@ stream. The bytes of a request's body stay in the engine. They are lent to the
 request for the length of a turn, and what a read took is credited when the turn
 ends, so a body reader never reaches into a session, which holds secrets.
 
-HTTP/2 and HTTP/3 are served through it. HTTP/1.1 still has a driver of its own
-(#599).
+Every protocol is served through it. HTTP/2 and HTTP/3 hold many requests, and
+each has all the memory it needs before its service is entered, so one that was
+taken can be answered. HTTP/1.1 holds one, in the connection itself, which borrows
+the buffer its response is read into only when there are bytes to read. A body the
+kernel sends from its file never needs one.
 
 ## HTTP service exchange
 
