@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-25
+
 ### Added
 
 - When memory runs low, connections that only wait for their clients are closed to make room for new ones, the longest waiting first (#606). New connections were refused while idle ones kept their memory, so one client could keep everybody else out by opening connections and leaving them. `hedge_connections_closed_memory_total` counts them.
