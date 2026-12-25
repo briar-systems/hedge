@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A TRACE request with a body is answered with 400 (#561). HTTP/1.1 closed the connection without a response, and HTTP/2 and HTTP/3 reset the stream with an internal error. A TRACE request without one was reset over HTTP/3 too when its stream ended after its head, and is now served.
+
 ## [0.28.1] - 2026-12-24
 
 ### Fixed
