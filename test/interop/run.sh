@@ -191,6 +191,22 @@ check "QUIC TLS ALPN selects h3" 200 \
     "$(curl_code --http3-only --cacert $fixtures/root.pem \
         --resolve api.example.com:9443:127.0.0.1 \
         https://api.example.com:9443/hello)"
+# a name that the QUIC listener serves too says so over TLS, and only there
+advertised() {
+    timeout 30 curl -sS -o /dev/null -D - --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 --resolve alt.example.com:9443:127.0.0.1 \
+        "$@" 2>/dev/null | tr -d '\r' | sed -n 's/^alt-svc: //Ip'
+}
+for version in http1.1 http2; do
+    check "$version says where HTTP/3 is" 'h3=":9443"; ma=86400' \
+        "$(advertised --$version https://api.example.com:9443/hello)"
+    check "$version says nothing for a name not served there" "" \
+        "$(advertised --$version https://alt.example.com:9443/hello)"
+done
+check "HTTP/3 does not say where it is" "" \
+    "$(advertised --http3-only https://api.example.com:9443/hello)"
+check "cleartext does not say where HTTP/3 is" "" \
+    "$(advertised -H 'Host: api.example.com' http://127.0.0.1:9080/hello)"
 check "HTTP/3 request body" 200 \
     "$(curl_code --http3-only --cacert $fixtures/root.pem \
         --resolve api.example.com:9443:127.0.0.1 \

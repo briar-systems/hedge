@@ -267,6 +267,12 @@ token_previous <generation> <64 hex>
 - At start a refused file is a configuration error. On reload the listener keeps its keys, and hedge logs `hedge: reload kept the QUIC keys of listener <name>, <reason>`.
 - `quic_keys` and `quic_host_id` are refused on TCP and local listeners, and `quic_host_id` without `quic_keys`. Changing either needs a restart.
 
+Clients begin over TCP and try HTTP/3 once they are told of it. So a response over HTTP/1.1 or HTTP/2 with TLS carries `alt-svc: h3=":<port>"; ma=86400` when a host on a QUIC listener has the name it was asked under. For a site on both, give each listener a host with the site's names. The routes need only one of them. A service's own `alt-svc` is left as it is, and so is an upstream's.
+
+- `advertise_port` is the port clients reach the QUIC listener at, when that differs from the one in `address`, as it does behind a port forward. An address with port 0 is not advertised without it.
+- `advertise = false` keeps a QUIC listener to itself.
+- Both are refused on TCP and local listeners, and a reload applies a changed value.
+
 `server.limits.max_connections` is optional and absent by default. For TCP and
 local listeners, connection storage grows with what is actually connected, so
 leaving it out does not mean an unbounded server: it means the ceiling is the
