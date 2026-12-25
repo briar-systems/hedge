@@ -451,7 +451,7 @@ about 34 requests over HTTP/2 and 10 over HTTP/3. Set `memory_bytes` to offer mo
 
 A connection's budget is split into lanes:
 
-- the TLS lane gets 120 KiB, for record and handshake buffers: up to four records
+- the TLS lane gets 103 KiB, for record and handshake buffers: up to four records
   written at once, and one read. On a QUIC connection it gets 65 KiB, for the
   handshake alone.
 - the I/O lane gets 96 KiB, for the read and write buffers of whichever protocol
@@ -472,7 +472,7 @@ A connection's budget is split into lanes:
   bounds. Both of its lanes have room to keep track of every stream offered.
 
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
-request with the longest head allowed. With the default limits that takes 414 KiB, and
+request with the longest head allowed. With the default limits that takes 397 KiB, and
 885 KiB when a listener serves QUIC. It also fails when `memory_bytes` is smaller than
 one connection's share, or when `max_connections` shares would exceed `memory_bytes`.
 
