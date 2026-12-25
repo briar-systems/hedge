@@ -54,8 +54,7 @@ Peaks over the whole matrix, with every listener open, QUIC included:
 | nginx | 78 MiB | 414 MiB |
 
 nginx is seventeen processes here, and pages they share are counted once for each,
-so its figures are high. hedge's bounds are declared: connections, requests and
-caches have maxima in the configuration, and work past them is refused.
+so its figures are high.
 
 ## Configuration
 
