@@ -9,9 +9,10 @@
 ### Changed
 
 - A log record longer than `log_record_bytes` is cut to the leading fields that fit and ends with `truncated` set to true, in either format. It was left out of the log. `target` is now the last field of a request's record, so a long one costs no other field (#479).
-
 - The log goes to standard output, where it went to standard error (#478). Container platforms show standard error as errors, so every request logged looked like one. `telemetry.log_stream = "stderr"` keeps the old stream. Diagnostics outside the log, such as a refused configuration, still go to standard error.
-- `mach-quic` moves to `^0.33.0`. A packet that follows a client's bare acknowledgement is no longer acknowledged at once, so fewer packets carry nothing else.
+- A response over TLS takes hedge less CPU time: about 17% less for a 1 KiB file and 22% less for a 1 MiB one, kernel included, with 64 connections (#585). A connection's records are found in a few instructions and once per step, `mach-tls` 0.21 encrypts a response from where it is and no longer searches every connection's buffers on each read and write, and `mach-http` 0.30.3 checks field bytes a word at a time.
+- The TLS lane of a connection's memory is 103 KiB, where it was 120, since a write no longer needs a second buffer (#585). `connection_memory_bytes` funds a request with the longest head allowed from 397 KiB, which was 414. A QUIC listener still takes 885.
+- `mach-quic` moves to `^0.34.0`. A packet that follows a client's bare acknowledgement is no longer acknowledged at once, so fewer packets carry nothing else.
 
 ## [0.29.0] - 2026-12-24
 
