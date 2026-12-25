@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-24
+
 ### Added
 
 - `telemetry.log_format = "json"` writes each log record as a JSON object on one line, with typed values and a lowercase `level`, so a log platform reads each record's severity (#479). `logfmt` stays the default.
