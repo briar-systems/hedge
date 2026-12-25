@@ -10,6 +10,8 @@
 ### Fixed
 
 - A service that asks to close the connection after its request no longer ends the client's other requests over HTTP/3 (#599). The connection takes no more and closes when they are done.
+- A request's trailers reach its service over HTTP/2, as they did over HTTP/3 (#599).
+- A service that answers without reading a body it asked for no longer fails the client's whole HTTP/2 connection (#599). The rest of the body is dropped.
 
 ## [0.33.0] - 2026-12-25
 

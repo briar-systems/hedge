@@ -176,7 +176,7 @@ stream. The bytes of a request's body stay in the engine. They are lent to the
 request for the length of a turn, and what a read took is credited when the turn
 ends, so a body reader never reaches into a session, which holds secrets.
 
-HTTP/3 is served through it. HTTP/2 and HTTP/1.1 still have drivers of their own
+HTTP/2 and HTTP/3 are served through it. HTTP/1.1 still has a driver of its own
 (#599).
 
 ## HTTP service exchange
