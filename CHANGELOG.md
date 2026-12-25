@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-25
+
 ### Changed
 
 - **Breaking:** the host contract is version 2.0 (#503). Hedge had an HTTP client of its own, and one is enough: it uses mach-fetch's, and so does hosted code. An application that sends requests depends on mach-fetch and imports `fetch.client` where it imported `hedge.outbound`. The names are the same, and it gains streamed responses. What wakes a handler is std's `std.io.wake` where it was `hedge.wake`, and `wake` and `post` answer an `err` where they answered a `bool`. `doc/HOSTING.md` has a table of what moved.
