@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.34.3] - 2026-12-25
+
 ### Fixed
 
 - **A graceful stop or a reload no longer cuts off responses that clients are still reading (#634, #635).** An HTTP/2 client that sends window updates while it reads, as most do, was reset and lost what was still on its way: about half of a slow 6 MB download. Over HTTP/3 every client lost the end, up to 0.5 MB. HTTP/2 connections now linger as HTTP/1.1 ones do, and HTTP/3 connections close once the client has acknowledged everything and has had up to `server.timeouts.linger_ms` to read it.
