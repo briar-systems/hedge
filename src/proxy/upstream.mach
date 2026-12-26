@@ -1,8 +1,9 @@
 # upstream selection, health, load balancing and circuit breaking
 #
-# An upstream that is failing stops receiving traffic without the server growing a
-# queue for it. How many requests one may have in flight is for a budget to bound,
-# and not for a number here.
+# An upstream that is failing stops receiving traffic while another one can serve
+# instead. It is never a reason to refuse a request: where none is healthy, the one that
+# has been out longest is tried, since refusing helps nobody and may be wrong. How many
+# requests one may have in flight is for a budget to bound, and not for a number here.
 
 use hedge.clock;
 use std.chrono.time;
@@ -33,9 +34,8 @@ pub val TIMEOUT: Outcome = 3;
 pub val ABANDONED: Outcome = 4;
 
 pub def Admission: u8;
-pub val ADMITTED:      Admission = 1;
-pub val NO_UPSTREAM:   Admission = 2;
-pub val ALL_UNHEALTHY: Admission = 3;
+pub val ADMITTED:    Admission = 1;
+pub val NO_UPSTREAM: Admission = 2;
 
 pub rec Limits {
     failure_threshold: usize;
@@ -83,14 +83,13 @@ pub rec Upstream {
 }
 
 pub rec Pool {
-    items:              *Upstream;
-    capacity:           usize;
-    len:                usize;
-    cursor:             usize;
-    policy:             Policy;
-    limits:             Limits;
-    inflight:           usize;
-    unhealthy_refusals: u64;
+    items:    *Upstream;
+    capacity: usize;
+    len:      usize;
+    cursor:   usize;
+    policy:   Policy;
+    limits:   Limits;
+    inflight: usize;
 }
 
 pub rec Selection {
@@ -108,14 +107,13 @@ pub fun make_pool(pool: *Pool, items: *Upstream, capacity: usize, policy: Policy
         || (policy != ROUND_ROBIN && policy != LEAST_INFLIGHT)
         || limits.failure_threshold == 0 || limits.success_threshold == 0
         || limits.half_open_probes == 0) { ret false; }
-    pool.items              = items;
-    pool.capacity           = capacity;
-    pool.len                = 0;
-    pool.cursor             = 0;
-    pool.policy             = policy;
-    pool.limits             = limits;
-    pool.inflight           = 0;
-    pool.unhealthy_refusals = 0;
+    pool.items    = items;
+    pool.capacity = capacity;
+    pool.len      = 0;
+    pool.cursor   = 0;
+    pool.policy   = policy;
+    pool.limits   = limits;
+    pool.inflight = 0;
     ret true;
 }
 
@@ -172,7 +170,23 @@ fun admit(pool: *Pool, index: usize) Selection {
     ret Selection{admission: ADMITTED, index: index};
 }
 
+# the upstream to try where none is available: the one that has been out longest, which
+# is the likeliest to be back. a failure puts it behind the others
+fun longest_out(pool: *Pool) usize {
+    var best: usize = 0;
+    var i:    usize = 1;
+    for (i < pool.len) {
+        if (time.instant_to_nsec(pool.items[i].breaker.open_since)
+            < time.instant_to_nsec(pool.items[best].breaker.open_since)) { best = i; }
+        i = i + 1;
+    }
+    ret best;
+}
+
 # choose one upstream and charge the request to it and to the route
+# ---
+# ret: an available upstream where there is one, and otherwise the one that has been out
+#      longest. only a pool without any has none to give
 pub fun select(pool: *Pool, now: time.Instant) Selection {
     if (pool == nil || pool.len == 0) { ret no_selection(NO_UPSTREAM); }
     if (pool.policy == LEAST_INFLIGHT) {
@@ -185,10 +199,7 @@ pub fun select(pool: *Pool, now: time.Instant) Selection {
             }
             i = i + 1;
         }
-        if (best == pool.len) {
-            pool.unhealthy_refusals = pool.unhealthy_refusals + 1;
-            ret no_selection(ALL_UNHEALTHY);
-        }
+        if (best == pool.len) { best = longest_out(pool); }
         ret admit(pool, best);
     }
     var step: usize = 0;
@@ -200,8 +211,7 @@ pub fun select(pool: *Pool, now: time.Instant) Selection {
         }
         step = step + 1;
     }
-    pool.unhealthy_refusals = pool.unhealthy_refusals + 1;
-    ret no_selection(ALL_UNHEALTHY);
+    ret admit(pool, longest_out(pool));
 }
 
 fun open_breaker(slot: *Upstream, now: time.Instant) {
@@ -222,7 +232,8 @@ pub fun release(pool: *Pool, index: usize, outcome: Outcome, now: time.Instant) 
     if (outcome == SUCCESS) {
         slot.succeeded        = slot.succeeded + 1;
         slot.breaker.failures = 0;
-        if (slot.breaker.state == HALF_OPEN) {
+        # one that succeeds without having been let through as a probe says as much
+        if (slot.breaker.state != CLOSED) {
             if (slot.breaker.probes != 0) { slot.breaker.probes = slot.breaker.probes - 1; }
             slot.breaker.successes = slot.breaker.successes + 1;
             if (slot.breaker.successes >= pool.limits.success_threshold) {
@@ -241,8 +252,8 @@ pub fun release(pool: *Pool, index: usize, outcome: Outcome, now: time.Instant) 
     }
     slot.failed            = slot.failed + 1;
     slot.breaker.successes = 0;
-    if (slot.breaker.state == HALF_OPEN) {
-        # a probe that fails reopens the breaker for another full cooldown
+    if (slot.breaker.state != CLOSED) {
+        # it is still failing, which starts another full cooldown
         open_breaker(slot, now);
         ret true;
     }
@@ -389,6 +400,39 @@ test select__many_in_flight {
     ret 0;
 }
 
+# fails an upstream until it is out
+#[testing]
+fun put_out(pool: *Pool, index: usize, now: time.Instant) {
+    for (pool.items[index].breaker.state != OPEN) {
+        admit(pool, index);
+        release(pool, index, FAILURE, now);
+    }
+}
+
+# a pool with one of its upstreams out
+#[testing]
+fun test_out(pool: *Pool, items: *Upstream, count: usize, out: usize, now: time.Instant) bool {
+    if (!test_pool(pool, items, count, ROUND_ROBIN)) { ret false; }
+    put_out(pool, out, now);
+    ret true;
+}
+
+# how many of two selections went to the second upstream, which is healthy and gives
+# its places back. the first one keeps what it got
+#[testing]
+fun select_twice(pool: *Pool, now: time.Instant) usize {
+    var second: usize = 0;
+    var i:      usize = 0;
+    for (i < 2) {
+        if (select(pool, now).index == 1) {
+            release(pool, 1, SUCCESS, now);
+            second = second + 1;
+        }
+        i = i + 1;
+    }
+    ret second;
+}
+
 test release__failures_open_breaker {
     var items: [1]Upstream;
     var pool:  Pool;
@@ -400,36 +444,26 @@ test release__failures_open_breaker {
     if (select(?pool, now).admission != ADMITTED)                           { ret 4; }
     release(?pool, 0, TIMEOUT, now);
     if (items[0].breaker.state != OPEN)                      { ret 5; }
-    if (select(?pool, now).admission != ALL_UNHEALTHY)       { ret 6; }
-    if (healthy(?pool, 0) || healthy_count(?pool, now) != 0) { ret 7; }
+    if (healthy(?pool, 0) || healthy_count(?pool, now) != 0) { ret 6; }
     ret 0;
 }
 
 test breaker__cooldown_probe_and_recovery {
-    var items: [1]Upstream;
+    var items: [2]Upstream;
     var pool:  Pool;
-    if (!test_pool(?pool, ?items[0], 1, ROUND_ROBIN)) { ret 1; }
-    var now: time.Instant = time.Instant{sec: 100, nsec: 0};
-    select(?pool, now);
-    release(?pool, 0, FAILURE, now);
-    select(?pool, now);
-    release(?pool, 0, FAILURE, now);
-    if (items[0].breaker.state != OPEN) { ret 2; }
+    val now:   time.Instant = time.Instant{sec: 100, nsec: 0};
+    if (!test_out(?pool, ?items[0], 2, 0, now)) { ret 1; }
     # still inside the cooldown
-    now = time.Instant{sec: 100, nsec: 500000000};
-    if (select(?pool, now).admission != ALL_UNHEALTHY) { ret 3; }
-    now = time.Instant{sec: 102, nsec: 0};
-    val probe: Selection = select(?pool, now);
-    if (probe.admission != ADMITTED || items[0].breaker.state != HALF_OPEN) { ret 4; }
-    # only one probe is in flight at a time
-    if (select(?pool, now).admission != ALL_UNHEALTHY) { ret 5; }
-    release(?pool, 0, SUCCESS, now);
-    if (items[0].breaker.state != HALF_OPEN || items[0].breaker.successes != 1) { ret 6; }
-    val second: Selection = select(?pool, now);
-    if (second.admission != ADMITTED) { ret 7; }
-    release(?pool, 0, SUCCESS, now);
-    if (items[0].breaker.state != CLOSED)         { ret 8; }
-    if (select(?pool, now).admission != ADMITTED) { ret 9; }
+    if (select_twice(?pool, time.Instant{sec: 100, nsec: 500000000}) != 2) { ret 2; }
+    # past it one probe is in flight at a time
+    val after: time.Instant = time.Instant{sec: 102, nsec: 0};
+    if (select_twice(?pool, after) != 1 || items[0].breaker.state != HALF_OPEN) { ret 3; }
+    if (select_twice(?pool, after) != 2)                                        { ret 4; }
+    release(?pool, 0, SUCCESS, after);
+    if (items[0].breaker.state != HALF_OPEN || items[0].breaker.successes != 1) { ret 5; }
+    if (select_twice(?pool, after) != 1)                                        { ret 6; }
+    release(?pool, 0, SUCCESS, after);
+    if (items[0].breaker.state != CLOSED) { ret 7; }
     ret 0;
 }
 
@@ -449,31 +483,69 @@ test release__abandoned_counts_neither_way {
         || items[0].succeeded != 0 || items[0].inflight != 0) { ret 3; }
     # an abandoned probe gives its place back without deciding anything
     items[0].breaker.state = HALF_OPEN;
-    if (select(?pool, now).admission != ADMITTED
-        || select(?pool, now).admission == ADMITTED
+    if (select(?pool, now).admission != ADMITTED || items[0].breaker.probes != 1
         || !release(?pool, 0, ABANDONED, now)
-        || items[0].breaker.state != HALF_OPEN
-        || select(?pool, now).admission != ADMITTED) { ret 4; }
+        || items[0].breaker.state != HALF_OPEN || items[0].breaker.probes != 0) { ret 4; }
     ret 0;
 }
 
 test breaker__failed_probe_restarts_cooldown {
-    var items: [1]Upstream;
+    var items: [2]Upstream;
     var pool:  Pool;
-    if (!test_pool(?pool, ?items[0], 1, ROUND_ROBIN)) { ret 1; }
-    var now: time.Instant = time.Instant{sec: 100, nsec: 0};
-    select(?pool, now);
+    if (!test_out(?pool, ?items[0], 2, 0, time.Instant{sec: 100, nsec: 0})) { ret 1; }
+    val now: time.Instant = time.Instant{sec: 102, nsec: 0};
+    if (select_twice(?pool, now) != 1) { ret 2; }
     release(?pool, 0, FAILURE, now);
-    select(?pool, now);
-    release(?pool, 0, FAILURE, now);
-    now = time.Instant{sec: 102, nsec: 0};
-    if (select(?pool, now).admission != ADMITTED) { ret 2; }
-    release(?pool, 0, FAILURE, now);
-    if (items[0].breaker.state != OPEN)                { ret 3; }
-    if (select(?pool, now).admission != ALL_UNHEALTHY) { ret 4; }
+    if (items[0].breaker.state != OPEN) { ret 3; }
     # the cooldown restarts from the failed probe, not from the original opening
-    if (select(?pool, time.Instant{sec: 102, nsec: 500000000}).admission != ALL_UNHEALTHY) { ret 5; }
-    if (select(?pool, time.Instant{sec: 104, nsec: 0}).admission != ADMITTED)              { ret 6; }
+    if (select_twice(?pool, time.Instant{sec: 102, nsec: 500000000}) != 2) { ret 4; }
+    if (select_twice(?pool, time.Instant{sec: 104, nsec: 0}) != 1)         { ret 5; }
+    ret 0;
+}
+
+# the only upstream there is stays in use, and is back once it has answered
+test select__only_upstream_is_never_refused {
+    var policy: Policy = ROUND_ROBIN;
+    for (policy <= LEAST_INFLIGHT) {
+        var items: [1]Upstream;
+        var pool:  Pool;
+        val now:   time.Instant = time.Instant{sec: 100, nsec: 0};
+        if (!test_out(?pool, ?items[0], 1, 0, now)) { ret 1; }
+        pool.policy = policy;
+        var i: usize = 0;
+        for (i < 10) {
+            if (select(?pool, now).admission != ADMITTED) { ret 2; }
+            release(?pool, 0, FAILURE, now);
+            i = i + 1;
+        }
+        i = 0;
+        for (i < 2) {
+            if (items[0].breaker.state != OPEN || select(?pool, now).admission != ADMITTED) { ret 3; }
+            release(?pool, 0, SUCCESS, now);
+            i = i + 1;
+        }
+        if (items[0].breaker.state != CLOSED || pool.inflight != 0) { ret 4; }
+        policy = policy + 1;
+    }
+    ret 0;
+}
+
+# where all are out each one gets its turn, the one that failed longest ago first
+test select__all_out_take_turns {
+    var items: [3]Upstream;
+    var pool:  Pool;
+    if (!test_out(?pool, ?items[0], 3, 1, time.Instant{sec: 100, nsec: 0})) { ret 1; }
+    put_out(?pool, 2, time.Instant{sec: 100, nsec: 100});
+    put_out(?pool, 0, time.Instant{sec: 100, nsec: 200});
+    var order: [3]usize = [3]usize{1, 2, 0};
+    var turn:  usize    = 0;
+    for (turn < 6) {
+        val now:    time.Instant = time.Instant{sec: 100, nsec: 300 + turn::i64};
+        val picked: Selection    = select(?pool, now);
+        if (picked.admission != ADMITTED || picked.index != order[turn % 3]) { ret 2; }
+        release(?pool, picked.index, FAILURE, now);
+        turn = turn + 1;
+    }
     ret 0;
 }
 

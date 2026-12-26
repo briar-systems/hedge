@@ -11,6 +11,7 @@
 
 - A request that asks to upgrade is never answered from the cache (#642).
 
+- **A few failed requests no longer take a service's only upstream out for everyone (#647).** After 5 failures in a row a worker answered 502 for 5 seconds without trying the upstream, so one page of an application that timed out could take the whole site down. An upstream is now only left out while another one can serve instead.
 - **A proxy no longer answers 503 when more than 8 requests are in flight on a worker (#644).** Each worker had 8 places for upstream connections and refused every request past them, so on a host with 16 CPUs a slow upstream saw at most 128 requests at a time. Connections are now opened as requests need them, up to what the host's memory and open files allow. A route also stopped at 256 requests in flight on a worker and an upstream at 64, which is gone too. A budget's `concurrency` remains the way to set a limit.
 - A turn of a worker costs what the upstream connections that moved cost, and not what all of them would (#644).
 - A connection that could not send a file straight from disk no longer keeps the later ones in its place from doing so (briar-systems/mach-http#326).

@@ -504,7 +504,8 @@ while len(header := stream.read(9)) == 9:
     if header[3] == 0:
         print(payload.decode())
         break
-    if header[3] in (3, 7):
+    if header[3] in (3, 7) or (header[3] == 1 and header[4] & 1):
+        print("no body, but a frame of type", header[3], "with", payload)
         break
 PY
 )"

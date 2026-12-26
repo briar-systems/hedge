@@ -710,6 +710,18 @@ serves only the service that opened it, so each service's settings govern its
 own connections, and a reload that changes them applies to the connections
 the new generation opens.
 
+### Failing upstreams
+
+An upstream that fails 5 requests in a row gets no more of them for 5 seconds,
+while another one of the service can serve them. After that it gets one request
+at a time until two have succeeded. A failure is a connection that could not be
+opened or broke off, an answer hedge could not read, or none in time. An error
+the application answers with, a 500 for instance, is an answer like any other.
+
+A request is never refused because its upstreams have failed before. With a
+single upstream, or when all of them are failing, it goes to the one whose last
+failure is the longest ago.
+
 ### WebSockets
 
 A `proxy` service passes WebSockets on with nothing to configure. When a client

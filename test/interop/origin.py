@@ -65,11 +65,16 @@ class Handler(SimpleHTTPRequestHandler):
         for name, value in fields.items():
             self.send_header(name, value)
         self.send_header("content-length", str(len(body)))
+        # one that closes unannounced may do so as hedge sends the next request on it
+        if self.close_connection:
+            self.send_header("connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
     do_PUT = do_POST
 
 
+# the default of 5 has the kernel reset connections that come at the same time
+ThreadingHTTPServer.request_queue_size = 512
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])),
                     functools.partial(Handler, directory=sys.argv[2])).serve_forever()
