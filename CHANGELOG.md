@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- The cache compares every line of a request field that `Vary` names (#682). It looked at the first alone, so a client that sends the field on several lines could be served what was made for another.
 - **HTTP/3 works with a certificate chain of about 4 KB or more (briar-systems/mach-quic#365).** The handshake of such a listener never completed and nothing was logged, so clients fell back to HTTP/2. A handshake also gets through the loss of any one of its packets, and one that fails is closed with its reason instead of timing out.
 - **A certificate that lives for less than `renew_before` is no longer renewed without end (briar-systems/mach-acme#159).** Each new one was due the moment it was issued, until the authority's rate limit stopped it. With the default of 30 days that was every certificate for less than that.
 - A client that has shown nothing yet can no longer have a TLS handshake keep a message that is not due (briar-systems/mach-tls#212).
