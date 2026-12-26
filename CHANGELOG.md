@@ -31,6 +31,10 @@
 - **Over HTTP/1.1, trailers may be as many and as long as a head's fields (#672).** A message could have 16 of them, of 8 KiB together. A head and its trailers share `max_header_bytes`, or `max_response_header_bytes` for an upstream's answer. Over HTTP/2 and HTTP/3 a message may have 32 trailers, of 4 KiB together. See [Proxied trailers](doc/CONFIGURATION.md#proxied-trailers).
 - A `static` service serves a file however deep it is and however long its path (#672). More than 64 directories, or a path over 1023 bytes, was answered 414, and a `not_found` page with such a path was left out.
 - **A secret may be of any length, and so may a grant's name and a setting's key (#672).** They were limited to 4 KiB, 64 and 128 bytes.
+- **Hosted code may register any number of tasks, snapshot slots, health checks and metric series, and log any number of fields (#672).** An application had 64 series and 4 checks, a process 16 tasks, and a series 8 labels and 15 buckets. `telemetry.metric_series` is the one limit left.
+- **Metrics take about 1.8 MB less memory for each worker (#672).** Room for every series was held from the start, once for each worker. A series now takes memory when it is registered.
+- `telemetry.log_queue_depth` and `telemetry.metric_series` may be as high as there is memory for, and a managed certificate's id may have 255 characters (#672). They were limited to 65536, 1048576 and 48.
+- A bearer token for the administration endpoints may be of any length (#672). One over 1017 bytes never matched.
 - **Breaking: host contract 4.0 (#672).** The constants for what hosted code was limited to are gone, and with them the limits. See [Moving from version 3](doc/HOSTING.md#moving-from-version-3).
 - A worker stores as many responses at once, and reads as many off the disk, as its memory allows (#672). It was limited to 16 of each, and the process to 64.
 - A name listed twice in one managed certificate is refused at load (#667). Every order for such a certificate failed.

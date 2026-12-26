@@ -977,7 +977,7 @@ challenge = "tls-alpn-01"
 names = ["shop.example"]
 ```
 
-An id is 1 to 48 of `a-z`, `0-9`, `-` and `_`. A
+An id is 1 to 255 of `a-z`, `0-9`, `-` and `_`. A
 configuration that names the same domain in two certificates is refused at load.
 
 All of them are one ACME account, whose key is `account.key` at the storage
@@ -1113,13 +1113,13 @@ A record is one line, as logfmt or, with `log_format = "json"`, as a JSON object
 
 Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy, so a record that finds the queue full is lost. At 165,000 requests a second, all the test machine could answer, the default of 512 slots lost up to 0.2% of the records, 256 lost 1% to 2% and 1024 lost none. A slot is 8 KiB, and takes memory from the first time a record uses it: about 2 MiB more for every 256 slots. `log_record_bytes` is at most 8192, and at least 15 for logfmt or 19 for JSON. A longer record keeps the leading fields that fit and ends with `truncated` set to true.
 
-Metric storage is caller-owned and fixed at `metric_series`, which must cover at least the 53 built-in series. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, at most 64 each (see [Telemetry](HOSTING.md#telemetry)). A metric has at most eight sorted labels. Label names and values, histogram buckets and counters are bounded. Registration fails when the series budget is exhausted and exposes the rejection count.
+`metric_series` is how many series the process holds, which must cover at least the 53 built-in series. A series takes memory when it is registered, about 200 bytes, its name and its labels. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, and one past it is refused (see [Telemetry](HOSTING.md#telemetry)). A series has as many labels, of any length, and as many histogram buckets as its application gives it.
 
 Each background task (see [Background tasks](HOSTING.md#background-tasks)) is reported under a `task` label naming it, read from its report as `/metrics` streams, so these series take nothing from `metric_series`: `hedge_task_runs_total{outcome,task}` (`completed`, `failed`, `abandoned`, the last counting runs cut at the drain deadline), `hedge_task_coalesced_total` (triggers that joined a run already queued), `hedge_task_running` and `hedge_task_queued` (1 or 0), `hedge_task_last_duration_ns` and `hedge_task_max_duration_ns`, `hedge_task_last_success_age_ns` (how long ago the last completed run ended, absent until one has), and `hedge_task_snapshots_published_total` (the sequence of the task's current snapshot).
 
 Trace propagation accepts strict W3C `traceparent` version 00 and bounded `tracestate`. An invalid or oversized `tracestate` is discarded without breaking a valid `traceparent`, as required by the W3C processing model. Trace IDs and span IDs use operating-system entropy. `trace_state_bytes` cannot exceed 512. Export is an application integration and is not configured by Hedge.
 
-The administration listener cannot be referenced by a public virtual host. Authentication runs after listener identity is checked and before endpoint dispatch. The `env` and `file` secret providers resolve in the binary. Embedded deployments may supply `os` and `application` providers through the typed resolver contract. Resolved administration credentials are limited to 512 bytes, reject line breaks, remain in one production owner, and are cleared at shutdown.
+The administration listener cannot be referenced by a public virtual host. Authentication runs after listener identity is checked and before endpoint dispatch. The `env` and `file` secret providers resolve in the binary. Embedded deployments may supply `os` and `application` providers through the typed resolver contract. A resolved administration credential may be of any length that a request head has room for and holds no line breaks. It is kept in secret memory and cleared at shutdown.
 
 The administration service exposes `GET /live`, `/ready`, `/metrics`, and `/state`. Liveness reports fatal process health. Readiness additionally requires accepting state, no active drain, and every required health check. `/state` reports liveness, readiness and every registered health check by name, required or not.
 
