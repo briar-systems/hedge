@@ -11,8 +11,10 @@ use hedge.dispatch.call;
 use hedge_memory: hedge.memory;
 use hedge.proxy.forward;
 use hedge.proxy.link;
+use hedge.proxy.links;
 use hedge.proxy.upstream;
 use hedge.service;
+use hedge.storage;
 use hedge.telemetry.trace;
 use hedge.testing;
 use http.core.body;
@@ -25,6 +27,7 @@ use http.core.target;
 use engine_h1: http.h1.connection;
 use http.h1.parser;
 use std.allocator;
+use std.allocator.page;
 use std.chrono.time;
 use io_wake:   std.io.wake;
 use net_async: std.net.async;
@@ -40,10 +43,12 @@ use std.types.string.str;
 use std.types.string.str_len;
 use std.types.view;
 
-pub val MAX_LINKS: usize = 8;
 # turns enough for a link holding a whole message to reach its own completion
-val     LINK_SETTLE_STEPS: usize = 4;
-pub val MAX_ROUTES:        usize = 16;
+val LINK_SETTLE_STEPS: usize = 4;
+# steps one link takes in a turn before the others have theirs
+val LINK_TURN_STEPS: usize = 16;
+# the services a worker builds for one generation, any of which may be a proxy
+pub val MAX_ROUTES: usize = 32;
 # the fields hedge writes itself into a request it passes on: host, traceparent,
 # tracestate, forwarded, via, and the one that frames the body
 val     ADDED_FIELDS: usize = 6;
@@ -69,13 +74,19 @@ pub val PHASE_SETTLED: Phase = 5;
 # waiting for the client to show whether a body of unstated length is there
 pub val PHASE_ARRIVE: Phase = 6;
 
-# per-request proxy state, leased from the generation's bounded pool
+# where one piece of a request's body waits for the upstream
+rec Stage {
+    bytes: [STAGE_BYTES]u8;
+}
+
+# per-request proxy state, from the worker's table until its call settles
 pub rec Attempt {
     live:             bool;
+    index:            usize;
     phase:            Phase;
     route:            *Route;
     selection:        upstream.Selection;
-    link:             *link.Link;
+    held:             *links.Entry;
     attempts:         usize;
     replay:           forward.Replay;
     framing:          forward.Framing;
@@ -90,9 +101,10 @@ pub rec Attempt {
     trace:            trace.Context;
     traceparent:      [trace.TRACEPARENT_LENGTH + 1]u8;
     # the request body in flight: one piece at a time is read into the stage and
-    # offered to the link, so the upstream's pace is the client's. the token names
-    # a read the client has yet to answer, zero for none
-    stage:            [STAGE_BYTES]u8;
+    # offered to the link, so the upstream's pace is the client's. a request with
+    # no body never claims a stage. the token names a read the client has yet to
+    # answer, zero for none
+    stage:            usize;
     request_token:    u64;
     staged:           bool;
     staged_length:    usize;
@@ -122,29 +134,32 @@ pub rec Route {
     items:        [upstream.MAX_UPSTREAMS]upstream.Upstream;
     authorities:  [upstream.MAX_UPSTREAMS][64]u8;
     max_attempts: usize;
-    reuse:        link.Reuse;
-    live:         bool;
+    # the connections to each of its upstreams
+    shelves: [upstream.MAX_UPSTREAMS]links.Shelf;
+    reuse:   link.Reuse;
+    live:    bool;
 }
 
 # route state owned by one service generation
+# ---
+# attempts: the requests on its routes that have yet to settle
 pub rec Registry {
     routes:     [MAX_ROUTES]Route;
     len:        usize;
+    attempts:   usize;
     generation: u64;
 }
 
 pub rec Runtime {
     driver: *net_async.Driver;
     # the worker's pool and what each upstream link may borrow from it
-    memory:          *hedge_memory.Memory;
-    budgets:         hedge_memory.Budgets;
-    plane:           io_wake.Waker;
-    pseudonym:       str;
-    links:           [MAX_LINKS]link.Link;
-    link_registries: [MAX_LINKS]*Registry;
-    # the route a link was opened for, whose upstreams and reuse policy it serves
-    link_routes:    [MAX_LINKS]*Route;
-    attempts:       [MAX_LINKS]Attempt;
+    memory:         *hedge_memory.Memory;
+    budgets:        hedge_memory.Budgets;
+    pseudonym:      str;
+    heap:           allocator.Allocator;
+    links:          links.Links;
+    attempts:       storage.Table[Attempt];
+    stages:         storage.Table[Stage];
     engine:         engine_h1.Config;
     limits:         upstream.Limits;
     total_attempts: u64;
@@ -167,20 +182,10 @@ pub fun make_runtime(runtime: *Runtime, driver: *net_async.Driver, pseudonym: st
     runtime.total_failures = 0;
     runtime.total_served   = 0;
     runtime.total_reused   = 0;
-    var i: usize = 0;
-    for (i < MAX_LINKS) {
-        runtime.links[i].state              = link.FREE;
-        runtime.links[i].leased             = false;
-        runtime.links[i].generation         = 0;
-        runtime.links[i].close_started      = false;
-        runtime.links[i].close_failed       = false;
-        runtime.links[i].engine_close_owned = false;
-        runtime.link_registries[i]          = nil;
-        runtime.link_routes[i]              = nil;
-        runtime.attempts[i].live            = false;
-        runtime.attempts[i].registry        = nil;
-        i                                   = i + 1;
-    }
+    page.make(?runtime.heap);
+    if (!links.make(?runtime.links, ?runtime.heap, clock.monotonic_ns())) { ret false; }
+    if (!storage.make_table[Attempt](?runtime.attempts, ?runtime.heap)
+        || !storage.make_table[Stage](?runtime.stages, ?runtime.heap)) { ret false; }
     runtime.live      = true;
     runtime.quiescing = false;
     ret true;
@@ -197,76 +202,58 @@ pub fun attach_driver(runtime: *Runtime, driver: *net_async.Driver,
     runtime.driver  = driver;
     runtime.memory  = pool;
     runtime.budgets = budgets;
-    runtime.plane   = plane;
     runtime.engine  = engine;
+    links.attach(?runtime.links, plane);
     ret true;
 }
 
 pub fun close_runtime(runtime: *Runtime) bool {
     if (runtime == nil)                                { ret false; }
     if (quiesce(runtime, clock.instant()) != QUIESCED) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_LINKS) {
-        runtime.link_registries[i]   = nil;
-        runtime.link_routes[i]       = nil;
-        runtime.attempts[i].registry = nil;
-        i                            = i + 1;
-    }
     runtime.live = false;
-    ret true;
+    val links_freed:  bool = links.destroy(?runtime.links);
+    val stages_freed: bool = storage.destroy_table[Stage](?runtime.stages);
+    ret storage.destroy_table[Attempt](?runtime.attempts) && links_freed && stages_freed;
 }
 
 pub fun quiesce(runtime: *Runtime, now: time.Instant) QuiesceStatus {
-    if (runtime == nil || !runtime.live) { ret QUIESCE_FAILED; }
+    if (runtime == nil || !runtime.live)                     { ret QUIESCE_FAILED; }
+    if (storage.table_live[Attempt](?runtime.attempts) != 0) { ret QUIESCE_FAILED; }
     runtime.quiescing = true;
-    var pending: bool  = false;
-    var i:       usize = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.attempts[i].live) { ret QUIESCE_FAILED; }
-        if (runtime.links[i].state != link.FREE) {
-            link.close(?runtime.links[i]);
-            if (runtime.links[i].state != link.FREE) { pending = true; }
-        }
-        if (runtime.links[i].state == link.FREE
-            && link.teardown_failed(?runtime.links[i])) { ret QUIESCE_FAILED; }
-        i = i + 1;
-    }
-    if (pending) { ret QUIESCE_PENDING; }
+    links.close_all(?runtime.links);
+    if (runtime.links.failed != 0)        { ret QUIESCE_FAILED; }
+    if (links.count(?runtime.links) != 0) { ret QUIESCE_PENDING; }
     ret QUIESCED;
 }
 
 pub fun make_registry(registry: *Registry, generation: u64) bool {
     if (registry == nil || generation == 0) { ret false; }
     registry.len        = 0;
+    registry.attempts   = 0;
     registry.generation = generation;
     ret true;
 }
 
+# whether a generation is over: nothing is served on its routes, and none of their
+# connections is left. a connection still coming down is worth asking again for
 pub fun close_registry(runtime: *Runtime, registry: *Registry) bool {
-    if (runtime == nil || registry == nil || registry.generation == 0) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.attempts[i].live && runtime.attempts[i].registry == registry) {
-            ret false;
-        }
-        if (runtime.link_registries[i] == registry
-            && runtime.links[i].state != link.FREE
-            && runtime.links[i].state != link.IDLE) { ret false; }
-        i = i + 1;
-    }
-    i = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.link_registries[i] == registry) {
-            if (runtime.links[i].state != link.FREE) {
-                link.close(?runtime.links[i]);
-                if (runtime.links[i].state != link.FREE) { ret false; }
-            }
-            if (link.teardown_failed(?runtime.links[i])) { ret false; }
-            runtime.link_registries[i] = nil;
-            runtime.link_routes[i]     = nil;
+    if (runtime == nil || registry == nil || registry.generation == 0
+        || registry.attempts != 0) { ret false; }
+    var held:   usize = 0;
+    var failed: usize = 0;
+    var i:      usize = 0;
+    for (i < registry.len) {
+        val route: *Route = ?registry.routes[i];
+        var j:     usize  = 0;
+        for (j < route.pool.len) {
+            links.clear(?runtime.links, ?route.shelves[j]);
+            held   = held + route.shelves[j].held;
+            failed = failed + route.shelves[j].failed;
+            j      = j + 1;
         }
         i = i + 1;
     }
+    if (held != 0 || failed != 0) { ret false; }
     registry.len        = 0;
     registry.generation = 0;
     ret true;
@@ -275,18 +262,12 @@ pub fun close_registry(runtime: *Runtime, registry: *Registry) bool {
 # the earliest deadline across every live link, for the worker's wheel. a
 # proxy with no link in flight has nothing to wait for
 pub fun deadline(runtime: *Runtime, at_ns: *u64) bool {
-    if (runtime == nil || !runtime.live) { ret false; }
-    var found: bool  = false;
-    var i:     usize = 0;
-    for (i < MAX_LINKS) {
-        var at: u64 = 0;
-        if (link.deadline(?runtime.links[i], ?at) && (!found || at < @at_ns)) {
-            @at_ns = at;
-            found  = true;
-        }
-        i = i + 1;
-    }
-    ret found;
+    ret runtime != nil && runtime.live && links.deadline(?runtime.links, at_ns);
+}
+
+# whether a link moved that the plane has yet to visit
+pub fun pending_work(runtime: *Runtime) bool {
+    ret runtime != nil && runtime.live && links.pending(?runtime.links);
 }
 
 pub fun route_count(registry: *Registry) usize {
@@ -294,60 +275,58 @@ pub fun route_count(registry: *Registry) usize {
     ret registry.len;
 }
 
-# the proxy owns its links, so they are driven every round rather than only while
-# a served request happens to be waiting on one. a response body still needs the
-# upstream pumped long after the response head was committed.
+# the proxy owns its links, so the plane drives the ones that moved rather than
+# only while a served request happens to be waiting on one. a response body still
+# needs the upstream pumped long after the response head was committed.
 pub fun poll(context: ptr, now: time.Instant) bool {
     val runtime: *Runtime = context::*Runtime;
     if (runtime == nil || !runtime.live) { ret false; }
-    var progressed: bool  = retire_expired(runtime, now);
-    var i:          usize = 0;
-    for (i < MAX_LINKS) {
-        val current: *link.Link = ?runtime.links[i];
-        if (current.state == link.FREE) {
-            i = i + 1;
-            cnt;
-        }
-        val before: link.State = current.state;
-        var steps:  usize      = 0;
-        var moved:  bool       = false;
-        for (steps < 16) {
-            val progress: link.Step = link.step(current, now);
-            if (progress != link.STEP_BLOCKED && progress != link.STEP_IDLE)     { moved = true; }
-            if (progress != link.STEP_PROGRESS && progress != link.STEP_HEADERS) { brk; }
-            progressed = true;
-            steps      = steps + 1;
-        }
-        if (moved || current.state != before) { wake_owner(runtime, current); }
-        i = i + 1;
-    }
-    # a terminal body releases its link immediately. the attempt remains owned by
-    # the call until exchange completion because the reader is embedded in it.
-    i = 0;
-    for (i < MAX_LINKS) {
-        val attempt: *Attempt = ?runtime.attempts[i];
-        if (attempt.live && attempt.phase == PHASE_STREAM && attempt.link != nil
-            && body.reader_terminal_state(?attempt.body.reader)) {
-            if (attempt.body.reader.reuse != body.REUSE_ALLOWED
-                || !link.release_idle(attempt.link, now)) { link.close(attempt.link); }
-            attempt.link = nil;
-            progressed   = true;
-        }
-        i = i + 1;
+    # one that moves again meanwhile has the next turn
+    var left:       usize = links.begin_turn(?runtime.links, now);
+    var progressed: bool  = left != 0;
+    for (left != 0) {
+        val entry: *links.Entry = links.next(?runtime.links);
+        if (entry == nil) { brk; }
+        visit(runtime, entry, now);
+        left = left - 1;
     }
     ret progressed;
 }
 
-# the attempt waiting on a link learns that the link moved
-fun wake_owner(runtime: *Runtime, moved: *link.Link) {
-    var i: usize = 0;
-    for (i < MAX_LINKS) {
-        val attempt: *Attempt = ?runtime.attempts[i];
-        if (attempt.live && attempt.link == moved && io_wake.valid(?attempt.waker)) {
+# drive one link as far as it goes, and tell the attempt on it where it moved
+fun visit(runtime: *Runtime, entry: *links.Entry, now: time.Instant) {
+    # the reuse policy closes an idle connection when its timeout passes
+    if (link.expired(?entry.link, now)) {
+        links.close(?runtime.links, entry);
+        ret;
+    }
+    val before: link.State = entry.link.state;
+    var moved:  bool       = false;
+    var steps:  usize      = 0;
+    for {
+        val taken: link.Step = links.step(?runtime.links, entry, now);
+        if (taken != link.STEP_BLOCKED && taken != link.STEP_IDLE)     { moved = true; }
+        if (taken != link.STEP_PROGRESS && taken != link.STEP_HEADERS) { brk; }
+        steps = steps + 1;
+        if (steps == LINK_TURN_STEPS) {
+            link.stir(?entry.link);
+            brk;
+        }
+    }
+
+    val attempt: *Attempt = entry.holder::*Attempt;
+    if (attempt != nil) {
+        if ((moved || entry.link.state != before) && io_wake.valid(?attempt.waker)) {
             io_wake.wake(?attempt.waker);
         }
-        i = i + 1;
+        # a terminal body gives its link back at once. the attempt stays the
+        # call's until the exchange completes, since the reader is embedded in it
+        if (attempt.phase == PHASE_STREAM && body.reader_terminal_state(?attempt.body.reader)) {
+            release_response_link(attempt, attempt.body.reader.reuse, now);
+            ret;
+        }
     }
+    links.settle(?runtime.links, entry);
 }
 
 # a pending attempt waits for its link to move, for the client when it owes more
@@ -359,95 +338,74 @@ fun park_attempt(attempt: *Attempt, active: *call.Call,
     ret call.park(active, wait, deadline_ns);
 }
 
-fun free_attempt(runtime: *Runtime) *Attempt {
-    var i: usize = 0;
-    for (i < MAX_LINKS) {
-        if (!runtime.attempts[i].live) { ret ?runtime.attempts[i]; }
-        i = i + 1;
-    }
-    ret nil;
+# a record for one request's state, nil where there is no memory for it
+fun claim_attempt(runtime: *Runtime) *Attempt {
+    val index: usize = storage.table_claim[Attempt](?runtime.attempts);
+    if (index == storage.NO_INDEX) { ret nil; }
+    val attempt: *Attempt = storage.table_at[Attempt](?runtime.attempts, index);
+    attempt.index = index;
+    attempt.live  = true;
+    attempt.stage = storage.NO_INDEX;
+    ret attempt;
 }
 
-# the pool's reuse policy: an idle connection past its route's idle timeout or
-# lifetime is closed, never handed out. the idle timeout's deadline is on the
-# worker's wheel, so this runs when it passes
-fun retire_expired(runtime: *Runtime, now: time.Instant) bool {
-    var retired: bool  = false;
-    var i:       usize = 0;
-    for (i < MAX_LINKS) {
-        if (link.expired(?runtime.links[i], now)) {
-            link.close(?runtime.links[i]);
-            retired = true;
-        }
-        i = i + 1;
+fun release_attempt(attempt: *Attempt) {
+    if (attempt.stage != storage.NO_INDEX) {
+        storage.table_release[Stage](?attempt.owner.stages, attempt.stage);
     }
-    ret retired;
+    attempt.live              = false;
+    attempt.registry.attempts = attempt.registry.attempts - 1;
+    storage.table_release[Attempt](?attempt.owner.attempts, attempt.index);
 }
 
-# prefer an idle connection to the chosen upstream before opening a new one
-fun acquire_link(runtime: *Runtime, registry: *Registry, route: *Route,
-    upstream_index: usize, now: time.Instant) *link.Link {
-    retire_expired(runtime, now);
-    var i: usize = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.link_registries[i] == registry && runtime.link_routes[i] == route
-            && link.idle_for(?runtime.links[i], upstream_index)
-            && link.lease(?runtime.links[i])) {
-            runtime.total_reused = runtime.total_reused + 1;
-            ret ?runtime.links[i];
+# lease an idle connection to the chosen upstream, or open one
+fun acquire_link(attempt: *Attempt, runtime: *Runtime, chosen: usize,
+    endpoint: ip.Endpoint, now: time.Instant) link.Made {
+    val shelf: *links.Shelf = ?attempt.route.shelves[chosen];
+    var entry: *links.Entry = links.lease(?runtime.links, shelf, now);
+    if (entry != nil) { runtime.total_reused = runtime.total_reused + 1; }
+    or {
+        entry = links.claim(?runtime.links, shelf);
+        if (entry == nil) { ret link.MADE_EXHAUSTED; }
+        val made: link.Made = link.make(?entry.link, runtime.driver, runtime.memory,
+            runtime.budgets, chosen, endpoint, runtime.engine, attempt.route.reuse, now);
+        if (made != link.MADE) {
+            links.close(?runtime.links, entry);
+            ret made;
         }
-        i = i + 1;
     }
-    i = 0;
-    for (i < MAX_LINKS) {
-        if (link.free(?runtime.links[i])) {
-            runtime.link_registries[i] = registry;
-            runtime.link_routes[i]     = route;
-            ret ?runtime.links[i];
-        }
-        i = i + 1;
-    }
-    # every slot is busy or held idle for another upstream; retire one idle slot
-    i = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.links[i].state == link.IDLE && !runtime.links[i].leased) {
-            link.close(?runtime.links[i]);
-            if (!link.free(?runtime.links[i])) {
-                i = i + 1;
-                cnt;
-            }
-            runtime.link_registries[i] = registry;
-            runtime.link_routes[i]     = route;
-            ret ?runtime.links[i];
-        }
-        i = i + 1;
-    }
-    ret nil;
+    entry.holder = (attempt)::ptr;
+    attempt.held = entry;
+    ret link.MADE;
 }
 
 # --- response body over the upstream link ---
 
 fun upstream_read(context: ptr, output: *u8, capacity: usize, trailers: *field.Fields) body.Progress {
     val state: *ResponseBody = context::*ResponseBody;
-    if (state == nil || state.attempt == nil || state.attempt.link == nil) {
+    if (state == nil || state.attempt == nil || state.attempt.held == nil) {
         ret body.failed("proxy response body has no upstream", body.REUSE_FORBIDDEN);
     }
     var produced: usize = 0;
     var complete: bool  = false;
-    if (!link.take_body(state.attempt.link, output, capacity, ?produced, ?complete)) {
+    if (!link.take_body(?state.attempt.held.link, output, capacity, ?produced, ?complete)) {
         ret body.failed("upstream body could not be consumed", body.REUSE_FORBIDDEN);
     }
+    links.touch(?state.attempt.owner.links, state.attempt.held);
     if (produced != 0) {
         state.pending_output   = nil;
         state.pending_capacity = 0;
         ret body.data(produced);
     }
+    # an ended body leaves the link to the plane, and one that found nothing has
+    # bytes to fetch, which the plane does as well
+    link.stir(?state.attempt.held.link);
     if (complete) {
         state.pending_output   = nil;
         state.pending_capacity = 0;
         ret body.complete(body.REUSE_ALLOWED);
     }
-    if (state.attempt.link.state == link.FAILED) {
+    if (link.failed(?state.attempt.held.link)) {
         state.pending_output   = nil;
         state.pending_capacity = 0;
         ret body.failed("upstream ended before its declared length", body.REUSE_FORBIDDEN);
@@ -456,19 +414,16 @@ fun upstream_read(context: ptr, output: *u8, capacity: usize, trailers: *field.F
     state.pending_capacity = capacity;
     state.next_token       = state.next_token + 1;
     state.pending_token    = state.next_token;
-    # the link has bytes to fetch and the plane is what steps it, so a pull
-    # that found nothing is the plane's cue rather than its deadline's
-    if (state.attempt.owner != nil) { io_wake.wake(?state.attempt.owner.plane); }
     ret body.pending(state.pending_token);
 }
 
 # a message whose bytes are already in our buffers needs no further io to
 # finish, only the turns to parse what is there. the downstream exchange can end
 # in the same turn the last of those bytes arrived
-fun settle_link(active: *link.Link, now: time.Instant) {
+fun settle_link(attempt: *Attempt, now: time.Instant) {
     var steps: usize = 0;
     for (steps < LINK_SETTLE_STEPS) {
-        if (link.step(active, now) != link.STEP_PROGRESS) { brk; }
+        if (links.step(?attempt.owner.links, attempt.held, now) != link.STEP_PROGRESS) { brk; }
         steps = steps + 1;
     }
 }
@@ -480,9 +435,10 @@ fun upstream_finish(context: ptr, mode: body.Mode, trailers: *field.Fields) body
     # ended. a link that received everything it was told to expect is reusable
     # even when the client went away in the same turn the last of it arrived
     var reuse: body.Reuse = body.REUSE_FORBIDDEN;
-    if (state.attempt != nil && state.attempt.link != nil) {
-        settle_link(state.attempt.link, clock.instant());
-        if (link.finished(state.attempt.link)) { reuse = body.REUSE_ALLOWED; }
+    if (state.attempt != nil && state.attempt.held != nil) {
+        settle_link(state.attempt, clock.instant());
+        if (link.finished(?state.attempt.held.link)) { reuse = body.REUSE_ALLOWED; }
+        link.stir(?state.attempt.held.link);
     }
     if (mode == body.CANCEL)  { ret body.cancelled(reuse); }
     if (mode == body.TIMEOUT) { ret body.timed_out(reuse); }
@@ -500,10 +456,11 @@ fun upstream_complete(context: ptr, token: u64, trailers: *field.Fields) body.Pr
 }
 
 fun release_response_link(attempt: *Attempt, reuse: body.Reuse, now: time.Instant) {
-    if (attempt == nil || attempt.link == nil) { ret; }
-    if (reuse != body.REUSE_ALLOWED
-        || !link.release_idle(attempt.link, now)) { link.close(attempt.link); }
-    attempt.link = nil;
+    if (attempt == nil || attempt.held == nil) { ret; }
+    val entry: *links.Entry = attempt.held;
+    attempt.held = nil;
+    if (reuse == body.REUSE_ALLOWED) { links.give_back(?attempt.owner.links, entry, now); }
+    or                               { links.close(?attempt.owner.links, entry); }
 }
 
 fun upstream_release(context: ptr) {
@@ -518,7 +475,7 @@ test regression__release_keeps_attempt_live {
     var attempt: Attempt;
     attempt.live         = true;
     attempt.phase        = PHASE_STREAM;
-    attempt.link         = nil;
+    attempt.held         = nil;
     attempt.body.attempt = ?attempt;
     upstream_release((?attempt.body)::ptr);
     if (!attempt.live || attempt.phase != PHASE_STREAM) { ret 1; }
@@ -641,9 +598,6 @@ fun build_outbound(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
 fun begin_attempt(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     now: time.Instant) exchange.ServiceStatus {
     val selection: upstream.Selection = upstream.select(?attempt.route.pool, now);
-    if (selection.admission == upstream.ROUTE_SATURATED) {
-        ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
-    }
     if (selection.admission != upstream.ADMITTED) {
         ret bad_gateway(active, status.BAD_GATEWAY);
     }
@@ -651,25 +605,20 @@ fun begin_attempt(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     attempt.attempts       = attempt.attempts + 1;
     runtime.total_attempts = runtime.total_attempts + 1;
     val chosen: *upstream.Upstream = ?attempt.route.pool.items[selection.index];
-    attempt.link = acquire_link(runtime, attempt.registry, attempt.route,
-        selection.index, now);
-    if (attempt.link == nil) {
-        settle_attempt(attempt, upstream.FAILURE, now);
-        ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
-    }
     # no fault of the upstream, which has seen nothing of it
     if (!build_outbound(attempt, active, runtime, chosen.authority)) {
         settle_attempt(attempt, upstream.ABANDONED, now);
         ret bad_gateway(active, status.BAD_GATEWAY);
     }
-    if (attempt.link.state != link.READY
-        && !link.make(attempt.link, runtime.driver, runtime.memory, runtime.budgets,
-        runtime.plane, selection.index, chosen.endpoint,
-        runtime.engine, attempt.route.reuse, now)) {
-        link.close(attempt.link);
-        attempt.link = nil;
-        upstream.release(?attempt.route.pool, selection.index, upstream.FAILURE, now);
-        attempt.selection.admission = upstream.NO_UPSTREAM;
+    val made: link.Made = acquire_link(attempt, runtime, selection.index, chosen.endpoint, now);
+    if (made == link.MADE_EXHAUSTED) {
+        # the host ran out, so the idle connections make room for later requests
+        links.drop_idle(?runtime.links);
+        settle_attempt(attempt, upstream.ABANDONED, now);
+        ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
+    }
+    if (made != link.MADE) {
+        settle_attempt(attempt, upstream.FAILURE, now);
         ret bad_gateway(active, status.BAD_GATEWAY);
     }
     # a reused link is already ready and will not move until this request is
@@ -688,9 +637,9 @@ fun settle_attempt(attempt: *Attempt, outcome: upstream.Outcome, now: time.Insta
         upstream.release(?attempt.route.pool, attempt.selection.index, outcome, now);
         attempt.selection.admission = upstream.NO_UPSTREAM;
     }
-    if (attempt.link != nil) {
-        link.close(attempt.link);
-        attempt.link = nil;
+    if (attempt.held != nil) {
+        links.close(?attempt.owner.links, attempt.held);
+        attempt.held = nil;
     }
 }
 
@@ -727,12 +676,12 @@ fun finish_attempt(context: ptr, active: *call.Call) bool {
     attempt.request_token    = 0;
     attempt.owner_call       = nil;
     attempt.owner_generation = 0;
-    attempt.live             = false;
+    release_attempt(attempt);
     ret owned;
 }
 
 fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatus {
-    val parsed:     *parser.Parsed    = link.response(attempt.link);
+    val parsed:     *parser.Parsed    = link.response(?attempt.held.link);
     val response:   *message.Response = call.response(active);
     val configured: message.Limits    = call.limits(active);
     if (parsed == nil || response == nil) { ret exchange.SERVICE_FAILED; }
@@ -804,18 +753,18 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     val framing: forward.Framing = forward.classify_framing(call.request(active), false);
     if (framing == forward.FRAMING_REFUSED) { ret bad_gateway(active, status.NOT_IMPLEMENTED); }
     val now:     time.Instant = clock.instant();
-    var attempt: *Attempt     = find_attempt(runtime, active);
+    var attempt: *Attempt     = find_attempt(active);
     if (attempt == nil) {
-        attempt = free_attempt(runtime);
+        attempt = claim_attempt(runtime);
         if (attempt == nil) { ret bad_gateway(active, status.SERVICE_UNAVAILABLE); }
-        attempt.live      = true;
-        attempt.owner     = runtime;
-        attempt.registry  = binding.registry;
-        attempt.route     = binding.route;
-        attempt.phase     = PHASE_SELECT;
-        attempt.attempts  = 0;
-        attempt.link      = nil;
-        attempt.selection = upstream.Selection{
+        attempt.owner             = runtime;
+        attempt.registry          = binding.registry;
+        attempt.registry.attempts = attempt.registry.attempts + 1;
+        attempt.route             = binding.route;
+        attempt.phase             = PHASE_SELECT;
+        attempt.attempts          = 0;
+        attempt.held              = nil;
+        attempt.selection         = upstream.Selection{
             admission: upstream.NO_UPSTREAM, index: upstream.MAX_UPSTREAMS,
         };
         attempt.replay        = forward.classify_replay(call.request(active), false);
@@ -833,7 +782,7 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         })) {
             attempt.owner_call       = nil;
             attempt.owner_generation = 0;
-            attempt.live             = false;
+            release_attempt(attempt);
             ret exchange.SERVICE_FAILED;
         }
         if (framing != forward.FRAMING_CHUNKED) {
@@ -858,6 +807,18 @@ val FEED_WAITING:   Feed = 2;
 val FEED_TOO_LARGE: Feed = 3;
 val FEED_FAILED:    Feed = 4;
 
+# the attempt's stage, claimed when its request turns out to have a body, or nil
+# where there is no memory for one
+fun stage_of(attempt: *Attempt) *u8 {
+    val stages: *storage.Table[Stage] = ?attempt.owner.stages;
+    if (attempt.stage == storage.NO_INDEX) {
+        attempt.stage = storage.table_claim[Stage](stages);
+        if (attempt.stage == storage.NO_INDEX) { ret nil; }
+    }
+    val stage: *Stage = storage.table_at[Stage](stages, attempt.stage);
+    ret ?stage.bytes[0];
+}
+
 # read the next piece of the request body into the stage. a read the client has
 # not answered keeps the stage until it completes
 fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
@@ -867,7 +828,11 @@ fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     if (attempt.request_token != 0) {
         progress = body.complete_reader(reader, attempt.request_token);
     }
-    or { progress = body.read(reader, ?attempt.stage[0], STAGE_BYTES); }
+    or {
+        val piece: *u8 = stage_of(attempt);
+        if (piece == nil) { ret FEED_FAILED; }
+        progress = body.read(reader, piece, STAGE_BYTES);
+    }
     attempt.request_token = 0;
     if (progress.status == body.PENDING) {
         attempt.request_token = progress.token;
@@ -894,7 +859,7 @@ fun feed(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     val gathered: Feed = gather(attempt, active, now);
     if (gathered != FEED_MOVED) { ret gathered; }
     attempt.staged = false;
-    if (!link.offer_body(attempt.link, ?attempt.stage[0], attempt.staged_length,
+    if (!link.offer_body(?attempt.held.link, stage_of(attempt), attempt.staged_length,
         attempt.staged_final)) { ret FEED_FAILED; }
     ret FEED_MOVED;
 }
@@ -954,7 +919,7 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     var wait:  call.Wait = call.WAIT_WAKE;
     var steps: usize     = 0;
     for (steps < 32) {
-        if (link.headers_ready(attempt.link)) {
+        if (link.headers_ready(?attempt.held.link)) {
             val committed: exchange.ServiceStatus = commit_response(attempt, active);
             if (committed != exchange.SERVICE_COMPLETE) {
                 settle_attempt(attempt, upstream.FAILURE, now);
@@ -970,8 +935,8 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             attempt.phase = PHASE_STREAM;
             ret exchange.SERVICE_COMPLETE;
         }
-        if (link.failed(attempt.link) || link.finished(attempt.link)) {
-            val fault: call.HeadFault = link.head_fault(attempt.link);
+        if (link.failed(?attempt.held.link) || link.finished(?attempt.held.link)) {
+            val fault: call.HeadFault = link.head_fault(?attempt.held.link);
             settle_attempt(attempt, upstream.FAILURE, now);
             if (may_replay(attempt, active)) {
                 attempt.phase = PHASE_SELECT;
@@ -983,8 +948,8 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         }
         # a connected link is only useful once this request has been written to
         # it, and only this function knows the request
-        if (attempt.phase == PHASE_CONNECT && attempt.link.state == link.READY) {
-            if (!link.send(attempt.link, call.request(active).method,
+        if (attempt.phase == PHASE_CONNECT && attempt.held.link.state == link.READY) {
+            if (!link.send(?attempt.held.link, call.request(active).method,
                 outbound_target(active), ?attempt.outbound, carries_body(attempt, active), now)) {
                 settle_attempt(attempt, upstream.FAILURE, now);
                 attempt.phase = PHASE_SETTLED;
@@ -992,7 +957,7 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             }
             attempt.phase = PHASE_SEND;
         }
-        if (wait == call.WAIT_WAKE && link.wants_body(attempt.link)) {
+        if (wait == call.WAIT_WAKE && link.wants_body(?attempt.held.link)) {
             val fed: Feed = feed(attempt, active, now);
             if (fed == FEED_TOO_LARGE) {
                 ret abandon_upload(attempt, active, status.CONTENT_TOO_LARGE, now);
@@ -1002,7 +967,7 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             }
             if (fed == FEED_WAITING) { wait = wait | call.WAIT_BODY; }
         }
-        val progress: link.Step = link.step(attempt.link, now);
+        val progress: link.Step = links.step(?runtime.links, attempt.held, now);
         if (progress == link.STEP_BLOCKED) { ret park_attempt(attempt, active, wait); }
         steps = steps + 1;
     }
@@ -1022,20 +987,13 @@ fun outbound_target(active: *call.Call) target.Target {
     ret target.origin(request.target.raw, request.target.path, request.target.query);
 }
 
-# a connection reuses its call storage, so the call pointer alone would match a
-# previous request's attempt. the exchange generation distinguishes them.
-fun find_attempt(runtime: *Runtime, active: *call.Call) *Attempt {
-    if (active == nil || active.exchange == nil) { ret nil; }
-    val generation: u64   = active.exchange.generation;
-    var i:          usize = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.attempts[i].live && runtime.attempts[i].owner_call == active
-            && runtime.attempts[i].owner_generation == generation) {
-            ret ?runtime.attempts[i];
-        }
-        i = i + 1;
-    }
-    ret nil;
+# a call keeps its attempt as its finalizer's state. the exchange generation tells
+# it from a previous request's, since a connection reuses its call storage
+fun find_attempt(active: *call.Call) *Attempt {
+    val attempt: *Attempt = call.finalizer_state(active, finish_attempt)::*Attempt;
+    if (attempt == nil || !attempt.live || active.exchange == nil
+        || attempt.owner_generation != active.exchange.generation) { ret nil; }
+    ret attempt;
 }
 
 # the operational view of the proxy runtime, for tests and telemetry alike
@@ -1046,7 +1004,6 @@ pub rec Snapshot {
     link_state:           link.State;
     attempts:             usize;
     route_inflight:       usize;
-    route_refusals:       u64;
     unhealthy_refusals:   u64;
     connect_pending:      bool;
     connect_failed:       bool;
@@ -1064,42 +1021,40 @@ pub rec Snapshot {
 pub fun snapshot(runtime: *Runtime, registry: *Registry) Snapshot {
     var view: Snapshot = Snapshot{
         live_attempts:        0, live_links: 0, phase: PHASE_SETTLED, link_state: link.FREE,
-        attempts:             0, route_inflight: 0, route_refusals: 0, unhealthy_refusals: 0,
+        attempts:             0, route_inflight: 0, unhealthy_refusals: 0,
         connect_pending:      false, connect_failed: false, has_stream: false,
         link_initialized:     false, total_attempts: 0, total_failures: 0, total_served: 0,
         total_reused:         0, idle_links: 0, body_read_pending: false,
         body_buffer_retained: false,
     };
     if (runtime == nil) { ret view; }
+    view.live_attempts = storage.table_live[Attempt](?runtime.attempts);
     var i: usize = 0;
-    for (i < MAX_LINKS) {
-        if (runtime.attempts[i].live) {
-            view.live_attempts     = view.live_attempts + 1;
-            view.phase             = runtime.attempts[i].phase;
-            view.attempts          = runtime.attempts[i].attempts;
-            view.body_read_pending = runtime.attempts[i].body.reader.pending_kind
-                == body.OP_READ;
-            view.body_buffer_retained = runtime.attempts[i].body.pending_output != nil
-                && runtime.attempts[i].body.pending_capacity != 0;
-            if (runtime.attempts[i].link != nil) {
-                view.link_state       = runtime.attempts[i].link.state;
-                view.connect_pending  = runtime.attempts[i].link.connect_pending;
-                view.connect_failed   = runtime.attempts[i].link.connect_failed;
-                view.has_stream       = runtime.attempts[i].link.has_stream;
-                view.link_initialized = runtime.attempts[i].link.initialized;
-            }
-        }
-        if (runtime.links[i].state != link.FREE) { view.live_links = view.live_links + 1; }
-        if (runtime.links[i].state == link.IDLE) { view.idle_links = view.idle_links + 1; }
+    for (i < storage.table_capacity[Attempt](?runtime.attempts)) {
+        val attempt: *Attempt = storage.table_at[Attempt](?runtime.attempts, i);
         i = i + 1;
+        if (!attempt.live) { cnt; }
+        view.phase                = attempt.phase;
+        view.attempts             = attempt.attempts;
+        view.body_read_pending    = attempt.body.reader.pending_kind == body.OP_READ;
+        view.body_buffer_retained = attempt.body.pending_output != nil
+            && attempt.body.pending_capacity != 0;
+        if (attempt.held != nil) {
+            view.link_state       = attempt.held.link.state;
+            view.connect_pending  = attempt.held.link.connect_pending;
+            view.connect_failed   = attempt.held.link.connect_failed;
+            view.has_stream       = attempt.held.link.has_stream;
+            view.link_initialized = attempt.held.link.initialized;
+        }
     }
+    view.live_links     = links.count(?runtime.links);
+    view.idle_links     = links.idle_count(?runtime.links);
     view.total_attempts = runtime.total_attempts;
     view.total_failures = runtime.total_failures;
     view.total_served   = runtime.total_served;
     view.total_reused   = runtime.total_reused;
     if (registry != nil && registry.len != 0) {
         view.route_inflight     = registry.routes[0].pool.inflight;
-        view.route_refusals     = registry.routes[0].pool.route_refusals;
         view.unhealthy_refusals = registry.routes[0].pool.unhealthy_refusals;
     }
     ret view;
@@ -1188,6 +1143,11 @@ pub fun factory(context: ptr, configured: *schema.Service, handler: *service.Han
     if (sel configured.upstream_lifetime_ms.some) {
         route.reuse.lifetime_ns = opt[u64].some{configured.upstream_lifetime_ms.some * 1000000};
     }
+    var shelf: usize = 0;
+    for (shelf < upstream.MAX_UPSTREAMS) {
+        route.shelves[shelf] = links.no_shelf();
+        shelf                = shelf + 1;
+    }
     route.live = true;
     if (!upstream.make_pool(?route.pool, ?route.items[0], upstream.MAX_UPSTREAMS,
         upstream.ROUND_ROBIN, runtime.limits)) { ret false; }
@@ -1240,11 +1200,9 @@ test close_registry__waits_for_drain {
     if (route_count(?first) != 1 || route_count(?second) != 1
         || first_handler.ctx == second_handler.ctx) { ret 6; }
 
-    runtime.attempts[0].live     = true;
-    runtime.attempts[0].registry = ?first;
+    first.attempts = 1;
     if (close_registry(?runtime, ?first) || route_count(?first) != 1) { ret 7; }
-    runtime.attempts[0].live     = false;
-    runtime.attempts[0].registry = nil;
+    first.attempts = 0;
     if (!close_registry(?runtime, ?first) || route_count(?first) != 0) { ret 8; }
 
     var generation: u64 = 3;
@@ -1258,33 +1216,5 @@ test close_registry__waits_for_drain {
         generation = generation + 1;
     }
     if (route_count(?second) != 1) { ret 10; }
-    ret 0;
-}
-
-test acquire_link__scoped_to_registry_and_route {
-    var runtime: Runtime;
-    if (!make_runtime(?runtime, nil, "hedge-test", upstream.default_limits())) { ret 1; }
-    var first:  Registry;
-    var second: Registry;
-    if (!make_registry(?first, 1) || !make_registry(?second, 2)) { ret 2; }
-    runtime.links[0].state        = link.IDLE;
-    runtime.links[0].leased       = false;
-    runtime.links[0].initialized  = true;
-    runtime.links[0].upstream     = 0;
-    runtime.links[0].engine.state = engine_h1.OPEN;
-    runtime.link_registries[0]    = ?first;
-    runtime.link_routes[0]        = ?first.routes[0];
-    val selected: *link.Link = acquire_link(?runtime, ?second, ?second.routes[0], 0,
-        clock.instant());
-    if (selected != ?runtime.links[1] || runtime.link_registries[0] != ?first
-        || runtime.link_registries[1] != ?second) { ret 3; }
-    # nor is one reused by another route of the same generation, whose upstream
-    # at the same index is a different endpoint with its own reuse policy
-    runtime.link_registries[0] = ?second;
-    runtime.link_routes[0]     = ?second.routes[1];
-    val other: *link.Link = acquire_link(?runtime, ?second, ?second.routes[0], 0,
-        clock.instant());
-    if (other == nil || other == ?runtime.links[0]
-        || runtime.link_routes[0] != ?second.routes[1]) { ret 4; }
     ret 0;
 }
