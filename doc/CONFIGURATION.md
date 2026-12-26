@@ -735,6 +735,24 @@ A request is never refused because its upstreams have failed before. With a
 single upstream, or when all of them are failing, it goes to the one whose last
 failure is the longest ago.
 
+Every failure is logged with `code = "upstream_failed"`, the `service`, the
+`upstream` and the `reason`. It is a warning with `retried = true` when hedge tries
+the request again, and an error when the client is left with a 502, a 503, a 504 or
+half an answer. `reused` says whether the connection had served an earlier request,
+and `detail` is what the operating system said of it, where it said anything.
+
+| `reason` | What happened |
+| --- | --- |
+| `connect_failed` | No connection could be opened. `detail` is often `connection refused`: nothing listens there. |
+| `connect_timed_out` | None was open in time. |
+| `closed_early` | The upstream closed the connection before its answer was whole. |
+| `connection_broken` | The connection broke off, for instance with `connection reset`. |
+| `response_invalid` | Its answer is not HTTP/1.1, or can't be passed on. |
+| `response_head_limit` | The head of its answer is past a limit, which a `response_head_refused` record names. |
+| `response_timed_out` | It had not answered in time, or stopped in the middle of its answer. |
+| `upgrade_invalid` | It agreed to a WebSocket with the wrong key. |
+| `out_of_resources` | hedge had no memory or no descriptor for it. It isn't held against the upstream. |
+
 ### WebSockets
 
 A `proxy` service passes WebSockets on with nothing to configure. When a client

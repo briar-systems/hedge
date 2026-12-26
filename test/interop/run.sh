@@ -466,6 +466,11 @@ sleep 0.5
 check "the log names the limit each response head was past" "3 3" \
     "$(grep -c 'limit="server.limits.max_response_header_bytes"' "$work/server.log") $(
         grep -c 'limit="server.limits.max_response_header_count"' "$work/server.log")"
+check "the log names each upstream that failed and why" "6 6" \
+    "$(grep 'code="upstream_failed"' "$work/server.log" | grep 'reason="response_head_limit"' \
+        | grep 'upstream="127.0.0.1:' | grep -c 'retried=true') $(
+        grep 'code="upstream_failed"' "$work/server.log" | grep 'reason="response_head_limit"' \
+        | grep 'upstream="127.0.0.1:' | grep -c 'retried=false')"
 # a method longer than any may be
 for version in http1.1 http2 http3-only; do
     opened=1

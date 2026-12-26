@@ -3,6 +3,7 @@
 use hedge.clock;
 use hedge.config.schema;
 use hedge.connection;
+use hedge.dispatch.call;
 use hedge.dispatch.middleware;
 use hedge.dispatch.plan;
 use hedge.listener;
@@ -175,6 +176,9 @@ rec Origin {
     seen_length:  usize;
     # how much of the next request has arrived, in `seen`
     partial: usize;
+    # what each answer is in place of the usual one, and whether the origin then closes
+    raw:      str;
+    hangs_up: bool;
     # what a request must contain before it is answered, when its head alone is
     # not enough
     awaited: str;
@@ -204,6 +208,8 @@ fun start_origin(origin: *Origin, body: str) bool {
     origin.seen_length     = 0;
     origin.partial         = 0;
     origin.awaited         = "\r\n\r\n";
+    origin.raw             = nil;
+    origin.hangs_up        = false;
     ret true;
 }
 
@@ -290,6 +296,15 @@ fun pump_origin(origin: *Origin) bool {
     if (!complete) { ret false; }
     origin.partial     = 0;
     origin.seen_length = total;
+    if (origin.raw != nil) {
+        val ok: bool = write_all(peer, origin.raw::*u8, str_len(origin.raw));
+        if (ok) { origin.served = origin.served + 1; }
+        if (origin.hangs_up) {
+            tcp.stream_close(peer);
+            origin.has_peer = false;
+        }
+        ret ok;
+    }
     var response: [4096]u8;
     if (origin.not_modified) {
         val head: str  = "HTTP/1.1 304 Not Modified\r\n\r\n";
@@ -369,6 +384,28 @@ pub rec Edge {
     # test sets them
     tunnel_ms: u64;
     drain_ms:  u64;
+    # how long a request may take, and who is told of upstreams that failed, where a test
+    # sets them
+    request_ms: u64;
+    faults:     *FaultProbe;
+}
+
+# the upstream failures a proxy reported
+rec FaultProbe {
+    count:     usize;
+    retried:   usize;
+    last:      call.UpstreamFault;
+    differing: bool;
+}
+
+fun note_fault(context: ptr, active: *call.Call, failed: *call.UpstreamFault) {
+    val probe: *FaultProbe = context::*FaultProbe;
+    if (probe.count != 0 && !str_equals(probe.last.reason, failed.reason)) {
+        probe.differing = true;
+    }
+    probe.last  = @failed;
+    probe.count = probe.count + 1;
+    if (failed.retried) { probe.retried = probe.retried + 1; }
 }
 
 fun quiesce_proxy(context: ptr, now: time.Instant) serve.PlaneQuiesceStatus {
@@ -425,9 +462,10 @@ fun start_edge_with(edge: *Edge, generation: u64, upstream_address: str,
         edge.site.graph.services[0].upstream_idle_ms     = edge.idle_ms;
         edge.site.graph.services[0].upstream_lifetime_ms = edge.lifetime_ms;
     }
-    if (edge.tunnel_ms != 0) { edge.site.graph.timeouts.tunnel_ms = edge.tunnel_ms; }
-    if (edge.drain_ms != 0)  { edge.site.graph.timeouts.drain_ms = edge.drain_ms; }
-    if (edge.secure)         { secure_listener(?edge.site.graph); }
+    if (edge.tunnel_ms != 0)  { edge.site.graph.timeouts.tunnel_ms = edge.tunnel_ms; }
+    if (edge.drain_ms != 0)   { edge.site.graph.timeouts.drain_ms = edge.drain_ms; }
+    if (edge.request_ms != 0) { edge.site.graph.timeouts.request_ms = edge.request_ms; }
+    if (edge.secure)          { secure_listener(?edge.site.graph); }
     if (edge.trusted) {
         schema.set_text(?edge.site.graph.listeners[0].trusted_peers[0], "127.0.0.1");
         edge.site.graph.listeners[0].trusted_peer_count = 1;
@@ -452,6 +490,9 @@ fun start_edge_with(edge: *Edge, generation: u64, upstream_address: str,
             (0::usize)::observability.FlushFun)) { ret false; }
         telemetry                   = ?edge.telemetry.own;
         edge.site.resolver.observer = observability.observer(telemetry);
+    }
+    if (edge.faults != nil) {
+        edge.site.resolver.observer = call.Observer{ctx: (edge.faults)::ptr, fault: note_fault};
     }
     if (!compile_site(?edge.site, generation, ?edge.site.resolver)) { ret false; }
     if (edge.secure) {
@@ -993,6 +1034,114 @@ test upstream__unreachable_answers_502_after_retry {
     # a GET with no body is replayable, so the failure was retried before giving up
     if (view.total_attempts < 2) { ret 6; }
     ret 0;
+}
+
+# send one request to an origin that fails it, and check what is reported
+# ---
+# origin:  set up to fail, or nil for one that is not there
+# request: the whole of the request
+# head:    what the client's answer starts with
+# reason:  the reason every failed try is reported with
+# tries:   how many there are
+# ret:     zero where it was as expected
+#[testing]
+fun reports_fault(generation: u64, origin: *Origin, request: str, head: str, reason: str,
+    tries: usize) i32 {
+    var address: str = "127.0.0.1:9";
+    if (origin != nil) { address = (?origin.address[0])::str; }
+    var probe: FaultProbe;
+    val edge:  *Edge = testing.heap[Edge](1);
+    edge.faults     = ?probe;
+    edge.request_ms = 1000;
+    if (!start_edge(edge, generation, address, false)) {
+        shutdown_edge(edge, origin);
+        ret 1;
+    }
+    var client: tcp.Stream;
+    if (!wire.connect(edge.site.endpoint, ?client) || !wire.send(?client, request)) {
+        shutdown_edge(edge, origin);
+        ret 2;
+    }
+
+    # an answer cut short has its head before the failure
+    var response: [RESPONSE_BYTES]u8;
+    val length:   usize = collect_both(edge, origin, ?client, ?response[0], RESPONSE_BYTES, "\r\n\r\n");
+    var controls: quic_runtime.ControlView;
+    var rounds:   usize = 0;
+    for (rounds < 2000 && probe.count < tries) {
+        serve.poll(?controls, ?edge.site.runtime, 1);
+        rounds = rounds + 1;
+    }
+    tcp.stream_close(?client);
+    shutdown_edge(edge, origin);
+
+    if (!wire.starts_with(?response[0], length, head))                         { ret 3; }
+    if (probe.count != tries || probe.retried != tries - 1)                    { ret 4; }
+    if (probe.differing || probe.last.retried)                                 { ret 5; }
+    if (!str_equals(probe.last.reason, reason))                                { ret 6; }
+    if (!str_equals(probe.last.service, "backend"))                            { ret 7; }
+    if (origin == nil && !str_equals(probe.last.detail, "connection refused")) { ret 8; }
+    ret 0;
+}
+
+val PLAIN_GET: str = "GET /thing HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+test fault__nothing_listens {
+    ret reports_fault(61, nil, PLAIN_GET, "HTTP/1.1 502 ", "connect_failed", 2);
+}
+
+test fault__closed_without_an_answer {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.raw      = "";
+    origin.hangs_up = true;
+    ret reports_fault(62, ?origin, PLAIN_GET, "HTTP/1.1 502 ", "closed_early", 2);
+}
+
+test fault__closed_within_the_body {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.raw      = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhalf";
+    origin.hangs_up = true;
+    ret reports_fault(63, ?origin, PLAIN_GET, "HTTP/1.1 200 ", "closed_early", 1);
+}
+
+test fault__answer_is_not_http {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.raw = "nonsense\r\n\r\n";
+    ret reports_fault(64, ?origin, "POST /thing HTTP/1.1\r\nHost: localhost\r\ncontent-length: 0\r\n\r\n",
+        "HTTP/1.1 502 ", "response_invalid", 1);
+}
+
+test fault__answer_past_a_limit {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.extra_fields = 200;
+    ret reports_fault(65, ?origin, "POST /thing HTTP/1.1\r\nHost: localhost\r\ncontent-length: 0\r\n\r\n",
+        "HTTP/1.1 502 ", "response_head_limit", 1);
+}
+
+test fault__no_answer_in_time {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.awaited = "never sent";
+    ret reports_fault(66, ?origin, PLAIN_GET, "HTTP/1.1 504 ", "response_timed_out", 1);
+}
+
+test fault__stalls_within_the_body {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.raw = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nhalf";
+    ret reports_fault(67, ?origin, PLAIN_GET, "HTTP/1.1 200 ", "response_timed_out", 1);
+}
+
+test fault__upgrade_with_another_key {
+    var origin: Origin;
+    if (!start_origin(?origin, "")) { ret 10; }
+    origin.raw = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
+    ret reports_fault(68, ?origin, "GET /ws HTTP/1.1\r\nHost: localhost\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        "HTTP/1.1 502 ", "upgrade_invalid", 2);
 }
 
 fun occurrence_count(data: *u8, length: usize, needle: str) usize {

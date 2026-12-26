@@ -9,6 +9,7 @@ use hedge.clock;
 use hedge.config.schema;
 use hedge.dispatch.call;
 use hedge_memory: hedge.memory;
+use hedge.proxy.fault;
 use hedge.proxy.forward;
 use hedge.proxy.link;
 use hedge.proxy.links;
@@ -95,9 +96,11 @@ pub rec Attempt {
     route:     *Route;
     selection: upstream.Selection;
     held:      *links.Entry;
-    attempts:  usize;
-    replay:    forward.Replay;
-    framing:   forward.Framing;
+    # `held` was opened for an earlier request
+    reused:   bool;
+    attempts: usize;
+    replay:   forward.Replay;
+    framing:  forward.Framing;
     # the request opens a WebSocket, which its upstream may agree to
     websocket:        bool;
     has_deadline:     bool;
@@ -377,25 +380,24 @@ fun release_attempt(attempt: *Attempt) {
     storage.table_release[Attempt](?attempt.owner.attempts, attempt.index);
 }
 
-# lease an idle connection to the chosen upstream, or open one
+# lease an idle connection to the chosen upstream, or open one. one that could not be
+# opened is the attempt's all the same, for the reason it holds
 fun acquire_link(attempt: *Attempt, runtime: *Runtime, chosen: usize,
     endpoint: ip.Endpoint, now: time.Instant) link.Made {
     val shelf: *links.Shelf = ?attempt.route.shelves[chosen];
     var entry: *links.Entry = links.lease(?runtime.links, shelf, now);
-    if (entry != nil) { runtime.total_reused = runtime.total_reused + 1; }
+    var made:  link.Made    = link.MADE;
+    attempt.reused = entry != nil;
+    if (attempt.reused) { runtime.total_reused = runtime.total_reused + 1; }
     or {
         entry = links.claim(?runtime.links, shelf);
         if (entry == nil) { ret link.MADE_EXHAUSTED; }
-        val made: link.Made = link.make(?entry.link, runtime.driver, runtime.memory,
+        made = link.make(?entry.link, runtime.driver, runtime.memory,
             runtime.budgets, chosen, endpoint, runtime.engine, attempt.route.reuse, now);
-        if (made != link.MADE) {
-            links.close(?runtime.links, entry);
-            ret made;
-        }
     }
     entry.holder = (attempt)::ptr;
     attempt.held = entry;
-    ret link.MADE;
+    ret made;
 }
 
 # --- response body over the upstream link ---
@@ -425,6 +427,8 @@ fun upstream_read(context: ptr, output: *u8, capacity: usize, trailers: *field.F
         ret body.complete(body.REUSE_ALLOWED);
     }
     if (link.failed(?state.attempt.held.link)) {
+        report_fault(state.attempt, state.attempt.owner_call,
+            link.reason(?state.attempt.held.link));
         state.pending_output   = nil;
         state.pending_capacity = 0;
         ret body.failed("upstream ended before its declared length", body.REUSE_FORBIDDEN);
@@ -458,6 +462,10 @@ fun upstream_finish(context: ptr, mode: body.Mode, trailers: *field.Fields) body
         settle_link(state.attempt, clock.instant());
         if (link.finished(?state.attempt.held.link)) { reuse = body.REUSE_ALLOWED; }
         link.stir(?state.attempt.held.link);
+        # the time ran out on the upstream only where it was what the reader waited for
+        if (mode == body.TIMEOUT && state.pending_token != 0) {
+            report_fault(state.attempt, state.attempt.owner_call, fault.RESPONSE_TIMED_OUT);
+        }
     }
     if (mode == body.CANCEL)  { ret body.cancelled(reuse); }
     if (mode == body.TIMEOUT) { ret body.timed_out(reuse); }
@@ -521,6 +529,23 @@ pub fun attempt_deadline(now: time.Instant, request_deadline: opt[time.Instant],
 
 fun bad_gateway(active: *call.Call, code: status.Status) exchange.ServiceStatus {
     ret service.respond(active, code);
+}
+
+# what to log of a try that failed, to be asked while the attempt still has its connection
+fun describe(attempt: *Attempt, reason: fault.Reason) call.UpstreamFault {
+    val chosen: usize              = attempt.selection.index;
+    var failed: call.UpstreamFault = call.UpstreamFault{
+        service: attempt.route.name, upstream: attempt.route.pool.items[chosen].authority,
+        reason:  fault.name(reason), detail: nil,
+        reused:  attempt.reused, retried: false,
+    };
+    if (attempt.held != nil) { failed.detail = link.detail(?attempt.held.link); }
+    ret failed;
+}
+
+fun report_fault(attempt: *Attempt, active: *call.Call, reason: fault.Reason) {
+    var failed: call.UpstreamFault = describe(attempt, reason);
+    call.report_upstream(active, ?failed);
 }
 
 fun peer_text(active: *call.Call) view.View {
@@ -637,18 +662,44 @@ fun begin_attempt(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     if (made == link.MADE_EXHAUSTED) {
         # the host ran out, so the idle connections make room for later requests
         links.drop_idle(?runtime.links);
+        report_fault(attempt, active, fault.OUT_OF_RESOURCES);
         settle_attempt(attempt, upstream.ABANDONED, now);
         ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
     }
-    if (made != link.MADE) {
-        settle_attempt(attempt, upstream.FAILURE, now);
-        ret bad_gateway(active, status.BAD_GATEWAY);
-    }
+    if (made != link.MADE) { ret fail_over(attempt, active, runtime, now); }
     # a reused link is already ready and will not move until this request is
     # sent on it, so the attempt is advanced now rather than parked on a wake
     # that nothing would make
     attempt.phase = PHASE_CONNECT;
     ret advance(attempt, active, runtime, now);
+}
+
+# end a try whose connection failed, and try again where the request allows it
+fun fail_over(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
+    now: time.Instant) exchange.ServiceStatus {
+    val past:   call.HeadFault     = link.head_fault(?attempt.held.link);
+    var failed: call.UpstreamFault = describe(attempt, link.reason(?attempt.held.link));
+
+    # its failure may take the upstream out, which decides whether there is another to try
+    settle_attempt(attempt, upstream.FAILURE, now);
+    failed.retried = may_replay(attempt, active);
+    call.report_upstream(active, ?failed);
+    if (failed.retried) {
+        attempt.phase = PHASE_SELECT;
+        ret begin_attempt(attempt, active, runtime, now);
+    }
+
+    attempt.phase = PHASE_SETTLED;
+    call.note_head_fault(active, past);
+    ret bad_gateway(active, status.BAD_GATEWAY);
+}
+
+# what an attempt that ran out of time was waiting for
+fun overdue(attempt: *Attempt) fault.Reason {
+    if (attempt.held != nil && attempt.held.link.state == link.CONNECTING) {
+        ret fault.CONNECT_TIMED_OUT;
+    }
+    ret fault.RESPONSE_TIMED_OUT;
 }
 
 fun settle_attempt(attempt: *Attempt, outcome: upstream.Outcome, now: time.Instant) {
@@ -676,6 +727,14 @@ fun client_ended(attempt: *Attempt, active: *call.Call) bool {
     ret !(sel reason.active) && !(sel reason.timed_out);
 }
 
+# whether the request itself ran out of time
+fun timed_out(active: *call.Call) bool {
+    val scope: *cancel.Scope = call.scope(active);
+    if (scope == nil) { ret false; }
+    val reason: cancel.Reason = cancel.reason(scope);
+    ret sel reason.timed_out;
+}
+
 fun finish_attempt(context: ptr, active: *call.Call) bool {
     val attempt: *Attempt = context::*Attempt;
     if (attempt == nil || !attempt.live) { ret false; }
@@ -685,6 +744,7 @@ fun finish_attempt(context: ptr, active: *call.Call) bool {
     if (attempt.selection.admission == upstream.ADMITTED) {
         var outcome: upstream.Outcome = upstream.FAILURE;
         if (client_ended(attempt, active)) { outcome = upstream.ABANDONED; }
+        or (timed_out(active))             { report_fault(attempt, active, overdue(attempt)); }
         upstream.release(?attempt.route.pool, attempt.selection.index,
             outcome, clock.instant());
         attempt.selection.admission = upstream.NO_UPSTREAM;
@@ -773,6 +833,7 @@ fun open_relay(attempt: *Attempt, active: *call.Call,
     val opened: *relay.Relay = relay.open(?attempt.owner.relays, entry, ?route.pool,
         chosen, ?attempt.registry.relays);
     if (opened == nil) {
+        report_fault(attempt, active, fault.OUT_OF_RESOURCES);
         settle_attempt(attempt, upstream.ABANDONED, now);
         attempt.phase = PHASE_SETTLED;
         ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
@@ -795,6 +856,13 @@ fun serve_answer(attempt: *Attempt, now: time.Instant) {
     attempt.selection.admission = upstream.NO_UPSTREAM;
     attempt.owner.total_served  = attempt.owner.total_served + 1;
     attempt.phase               = PHASE_STREAM;
+}
+
+# why an answer the upstream gave could not be passed on
+fun refusal(active: *call.Call) fault.Reason {
+    if (call.memory_refused(active))                     { ret fault.OUT_OF_RESOURCES; }
+    if (call.head_fault(active) != call.HEAD_FAULT_NONE) { ret fault.RESPONSE_HEAD_LIMIT; }
+    ret fault.RESPONSE_INVALID;
 }
 
 # whether the upstream answered the WebSocket this request opens with a 101
@@ -825,7 +893,13 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     var attempt: *Attempt     = find_attempt(active);
     if (attempt == nil) {
         attempt = claim_attempt(runtime);
-        if (attempt == nil) { ret bad_gateway(active, status.SERVICE_UNAVAILABLE); }
+        if (attempt == nil) {
+            var failed: call.UpstreamFault = call.UpstreamFault{
+                service: binding.route.name, reason: fault.name(fault.OUT_OF_RESOURCES),
+            };
+            call.report_upstream(active, ?failed);
+            ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
+        }
         attempt.owner             = runtime;
         attempt.registry          = binding.registry;
         attempt.registry.attempts = attempt.registry.attempts + 1;
@@ -978,6 +1052,7 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         if (attempt.request_token != 0) {
             ret abandon_upload(attempt, active, status.REQUEST_TIMEOUT, now);
         }
+        report_fault(attempt, active, overdue(attempt));
         settle_attempt(attempt, upstream.TIMEOUT, now);
         attempt.phase = PHASE_SETTLED;
         ret bad_gateway(active, status.GATEWAY_TIMEOUT);
@@ -994,6 +1069,7 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             val committed: exchange.ServiceStatus = commit_response(attempt, active,
                 ?attempt.held.link);
             if (committed != exchange.SERVICE_COMPLETE) {
+                report_fault(attempt, active, refusal(active));
                 settle_attempt(attempt, upstream.FAILURE, now);
                 attempt.phase = PHASE_SETTLED;
                 ret exchange.SERVICE_FAILED;
@@ -1002,24 +1078,14 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             ret exchange.SERVICE_COMPLETE;
         }
         if (link.failed(?attempt.held.link) || link.finished(?attempt.held.link)) {
-            val fault: call.HeadFault = link.head_fault(?attempt.held.link);
-            settle_attempt(attempt, upstream.FAILURE, now);
-            if (may_replay(attempt, active)) {
-                attempt.phase = PHASE_SELECT;
-                ret begin_attempt(attempt, active, runtime, now);
-            }
-            attempt.phase = PHASE_SETTLED;
-            call.note_head_fault(active, fault);
-            ret bad_gateway(active, status.BAD_GATEWAY);
+            ret fail_over(attempt, active, runtime, now);
         }
         # a connected link is only useful once this request has been written to
         # it, and only this function knows the request
         if (attempt.phase == PHASE_CONNECT && attempt.held.link.state == link.READY) {
             if (!link.send(?attempt.held.link, call.request(active).method,
                 outbound_target(active), ?attempt.outbound, carries_body(attempt, active), now)) {
-                settle_attempt(attempt, upstream.FAILURE, now);
-                attempt.phase = PHASE_SETTLED;
-                ret bad_gateway(active, status.BAD_GATEWAY);
+                ret fail_over(attempt, active, runtime, now);
             }
             attempt.phase = PHASE_SEND;
         }

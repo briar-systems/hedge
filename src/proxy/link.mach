@@ -10,6 +10,7 @@ use hedge.connection;
 use hedge.dispatch.call;
 use hedge.listener;
 use hedge.memory;
+use hedge.proxy.fault;
 use http.core.body;
 use http_deadline: http.core.deadline;
 use http.core.field;
@@ -40,6 +41,7 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str;
 use std.types.view;
 
 fun operation_ok(outcome: cancel.Operation) bool {
@@ -131,17 +133,20 @@ pub rec Link {
     connect_binding: io_route.Binding;
     connect_pending: bool;
     connect_failed:  bool;
-    runtime_stream:  transport.RuntimeStream;
-    adapter:         transport.Adapter;
-    channel:         transport.Transport;
-    channel_slots:   [LINK_TRANSPORT_SLOTS]transport.Slot;
-    bindings:        [LINK_TRANSPORT_SLOTS]io_route.Binding;
-    operation_root:  cancel.Scope;
-    control_scope:   cancel.Scope;
-    engine_scope:    cancel.Scope;
-    scopes_live:     bool;
-    engine:          engine_h1.Engine;
-    engine_slots:    [LINK_SLOTS]engine_h1.Slot;
+    # what the host said when the connection failed, once it has
+    io_failed:      bool;
+    io_kind:        io_error.Kind;
+    runtime_stream: transport.RuntimeStream;
+    adapter:        transport.Adapter;
+    channel:        transport.Transport;
+    channel_slots:  [LINK_TRANSPORT_SLOTS]transport.Slot;
+    bindings:       [LINK_TRANSPORT_SLOTS]io_route.Binding;
+    operation_root: cancel.Scope;
+    control_scope:  cancel.Scope;
+    engine_scope:   cancel.Scope;
+    scopes_live:    bool;
+    engine:         engine_h1.Engine;
+    engine_slots:   [LINK_SLOTS]engine_h1.Slot;
     # the link borrows from its worker's pool like a served connection does
     borrower:     memory.Borrower;
     account:      buffers.Account;
@@ -234,10 +239,20 @@ fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion
     }
     stir(link);
     if (!translated) { ret; }
+    if (settled.status == transport.IO_ERROR && link.state != CLOSING && link.state != FAILED) {
+        note_io(link, settled.error);
+    }
     val was_closing: bool            = link.state == CLOSING;
     val event:       engine_h1.Event = engine_h1.complete_io(?link.engine, ?settled, clock.instant());
     absorb(link, event);
     if (was_closing) { link.state = CLOSING; }
+}
+
+# the first error is the one that holds. later ones come of taking the connection down
+fun note_io(link: *Link, error: io_error.Error) {
+    if (link.io_failed) { ret; }
+    link.io_failed = true;
+    link.io_kind   = error.kind;
 }
 
 fun rejected() res[io_runtime.Token, io_error.Error] {
@@ -307,6 +322,7 @@ fun connect_settled(context: ptr, token_context: usize, completion: io_runtime.C
     stir(link);
     if (completion.has_error) {
         link.connect_failed = true;
+        note_io(link, completion.error);
         if (link.state != CLOSING) { link.state = FAILED; }
         ret;
     }
@@ -351,6 +367,7 @@ pub fun lease(link: *Link) bool {
     if (link == nil || link.state != IDLE || link.leased) { ret false; }
     link.leased           = true;
     link.reusable         = false;
+    link.io_failed        = false;
     link.slot             = engine_h1.NO_SLOT;
     link.have_headers     = false;
     link.reported_held    = 0;
@@ -418,6 +435,7 @@ pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
     link.has_stream         = false;
     link.connect_pending    = false;
     link.connect_failed     = false;
+    link.io_failed          = false;
     link.scopes_live        = false;
     link.initialized        = false;
     link.close_started      = false;
@@ -447,7 +465,9 @@ pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
     val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_connect(
         driver, ?link.operation_root, endpoint, io_route.context(?link.connect_binding));
     if (sel submitted.err) {
-        link.state = FAILED;
+        link.state          = FAILED;
+        link.connect_failed = true;
+        note_io(link, submitted.err);
         if (submitted.err.kind == io_error.RESOURCE_EXHAUSTED) { ret MADE_EXHAUSTED; }
         ret MADE_FAILED;
     }
@@ -612,6 +632,39 @@ pub fun head_fault(link: *Link) call.HeadFault {
         ret call.HEAD_FAULT_BYTES;
     }
     ret call.HEAD_FAULT_NONE;
+}
+
+# why a link that failed, or finished with no answer to pass on, did so
+pub fun reason(link: *Link) fault.Reason {
+    if (!link.initialized) {
+        if (link.connect_failed || !link.has_stream) { ret fault.CONNECT_FAILED; }
+        ret fault.OUT_OF_RESOURCES;
+    }
+    if (link.inbound_complete) { ret fault.UPGRADE_INVALID; }
+
+    if (head_fault(link) != call.HEAD_FAULT_NONE) { ret fault.RESPONSE_HEAD_LIMIT; }
+    if (link.slot != engine_h1.NO_SLOT) {
+        val refused: parser.Error = link.engine_slots[link.slot].parser.error;
+        if (refused == parser.ERROR_INCOMPLETE) { ret fault.CLOSED_EARLY; }
+        if (refused != parser.ERROR_NONE)       { ret fault.RESPONSE_INVALID; }
+    }
+
+    val ended: engine_h1.Error = link.engine.error;
+    if (link.io_failed)                  { ret fault.CONNECTION_BROKEN; }
+    if (ended == engine_h1.ERROR_NONE)   { ret fault.CLOSED_EARLY; }
+    if (ended == engine_h1.ERROR_MEMORY) { ret fault.OUT_OF_RESOURCES; }
+    if (ended >= engine_h1.ERROR_HEADER_TIMEOUT && ended <= engine_h1.ERROR_TOTAL_TIMEOUT) {
+        ret fault.RESPONSE_TIMED_OUT;
+    }
+    if (ended == engine_h1.ERROR_PROTOCOL || ended == engine_h1.ERROR_LIMIT
+        || ended == engine_h1.ERROR_NO_PROGRESS) { ret fault.RESPONSE_INVALID; }
+    ret fault.CONNECTION_BROKEN;
+}
+
+# what the host said when the connection failed, or nil where it did not
+pub fun detail(link: *Link) str {
+    if (!link.io_failed) { ret nil; }
+    ret io_error.kind_name(link.io_kind);
 }
 
 # whether the upstream has upgraded the connection, as its answer says
