@@ -413,7 +413,7 @@ many there may be, 128 by default. They hold for HTTP/1.1, HTTP/2 and HTTP/3 ali
 and one field may take all of the bytes. Over HTTP/2 and HTTP/3 the request line
 counts as well, and each field counts as 32 bytes more than it is, which is how both
 protocols measure a head. A request past a limit is answered with 431, or with 414
-when its target is longer than 8192 bytes. HTTP/1.1 then closes the connection, and
+when its target is longer than `server.limits.max_target_bytes`, 8192 by default. HTTP/1.1 then closes the connection, and
 HTTP/2 and HTTP/3 keep it. A head more than about twice as long as the limit ends an
 HTTP/2 connection, and resets its stream over HTTP/3.
 
@@ -424,9 +424,7 @@ comes from anyone, and a response from an upstream you chose. The fields hedge a
 itself, such as `date`, are not held against them. A request whose upstream answers with
 a head past either limit gets 502 and the connection stays open. The failure counts
 against the upstream, and the log says which limit it was: an error with
-`code = "response_head_refused"`, the route and the `limit`. A response the
-cache has no room for, which is one of more than 32 fields or 4096 bytes of them, is
-passed on whole and not stored.
+`code = "response_head_refused"`, the route and the `limit`.
 
 Most heads are short, so an HTTP/2 or HTTP/3 stream starts with room for a request's of
 4 KiB, and a request over any version with room for a response's of 4 KiB or more. A
@@ -516,12 +514,13 @@ A connection's budget is split into lanes:
   offered leave room for one of them to have the longest head allowed.
 - the receive lane holds what has arrived and is not yet read, up to a 16th of the
   connection's memory: stream data on a QUIC connection, and request bodies over
-  HTTP/2. It covers between 64 KiB and 1 MiB of data. A TCP connection too small
+  HTTP/2. It covers at least 64 KiB of data, and 1 MiB by default. A TCP connection too small
   for that has less, or none, and then one slow upload over HTTP/2 holds up the
   connection's other requests.
 - a QUIC connection also has a send lane, for what is sent and not yet
-  acknowledged, up to an eighth of the connection's memory and between the same
-  bounds. Both of its lanes have room to keep track of every stream offered.
+  acknowledged, up to an eighth of the connection's memory and at least 64 KiB.
+  The transfers of a connection have no more than that on their way at once, 2 MiB by
+  default. The QUIC library allows about 8 MiB, and 512 KiB for each request. Both of its lanes have room to keep track of every stream offered.
 
 A service that compresses its responses needs about 320 KiB for each one it is compressing
 at the moment, which is more than a request's own memory. That comes from the same
@@ -1123,7 +1122,7 @@ The administration listener cannot be referenced by a public virtual host. Authe
 
 The administration service exposes `GET /live`, `/ready`, `/metrics`, and `/state`. Liveness reports fatal process health. Readiness additionally requires accepting state, no active drain, and every required health check. `/state` reports liveness, readiness and every registered health check by name, required or not.
 
-`/metrics` is streamed as it is sent, a line at a time, chunked to an HTTP/1.1 client, so it renders every series whatever their number, in a fixed amount of memory per request. `admin.max_response_bytes` bounds the other administration responses.
+`/metrics` is streamed as it is sent, a line at a time, chunked to an HTTP/1.1 client, so it renders every series whatever their number, in a fixed amount of memory per request. `admin.max_response_bytes` bounds the other administration responses, 8192 by default and at most `server.limits.call_memory_bytes`, which they are made in.
 
 ## Static files
 

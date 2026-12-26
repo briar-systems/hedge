@@ -38,6 +38,8 @@
 - **A process runs a worker for every CPU it may use, past 256 as well (#672).** On a larger machine hedge ran 256 and said nothing. `server.workers` takes up to 65536.
 - `accept_depth`, `call_memory_bytes`, a service's `memory_bytes`, a configuration's length and how deep its includes go are no longer limited (#672). They were limited to 64, 256 MiB, 16 MiB and 16.
 - `max_concurrent_streams` and `max_pipeline_depth` may be as high as a connection's memory funds (#672). They were limited to 1024 and 2. Over HTTP/3 a connection has at most 1018 requests, which is what the QUIC library has room for.
+- `server.limits.max_target_bytes` is how long a request's target may be, 8192 as before (#672). A route, a method, the extensions of a chunk and `admin.max_response_bytes` have no fixed limits of their own any more. They were 8192, 32, 4096 and 8192 bytes.
+- An HTTP/3 connection has up to an eighth of its memory on its way to the client at once, 2 MiB by default, and takes in up to a 16th (#672). Both were at most 1 MiB for all of its requests together, however much memory it was given. The QUIC library's own limits are about 8 MiB, and 512 KiB for each request.
 - With QUIC, a worker takes the memory for datagrams it hands to other workers, about 1.6 MB, when it first hands one over (#672). Every worker held it from the start.
 - **Breaking: host contract 4.0 (#672).** The constants for what hosted code was limited to are gone, and with them the limits. See [Moving from version 3](doc/HOSTING.md#moving-from-version-3).
 - A worker stores as many responses at once, and reads as many off the disk, as its memory allows (#672). It was limited to 16 of each, and the process to 64.
@@ -51,6 +53,8 @@
 - A renewed certificate that cannot be saved no longer replaces the one in use (#667).
 - Two listeners on port 0 of one address are no longer refused (#684). The host gives each a port of its own.
 - The cache compares every line of a request field that `Vary` names (#682). It looked at the first alone, so a client that sends the field on several lines could be served what was made for another.
+- A route path with more than 8 parameters answers its requests (#672). Every one of them failed with a 500, and a path with more than 16 was refused as not valid.
+- What a hosted application says of a failed start, reload or stop is printed whole (#672). It was cut at 127 bytes.
 - **HTTP/3 works with a certificate chain of about 4 KB or more (briar-systems/mach-quic#365).** The handshake of such a listener never completed and nothing was logged, so clients fell back to HTTP/2. A handshake also gets through the loss of any one of its packets, and one that fails is closed with its reason instead of timing out.
 - **A certificate that lives for less than `renew_before` is no longer renewed without end (briar-systems/mach-acme#159).** Each new one was due the moment it was issued, until the authority's rate limit stopped it. With the default of 30 days that was every certificate for less than that.
 - A client that has shown nothing yet can no longer have a TLS handshake keep a message that is not due (briar-systems/mach-tls#212).
