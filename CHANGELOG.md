@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- The log says why a proxied request failed (#648). Every try at an upstream that fails is a record with `code = "upstream_failed"`, the service, the upstream's address, the reason, and whether the request was tried again. See [Failing upstreams](doc/CONFIGURATION.md#failing-upstreams).
+
+### Fixed
+
+- A request is tried again when the host refuses to open a connection to its upstream at once, as it is when the connection fails later (#648).
+
 ## [0.35.0] - 2026-12-26
 
 ### Added
