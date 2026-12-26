@@ -6,6 +6,7 @@ use hedge.protocol.trust;
 use hedge.testing;
 use http.core.field;
 use std.allocator;
+use std.allocator.arena;
 use std.allocator.fixed;
 use std.format;
 use std.io.writer;
@@ -24,7 +25,6 @@ use tls.session;
 use toml.error.TomlError;
 use toml_lookup: toml.lookup;
 use toml_parse:  toml.parse;
-use toml_tree:   toml.tree;
 use toml_value:  toml.value;
 
 # std 2.0 returns opt for lookups; these keep the nil-on-absence shape the loader is written against
@@ -61,7 +61,8 @@ fun lookup(table: *toml_value.Table, path: str) *toml_value.Value {
 }
 
 pub val MAX_INCLUDE_DEPTH: usize = 16;
-pub val MAX_SOURCE_BYTES:  usize = 65536;
+# a file longer than this is not a configuration someone wrote
+pub val MAX_SOURCE_BYTES: usize = 16777216;
 
 pub def ResolveFun: fun(ptr, str, *u8, usize) i64;
 
@@ -80,10 +81,10 @@ pub rec Capabilities {
     application_secrets: bool;
 }
 
+# the sources being read, from the one named first to the one that is open now
 rec Workspace {
-    depth:  usize;
-    stack:  [MAX_INCLUDE_DEPTH]schema.Text;
-    source: [MAX_SOURCE_BYTES]u8;
+    depth: usize;
+    stack: [MAX_INCLUDE_DEPTH]str;
 }
 
 fun has_include_resolver(resolver: *Resolver) bool {
@@ -232,7 +233,78 @@ fun optional_u64(table: *toml_value.Table, key: str, fallback: u64, allow_zero: 
     ret parsed::u64;
 }
 
+# the name and the fallback of an environment reference, each where it stands in the
+# reference's text
+# ---
+# name:     after `${ENV:`, without an end of its own
+# fallback: the text after `:-`, which stands in for a variable that is unset or empty
+rec Reference {
+    name:     view.View;
+    fallback: opt[view.View];
+}
+
+# read `${ENV:NAME}` or `${ENV:NAME:-default}`, false for any other text
+fun environment_reference(raw: str, output: *Reference) bool {
+    val n: usize = str_len(raw);
+    if (n < 8 || raw[0] != '$' || raw[1] != '{' || raw[2] != 'E' || raw[3] != 'N'
+        || raw[4] != 'V' || raw[5] != ':' || raw[n - 1] != '}') { ret false; }
+    val inner: view.View = view.view(?raw[6], n - 7);
+    var i:     usize     = 0;
+    for (i + 1 < inner.len && !(inner.data[i] == ':' && inner.data[i + 1] == '-')) { i = i + 1; }
+    if (i + 1 >= inner.len) {
+        @output = Reference{name: inner};
+        ret true;
+    }
+    @output = Reference{name: view.view(inner.data, i),
+        fallback: opt[view.View].some{view.view(?inner.data[i + 2], inner.len - i - 2)}};
+    ret true;
+}
+
+# how much of an environment value is read before its length is known
+val PROBE_BYTES: usize = 256;
+
+# the value of an environment variable, in the graph's memory
+fun resolve_environment(graph: *schema.Graph, output: *schema.Text, reference: *Reference,
+    resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str, path: str) bool {
+    if (!has_environment_resolver(resolver)) {
+        diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source, path, "environment reference has no resolver");
+        ret false;
+    }
+    if (reference.name.len == 0) {
+        diagnose(diagnostics, schema.INVALID_VALUE, source, path, "environment reference name is invalid");
+        ret false;
+    }
+    var name: schema.Text;
+    if (!schema.copy_text(graph, ?name, reference.name.data, reference.name.len)) { ret false; }
+
+    # one that doesn't fit is read again at the length it said it has
+    var probe:  [PROBE_BYTES]u8;
+    val length: i64 = resolver.environment(resolver.context, schema.text(?name), ?probe[0], PROBE_BYTES);
+    if (length <= 0) {
+        if (sel reference.fallback.some) {
+            ret schema.copy_text(graph, output, reference.fallback.some.data, reference.fallback.some.len);
+        }
+        if (length < 0) {
+            diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source, path, "environment reference was not found");
+        }
+        ret length == 0;
+    }
+    if (length::usize < PROBE_BYTES) {
+        ret schema.copy_text(graph, output, ?probe[0], length::usize);
+    }
+    val bytes: *u8 = schema.reserve_text(graph, output, length::usize);
+    if (bytes == nil) { ret false; }
+    if (resolver.environment(resolver.context, schema.text(?name), bytes, length::usize + 1) != length) {
+        diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source, path, "environment value changed while it was read");
+        ret false;
+    }
+    ret true;
+}
+
+# take a value into the graph, or what the environment reference in it stands for. where
+# there is no memory for it the graph says so
 fun resolve_text(
+    graph: *schema.Graph,
     output: *schema.Text,
     raw: str,
     resolver: *Resolver,
@@ -242,70 +314,11 @@ fun resolve_text(
 ) bool {
     schema.clear_text(output);
     if (raw == nil) { ret true; }
-    val n: usize = str_len(raw);
-    if (n >= 8 && raw[0] == '$' && raw[1] == '{' && raw[2] == 'E' && raw[3] == 'N' && raw[4] == 'V' && raw[5] == ':' && raw[n - 1] == '}') {
-        if (!has_environment_resolver(resolver)) {
-            diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source, path, "environment reference has no resolver");
-            ret false;
-        }
-        # `${ENV:NAME:-default}` falls back to the text after `:-` when NAME is
-        # unset or empty
-        var name_len: usize = n - 7;
-        var fallback: usize = 0;
-        var marked:   bool  = false;
-        var j:        usize = 0;
-        for (j + 1 < n - 7 && !marked) {
-            if (raw[j + 6] == ':' && raw[j + 7] == '-') {
-                marked   = true;
-                name_len = j;
-                fallback = j + 8;
-            }
-            j = j + 1;
-        }
-        var name: [schema.TEXT_CAP]u8;
-        if (name_len == 0 || name_len >= schema.TEXT_CAP) {
-            diagnose(diagnostics, schema.INVALID_VALUE, source, path, "environment reference name is invalid");
-            ret false;
-        }
-        var i: usize = 0;
-        for (i < name_len) {
-            name[i] = raw[i + 6];
-            i       = i + 1;
-        }
-        name[name_len] = 0;
-        val resolved: i64 = resolver.environment(resolver.context, (?name[0])::str, ?output.data[0], schema.TEXT_CAP);
-        if (marked && resolved <= 0) {
-            val default_len: usize = n - 1 - fallback;
-            if (default_len >= schema.TEXT_CAP) {
-                diagnose(diagnostics, schema.RESOURCE_LIMIT, source, path, "environment reference default exceeds the configured bound");
-                ret false;
-            }
-            var k: usize = 0;
-            for (k < default_len) {
-                output.data[k] = raw[fallback + k];
-                k              = k + 1;
-            }
-            output.data[default_len] = 0;
-            output.len               = default_len;
-            ret true;
-        }
-        if (resolved < 0) {
-            diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source, path, "environment reference was not found");
-            ret false;
-        }
-        if (resolved::usize >= schema.TEXT_CAP) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, path, "resolved environment value exceeds the configured bound");
-            ret false;
-        }
-        output.data[resolved::usize] = 0;
-        output.len                   = resolved::usize;
-        ret true;
+    var reference: Reference;
+    if (environment_reference(raw, ?reference)) {
+        ret resolve_environment(graph, output, ?reference, resolver, diagnostics, source, path);
     }
-    if (!schema.set_text(output, raw)) {
-        diagnose(diagnostics, schema.RESOURCE_LIMIT, source, path, "string exceeds the configured bound");
-        ret false;
-    }
-    ret true;
+    ret schema.copy_text(graph, output, raw, str_len(raw));
 }
 
 fun parse_server(graph: *schema.Graph, table: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
@@ -318,7 +331,7 @@ fun parse_server(graph: *schema.Graph, table: *toml_value.Table, resolver: *Reso
         graph.workers = 0;
     }
     graph.pin_workers = optional_bool(table, "pin_workers", graph.pin_workers, diagnostics, source);
-    resolve_text(?graph.server_name, required_string(table, "name", diagnostics, source), resolver, diagnostics, source, "server.name");
+    resolve_text(graph, ?graph.server_name, required_string(table, "name", diagnostics, source), resolver, diagnostics, source, "server.name");
 
     val limits: *toml_value.Table = optional_table(table, "limits", diagnostics, source);
     if (limits != nil) {
@@ -418,8 +431,7 @@ fun parse_proxy_protocol(listener: *schema.Listener, table: *toml_value.Table, d
     diagnose(diagnostics, schema.INVALID_VALUE, source, "listener.proxy_protocol", "proxy_protocol must be off, optional, or required");
 }
 
-fun parse_trusted_peers(listener: *schema.Listener, item: *toml_value.Value, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
-    listener.trusted_peer_count = 0;
+fun parse_trusted_peers(graph: *schema.Graph, listener: *schema.Listener, item: *toml_value.Value, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
     if (item == nil) { ret; }
     if (item.tag != toml_value.TYPE_ARRAY) {
         diagnose(diagnostics, schema.WRONG_TYPE, source, "listener.trusted_peers", "trusted peers must be a string array");
@@ -428,22 +440,18 @@ fun parse_trusted_peers(listener: *schema.Listener, item: *toml_value.Value, res
     var i: usize = 0;
     for (i < toml_lookup.array_len(?item.data.array)) {
         val entry: *toml_value.Value = array_at(?item.data.array, i);
-        if (listener.trusted_peer_count >= schema.MAX_TRUSTED_PEERS) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "listener.trusted_peers", "trusted peer count exceeds the configured bound");
-        }
-        or (entry == nil || entry.tag != toml_value.TYPE_STRING) {
+        if (entry == nil || entry.tag != toml_value.TYPE_STRING) {
             diagnose(diagnostics, schema.WRONG_TYPE, source, "listener.trusted_peers", "trusted peer entries must be strings");
         }
         or {
-            resolve_text(?listener.trusted_peers[listener.trusted_peer_count], entry.data.string, resolver, diagnostics, source, "listener.trusted_peers");
+            val peer: *schema.Text = schema.add_trusted_peers(graph, listener, 1);
+            if (peer == nil) { ret; }
+            resolve_text(graph, peer, entry.data.string, resolver, diagnostics, source, "listener.trusted_peers");
             # rejected here rather than at the listener, so an unparsable prefix
             # cannot silently narrow the trust set at accept time
             var prefix: trust.Prefix;
-            if (!trust.parse(schema.text(?listener.trusted_peers[listener.trusted_peer_count]), ?prefix)) {
+            if (!trust.parse(schema.text(peer), ?prefix)) {
                 diagnose(diagnostics, schema.INVALID_VALUE, source, "listener.trusted_peers", "trusted peer must be an IP address or CIDR prefix");
-            }
-            or {
-                listener.trusted_peer_count = listener.trusted_peer_count + 1;
             }
         }
         i = i + 1;
@@ -484,21 +492,18 @@ fun parse_listener(graph: *schema.Graph, table: *toml_value.Table, resolver: *Re
     }
     var allowed: [18]str = [18]str{"name", "address", "transport", "protocols", "tls", "budget", "backlog", "accept_depth", "proxy_protocol", "trusted_peers", "receive_buffer_bytes", "send_buffer_bytes", "max_retry_replay", "retry", "quic_keys", "quic_host_id", "advertise", "advertise_port"};
     validate_fields(table, diagnostics, source, ?allowed[0], 18);
-    val listener: *schema.Listener = ?graph.listeners[graph.listener_count];
-    graph.listener_count = graph.listener_count + 1;
-    resolve_text(?listener.name, required_string(table, "name", diagnostics, source), resolver, diagnostics, source, "listener.name");
-    resolve_text(?listener.address, required_string(table, "address", diagnostics, source), resolver, diagnostics, source, "listener.address");
-    schema.clear_text(?listener.tls_policy);
-    schema.clear_text(?listener.budget);
-    schema.clear_text(?listener.quic_keys);
-    resolve_text(?listener.tls_policy, optional_string(table, "tls", diagnostics, source), resolver, diagnostics, source, "listener.tls");
-    resolve_text(?listener.budget, optional_string(table, "budget", diagnostics, source), resolver, diagnostics, source, "listener.budget");
+    val listener: *schema.Listener = schema.add_listeners(graph, 1);
+    if (listener == nil) { ret; }
+    resolve_text(graph, ?listener.name, required_string(table, "name", diagnostics, source), resolver, diagnostics, source, "listener.name");
+    resolve_text(graph, ?listener.address, required_string(table, "address", diagnostics, source), resolver, diagnostics, source, "listener.address");
+    resolve_text(graph, ?listener.tls_policy, optional_string(table, "tls", diagnostics, source), resolver, diagnostics, source, "listener.tls");
+    resolve_text(graph, ?listener.budget, optional_string(table, "budget", diagnostics, source), resolver, diagnostics, source, "listener.budget");
     listener.backlog              = optional_usize(table, "backlog", 256, false, diagnostics, source);
     listener.accept_depth         = optional_usize(table, "accept_depth", 8, false, diagnostics, source);
     listener.receive_buffer_bytes = optional_size(table, "receive_buffer_bytes", diagnostics, source);
     listener.send_buffer_bytes    = optional_size(table, "send_buffer_bytes", diagnostics, source);
     listener.max_retry_replay     = optional_size(table, "max_retry_replay", diagnostics, source);
-    resolve_text(?listener.quic_keys, optional_string(table, "quic_keys", diagnostics, source), resolver, diagnostics, source, "listener.quic_keys");
+    resolve_text(graph, ?listener.quic_keys, optional_string(table, "quic_keys", diagnostics, source), resolver, diagnostics, source, "listener.quic_keys");
     listener.quic_host_id = optional_host_id(table, diagnostics, source);
     val transport: str = optional_string(table, "transport", diagnostics, source);
     listener.transport = schema.TRANSPORT_TCP;
@@ -511,7 +516,7 @@ fun parse_listener(graph: *schema.Graph, table: *toml_value.Table, resolver: *Re
     parse_advertise(listener, table, diagnostics, source);
     parse_protocols(listener, value(table, "protocols"), diagnostics, source);
     parse_proxy_protocol(listener, table, diagnostics, source);
-    parse_trusted_peers(listener, value(table, "trusted_peers"), resolver, diagnostics, source);
+    parse_trusted_peers(graph, listener, value(table, "trusted_peers"), resolver, diagnostics, source);
 }
 
 # only a QUIC listener sizes its socket buffers, so a TCP or local listener that
@@ -547,18 +552,18 @@ fun parse_listener_section(graph: *schema.Graph, item: *toml_value.Value, resolv
     }
 }
 
-fun parse_tls_identity(policy: *schema.TlsPolicy, table: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
+fun parse_tls_identity(graph: *schema.Graph, policy: *schema.TlsPolicy, table: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
     if (policy.identity_count >= schema.MAX_TLS_IDENTITIES) {
         diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "tls.identity", "TLS identity count exceeds the configured bound");
         ret;
     }
     var identity_allowed: [3]str = [3]str{"server_name", "certificate", "key"};
     validate_fields(table, diagnostics, source, ?identity_allowed[0], 3);
-    val identity: *schema.TlsIdentity = ?policy.identities[policy.identity_count];
-    policy.identity_count = policy.identity_count + 1;
-    resolve_text(?identity.server_name, optional_string(table, "server_name", diagnostics, source), resolver, diagnostics, source, "tls.identity.server_name");
-    resolve_text(?identity.certificate, required_string(table, "certificate", diagnostics, source), resolver, diagnostics, source, "tls.identity.certificate");
-    resolve_text(?identity.key, required_string(table, "key", diagnostics, source), resolver, diagnostics, source, "tls.identity.key");
+    val identity: *schema.TlsIdentity = schema.add_identities(graph, policy, 1);
+    if (identity == nil) { ret; }
+    resolve_text(graph, ?identity.server_name, optional_string(table, "server_name", diagnostics, source), resolver, diagnostics, source, "tls.identity.server_name");
+    resolve_text(graph, ?identity.certificate, required_string(table, "certificate", diagnostics, source), resolver, diagnostics, source, "tls.identity.certificate");
+    resolve_text(graph, ?identity.key, required_string(table, "key", diagnostics, source), resolver, diagnostics, source, "tls.identity.key");
 }
 
 fun tls_resumption_seconds(table: *toml_value.Table, key: str, fallback: usize,
@@ -631,8 +636,7 @@ fun parse_tls_resumption(policy: *schema.TlsPolicy, table: *toml_value.Table,
 # a policy names its identities either as one certificate and key pair or as a
 # table array. the single-pair form is the same thing with one entry, so both
 # reach the credential generation through one shape.
-fun parse_tls_identities(policy: *schema.TlsPolicy, table: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
-    policy.identity_count = 0;
+fun parse_tls_identities(graph: *schema.Graph, policy: *schema.TlsPolicy, table: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
     schema.clear_text(?policy.default_name);
     policy.has_default = false;
     val certificate: str               = optional_string(table, "certificate", diagnostics, source);
@@ -641,11 +645,11 @@ fun parse_tls_identities(policy: *schema.TlsPolicy, table: *toml_value.Table, re
         diagnose(diagnostics, schema.CONFLICT, source, "tls.identity", "certificate and identity cannot both be configured");
     }
     if (certificate != nil) {
-        val identity: *schema.TlsIdentity = ?policy.identities[0];
-        policy.identity_count = 1;
-        resolve_text(?identity.server_name, optional_string(table, "server_name", diagnostics, source), resolver, diagnostics, source, "tls.server_name");
-        resolve_text(?identity.certificate, certificate, resolver, diagnostics, source, "tls.certificate");
-        resolve_text(?identity.key, required_string(table, "key", diagnostics, source), resolver, diagnostics, source, "tls.key");
+        val identity: *schema.TlsIdentity = schema.add_identities(graph, policy, 1);
+        if (identity == nil) { ret; }
+        resolve_text(graph, ?identity.server_name, optional_string(table, "server_name", diagnostics, source), resolver, diagnostics, source, "tls.server_name");
+        resolve_text(graph, ?identity.certificate, certificate, resolver, diagnostics, source, "tls.certificate");
+        resolve_text(graph, ?identity.key, required_string(table, "key", diagnostics, source), resolver, diagnostics, source, "tls.key");
     }
     or (identities != nil) {
         if (identities.tag != toml_value.TYPE_ARRAY || toml_lookup.array_len(?identities.data.array) == 0) {
@@ -659,7 +663,7 @@ fun parse_tls_identities(policy: *schema.TlsPolicy, table: *toml_value.Table, re
                     diagnose(diagnostics, schema.WRONG_TYPE, source, "tls.identity", "TLS identity entries must be tables");
                 }
                 or {
-                    parse_tls_identity(policy, ?entry.data.table, resolver, diagnostics, source);
+                    parse_tls_identity(graph, policy, ?entry.data.table, resolver, diagnostics, source);
                 }
                 i = i + 1;
             }
@@ -670,7 +674,7 @@ fun parse_tls_identities(policy: *schema.TlsPolicy, table: *toml_value.Table, re
     }
     val chosen: str = optional_string(table, "default", diagnostics, source);
     if (chosen != nil) {
-        resolve_text(?policy.default_name, chosen, resolver, diagnostics, source, "tls.default");
+        resolve_text(graph, ?policy.default_name, chosen, resolver, diagnostics, source, "tls.default");
         policy.has_default = true;
     }
     or (policy.identity_count == 1 && policy.identities[0].server_name.len == 0) {
@@ -694,16 +698,22 @@ fun parse_tls(graph: *schema.Graph, section: *toml_value.Table, resolver: *Resol
         or {
             var allowed: [8]str = [8]str{"certificate", "key", "identity", "default", "client_auth", "client_trust", "server_name", "resumption"};
             validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 8);
-            val policy: *schema.TlsPolicy = ?graph.tls_policies[graph.tls_policy_count];
-            graph.tls_policy_count = graph.tls_policy_count + 1;
-            resolve_text(?policy.name, name, resolver, diagnostics, source, "tls.name");
+            val policy: *schema.TlsPolicy = schema.add_tls_policies(graph, 1);
+            if (policy == nil) { ret; }
+            resolve_text(graph, ?policy.name, name, resolver, diagnostics, source, "tls.name");
             policy.client_auth = optional_bool(?item.data.table, "client_auth", false, diagnostics, source);
-            resolve_text(?policy.client_trust, optional_string(?item.data.table, "client_trust", diagnostics, source), resolver, diagnostics, source, "tls.client_trust");
+            resolve_text(graph, ?policy.client_trust, optional_string(?item.data.table, "client_trust", diagnostics, source), resolver, diagnostics, source, "tls.client_trust");
             parse_tls_resumption(policy, ?item.data.table, diagnostics, source);
-            parse_tls_identities(policy, ?item.data.table, resolver, diagnostics, source);
+            parse_tls_identities(graph, policy, ?item.data.table, resolver, diagnostics, source);
         }
         i = i + 1;
     }
+}
+
+fun add_host_name(graph: *schema.Graph, host: *schema.Host, raw: str, resolver: *Resolver,
+    diagnostics: *schema.Diagnostics, source: str, path: str) {
+    val name: *schema.Text = schema.add_server_names(graph, host, 1);
+    if (name != nil) { resolve_text(graph, name, raw, resolver, diagnostics, source, path); }
 }
 
 fun parse_hosts(graph: *schema.Graph, section: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
@@ -715,27 +725,21 @@ fun parse_hosts(graph: *schema.Graph, section: *toml_value.Table, resolver: *Res
         if (item == nil || item.tag != toml_value.TYPE_TABLE) {
             diagnose(diagnostics, schema.WRONG_TYPE, source, name, "host must be a table");
         }
-        or (graph.host_count >= schema.MAX_HOSTS) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, name, "host count exceeds the configured bound");
-        }
         or {
             var allowed: [4]str = [4]str{"listener", "server_name", "names", "budget"};
             validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 4);
-            val host: *schema.Host = ?graph.hosts[graph.host_count];
-            graph.host_count = graph.host_count + 1;
-            resolve_text(?host.name, name, resolver, diagnostics, source, "host.name");
-            resolve_text(?host.listener, required_string(?item.data.table, "listener", diagnostics, source), resolver, diagnostics, source, "host.listener");
-            schema.clear_text(?host.budget);
-            resolve_text(?host.budget, optional_string(?item.data.table, "budget", diagnostics, source), resolver, diagnostics, source, "host.budget");
-            host.server_name_count = 0;
+            val host: *schema.Host = schema.add_hosts(graph, 1);
+            if (host == nil) { ret; }
+            resolve_text(graph, ?host.name, name, resolver, diagnostics, source, "host.name");
+            resolve_text(graph, ?host.listener, required_string(?item.data.table, "listener", diagnostics, source), resolver, diagnostics, source, "host.listener");
+            resolve_text(graph, ?host.budget, optional_string(?item.data.table, "budget", diagnostics, source), resolver, diagnostics, source, "host.budget");
             val server_name: str               = optional_string(?item.data.table, "server_name", diagnostics, source);
             val names:       *toml_value.Value = value(?item.data.table, "names");
             if (server_name != nil && names != nil) {
                 diagnose(diagnostics, schema.CONFLICT, source, "host.names", "server_name and names cannot both be configured");
             }
             if (server_name != nil) {
-                resolve_text(?host.server_names[0], server_name, resolver, diagnostics, source, "host.server_name");
-                host.server_name_count = 1;
+                add_host_name(graph, host, server_name, resolver, diagnostics, source, "host.server_name");
             }
             or (names != nil) {
                 if (names.tag != toml_value.TYPE_ARRAY || toml_lookup.array_len(?names.data.array) == 0) {
@@ -745,23 +749,18 @@ fun parse_hosts(graph: *schema.Graph, section: *toml_value.Table, resolver: *Res
                     var j: usize = 0;
                     for (j < toml_lookup.array_len(?names.data.array)) {
                         val host_name: *toml_value.Value = array_at(?names.data.array, j);
-                        if (host.server_name_count >= schema.MAX_HOST_NAMES) {
-                            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "host.names", "host name count exceeds the configured bound");
-                        }
-                        or (host_name == nil || host_name.tag != toml_value.TYPE_STRING) {
+                        if (host_name == nil || host_name.tag != toml_value.TYPE_STRING) {
                             diagnose(diagnostics, schema.WRONG_TYPE, source, "host.names", "host name entries must be strings");
                         }
                         or {
-                            resolve_text(?host.server_names[host.server_name_count], host_name.data.string, resolver, diagnostics, source, "host.names");
-                            host.server_name_count = host.server_name_count + 1;
+                            add_host_name(graph, host, host_name.data.string, resolver, diagnostics, source, "host.names");
                         }
                         j = j + 1;
                     }
                 }
             }
             or {
-                resolve_text(?host.server_names[0], name, resolver, diagnostics, source, "host.name");
-                host.server_name_count = 1;
+                add_host_name(graph, host, name, resolver, diagnostics, source, "host.name");
             }
         }
         i = i + 1;
@@ -769,14 +768,10 @@ fun parse_hosts(graph: *schema.Graph, section: *toml_value.Table, resolver: *Res
 }
 
 fun parse_route(graph: *schema.Graph, table: *toml_value.Table, default_name: str, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
-    if (graph.route_count >= schema.MAX_ROUTES) {
-        diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "route", "route count exceeds the configured bound");
-        ret;
-    }
     var allowed: [8]str = [8]str{"name", "host", "path", "method", "authority", "service", "budget", "priority"};
     validate_fields(table, diagnostics, source, ?allowed[0], 8);
-    val route: *schema.Route = ?graph.routes[graph.route_count];
-    graph.route_count = graph.route_count + 1;
+    val route: *schema.Route = schema.add_routes(graph, 1);
+    if (route == nil) { ret; }
     val method:    str  = optional_string(table, "method", diagnostics, source);
     val connect:   bool = method != nil && str_equals(method, "CONNECT");
     var path:      str  = nil;
@@ -800,12 +795,12 @@ fun parse_route(graph: *schema.Graph, table: *toml_value.Table, default_name: st
     if (name == nil) { name = path; }
     if (name == nil) { name = authority; }
     if (name == nil) { name = default_name; }
-    resolve_text(?route.name, name, resolver, diagnostics, source, "route.name");
-    resolve_text(?route.host, required_string(table, "host", diagnostics, source), resolver, diagnostics, source, "route.host");
-    resolve_text(?route.path, path, resolver, diagnostics, source, "route.path");
-    resolve_text(?route.authority, authority, resolver, diagnostics, source, "route.authority");
-    resolve_text(?route.service, required_string(table, "service", diagnostics, source), resolver, diagnostics, source, "route.service");
-    resolve_text(?route.budget, optional_string(table, "budget", diagnostics, source), resolver, diagnostics, source, "route.budget");
+    resolve_text(graph, ?route.name, name, resolver, diagnostics, source, "route.name");
+    resolve_text(graph, ?route.host, required_string(table, "host", diagnostics, source), resolver, diagnostics, source, "route.host");
+    resolve_text(graph, ?route.path, path, resolver, diagnostics, source, "route.path");
+    resolve_text(graph, ?route.authority, authority, resolver, diagnostics, source, "route.authority");
+    resolve_text(graph, ?route.service, required_string(table, "service", diagnostics, source), resolver, diagnostics, source, "route.service");
+    resolve_text(graph, ?route.budget, optional_string(table, "budget", diagnostics, source), resolver, diagnostics, source, "route.budget");
 }
 
 fun parse_routes(graph: *schema.Graph, root: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
@@ -871,33 +866,29 @@ fun default_status(kind: u8) usize {
 
 # a configured Cache-Control is sent verbatim, so it must be a field value a
 # response can carry
-fun resolve_field_value(output: *schema.Text, raw: str, resolver: *Resolver,
+fun resolve_field_value(graph: *schema.Graph, output: *schema.Text, raw: str, resolver: *Resolver,
     diagnostics: *schema.Diagnostics, source: str, path: str) {
-    if (!resolve_text(output, raw, resolver, diagnostics, source, path) || raw == nil) { ret; }
+    if (!resolve_text(graph, output, raw, resolver, diagnostics, source, path) || raw == nil) { ret; }
     if (output.len == 0 || !field.valid_value(view.view(schema.text(output), output.len))) {
         diagnose(diagnostics, schema.INVALID_VALUE, source, path, "value is not a valid HTTP field value");
         schema.clear_text(output);
     }
 }
 
-fun parse_cache_rule(service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
+fun parse_cache_rule(graph: *schema.Graph, service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
     diagnostics: *schema.Diagnostics, source: str) {
-    if (service.cache_rule_count >= schema.MAX_CACHE_RULES) {
-        diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "service.cache_control_rules", "Cache-Control rule count exceeds the configured bound");
-        ret;
-    }
     var allowed: [2]str = [2]str{"path", "value"};
     validate_fields(table, diagnostics, source, ?allowed[0], 2);
-    val rule: *schema.CacheRule = ?service.cache_rules[service.cache_rule_count];
-    service.cache_rule_count = service.cache_rule_count + 1;
-    resolve_text(?rule.path, required_string(table, "path", diagnostics, source), resolver, diagnostics, source, "service.cache_control_rules.path");
+    val rule: *schema.CacheRule = schema.add_cache_rules(graph, service, 1);
+    if (rule == nil) { ret; }
+    resolve_text(graph, ?rule.path, required_string(table, "path", diagnostics, source), resolver, diagnostics, source, "service.cache_control_rules.path");
     if (rule.path.len == 0 || rule.path.data[0] != '/') {
         diagnose(diagnostics, schema.INVALID_VALUE, source, "service.cache_control_rules.path", "a Cache-Control rule path must begin with /");
     }
-    resolve_field_value(?rule.value, required_string(table, "value", diagnostics, source), resolver, diagnostics, source, "service.cache_control_rules.value");
+    resolve_field_value(graph, ?rule.value, required_string(table, "value", diagnostics, source), resolver, diagnostics, source, "service.cache_control_rules.value");
 }
 
-fun parse_cache_control(service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
+fun parse_cache_control(graph: *schema.Graph, service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
     diagnostics: *schema.Diagnostics, source: str) {
     val rules: *toml_value.Value = value(table, "cache_control_rules");
     if (service.kind != schema.SERVICE_STATIC
@@ -906,7 +897,7 @@ fun parse_cache_control(service: *schema.Service, table: *toml_value.Table, reso
             "a Cache-Control policy applies only to a static service");
         ret;
     }
-    resolve_field_value(?service.cache_control, optional_string(table, "cache_control", diagnostics, source), resolver, diagnostics, source, "service.cache_control");
+    resolve_field_value(graph, ?service.cache_control, optional_string(table, "cache_control", diagnostics, source), resolver, diagnostics, source, "service.cache_control");
     if (rules == nil) { ret; }
     if (rules.tag != toml_value.TYPE_ARRAY) {
         diagnose(diagnostics, schema.WRONG_TYPE, source, "service.cache_control_rules", "Cache-Control rules must be a table array");
@@ -919,13 +910,13 @@ fun parse_cache_control(service: *schema.Service, table: *toml_value.Table, reso
             diagnose(diagnostics, schema.WRONG_TYPE, source, "service.cache_control_rules", "Cache-Control rule entries must be tables");
         }
         or {
-            parse_cache_rule(service, ?entry.data.table, resolver, diagnostics, source);
+            parse_cache_rule(graph, service, ?entry.data.table, resolver, diagnostics, source);
         }
         i = i + 1;
     }
 }
 
-fun parse_not_found(service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
+fun parse_not_found(graph: *schema.Graph, service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
     diagnostics: *schema.Diagnostics, source: str) {
     val raw: str = optional_string(table, "not_found", diagnostics, source);
     if (raw == nil) { ret; }
@@ -934,7 +925,7 @@ fun parse_not_found(service: *schema.Service, table: *toml_value.Table, resolver
             "a 404 page applies only to a static service");
         ret;
     }
-    if (!resolve_text(?service.not_found, raw, resolver, diagnostics, source, "service.not_found")) { ret; }
+    if (!resolve_text(graph, ?service.not_found, raw, resolver, diagnostics, source, "service.not_found")) { ret; }
     if (service.not_found.len < 2 || service.not_found.data[0] != '/') {
         diagnose(diagnostics, schema.INVALID_VALUE, source, "service.not_found",
             "a 404 page is a file path that begins with /");
@@ -944,6 +935,15 @@ fun parse_not_found(service: *schema.Service, table: *toml_value.Table, resolver
 fun lower_ascii(c: u8) u8 {
     if (c >= 'A' && c <= 'Z') { ret c + 32; }
     ret c;
+}
+
+# fold a value the graph holds its own copy of
+fun lower_text(text: *schema.Text) {
+    var i: usize = 0;
+    for (i < text.len) {
+        text.data[i] = lower_ascii(text.data[i]);
+        i            = i + 1;
+    }
 }
 
 # an extension is a single run of name bytes with no dot and no separator
@@ -960,7 +960,7 @@ fun valid_extension(extension: str) bool {
     ret true;
 }
 
-fun parse_media_types(service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
+fun parse_media_types(graph: *schema.Graph, service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
     diagnostics: *schema.Diagnostics, source: str) {
     val types: *toml_value.Table = optional_table(table, "media_types", diagnostics, source);
     if (types == nil) { ret; }
@@ -973,10 +973,6 @@ fun parse_media_types(service: *schema.Service, table: *toml_value.Table, resolv
     for (i < toml_lookup.table_len(types)) {
         val extension: str               = key_at(types, i);
         val item:      *toml_value.Value = value_at(types, i);
-        if (service.media_type_count >= schema.MAX_MEDIA_TYPES) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "service.media_types", "media type count exceeds the configured bound");
-            ret;
-        }
         if (!valid_extension(extension)) {
             diagnose(diagnostics, schema.INVALID_VALUE, source, "service.media_types", "a media type is keyed by an extension without its dot");
         }
@@ -984,18 +980,9 @@ fun parse_media_types(service: *schema.Service, table: *toml_value.Table, resolv
             diagnose(diagnostics, schema.WRONG_TYPE, source, "service.media_types", "a media type must be a string");
         }
         or {
-            val entry: *schema.MediaType = ?service.media_types[service.media_type_count];
-            service.media_type_count = service.media_type_count + 1;
-            if (schema.set_text(?entry.extension, extension)) {
-                var j: usize = 0;
-                for (j < entry.extension.len) {
-                    entry.extension.data[j] = lower_ascii(entry.extension.data[j]);
-                    j                       = j + 1;
-                }
-            }
-            or {
-                diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "service.media_types", "string exceeds the configured bound");
-            }
+            val entry: *schema.MediaType = schema.add_media_types(graph, service, 1);
+            if (entry == nil || !schema.copy_text(graph, ?entry.extension, extension, str_len(extension))) { ret; }
+            lower_text(?entry.extension);
             var prior: usize = 0;
             for (prior + 1 < service.media_type_count) {
                 if (schema.text_equals(?service.media_types[prior].extension, schema.text(?entry.extension))) {
@@ -1003,7 +990,7 @@ fun parse_media_types(service: *schema.Service, table: *toml_value.Table, resolv
                 }
                 prior = prior + 1;
             }
-            resolve_field_value(?entry.value, item.data.string, resolver, diagnostics, source, "service.media_types");
+            resolve_field_value(graph, ?entry.value, item.data.string, resolver, diagnostics, source, "service.media_types");
         }
         i = i + 1;
     }
@@ -1024,7 +1011,7 @@ fun valid_media_type(value: view.View) bool {
         && field.valid_name(view.view(?value.data[slash + 1], value.len - slash - 1));
 }
 
-fun parse_compression(service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
+fun parse_compression(graph: *schema.Graph, service: *schema.Service, table: *toml_value.Table, resolver: *Resolver,
     diagnostics: *schema.Diagnostics, source: str) {
     service.compress           = optional_bool(table, "compress", false, diagnostics, source);
     service.compress_min_bytes = optional_usize(table, "compress_min_bytes",
@@ -1039,23 +1026,15 @@ fun parse_compression(service: *schema.Service, table: *toml_value.Table, resolv
     var i: usize = 0;
     for (i < toml_lookup.array_len(?types.data.array)) {
         val item: *toml_value.Value = array_at(?types.data.array, i);
-        if (service.compress_type_count >= schema.MAX_COMPRESS_TYPES) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "service.compress_types", "compressed type count exceeds the configured bound");
-            ret;
-        }
         if (item == nil || item.tag != toml_value.TYPE_STRING) {
             diagnose(diagnostics, schema.WRONG_TYPE, source, "service.compress_types", "a compressed type must be a string");
         }
         or {
-            val entry: *schema.Text = ?service.compress_types[service.compress_type_count];
-            service.compress_type_count = service.compress_type_count + 1;
-            resolve_text(entry, item.data.string, resolver, diagnostics, source, "service.compress_types");
-            var j: usize = 0;
-            for (j < entry.len) {
-                entry.data[j] = lower_ascii(entry.data[j]);
-                j             = j + 1;
-            }
-            if (!valid_media_type(view.view(?entry.data[0], entry.len))) {
+            val entry: *schema.Text = schema.add_compress_types(graph, service, 1);
+            if (entry == nil) { ret; }
+            resolve_text(graph, entry, item.data.string, resolver, diagnostics, source, "service.compress_types");
+            lower_text(entry);
+            if (!valid_media_type(view.view(entry.data, entry.len))) {
                 diagnose(diagnostics, schema.INVALID_VALUE, source, "service.compress_types", "a compressed type is a media type without parameters, such as text/html");
             }
         }
@@ -1072,15 +1051,12 @@ fun parse_services(graph: *schema.Graph, section: *toml_value.Table, resolver: *
         if (item == nil || item.tag != toml_value.TYPE_TABLE) {
             diagnose(diagnostics, schema.WRONG_TYPE, source, name, "service must be a table");
         }
-        or (graph.service_count >= schema.MAX_SERVICES) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, name, "service count exceeds the configured bound");
-        }
         or {
             var allowed: [22]str = [22]str{"kind", "target", "root", "application", "upstream", "body", "budget", "status", "content_type", "index", "precompressed", "cache", "memory_bytes", "upstream_idle_ms", "upstream_lifetime_ms", "cache_control", "cache_control_rules", "not_found", "media_types", "compress", "compress_types", "compress_min_bytes"};
             validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 22);
-            val service: *schema.Service = ?graph.services[graph.service_count];
-            graph.service_count = graph.service_count + 1;
-            resolve_text(?service.name, name, resolver, diagnostics, source, "service.name");
+            val service: *schema.Service = schema.add_services(graph, 1);
+            if (service == nil) { ret; }
+            resolve_text(graph, ?service.name, name, resolver, diagnostics, source, "service.name");
             val kind: str = required_string(?item.data.table, "kind", diagnostics, source);
             service.kind = service_kind(kind);
             if (service.kind == 0) { diagnose(diagnostics, schema.INVALID_VALUE, source, "service.kind", "unknown service kind"); }
@@ -1089,15 +1065,14 @@ fun parse_services(graph: *schema.Graph, section: *toml_value.Table, resolver: *
             if (target == nil) { target = optional_string(?item.data.table, "application", diagnostics, source); }
             if (target == nil) { target = optional_string(?item.data.table, "upstream", diagnostics, source); }
             if (target == nil) { target = optional_string(?item.data.table, "body", diagnostics, source); }
-            resolve_text(?service.target, target, resolver, diagnostics, source, "service.target");
-            resolve_text(?service.budget, optional_string(?item.data.table, "budget", diagnostics, source), resolver, diagnostics, source, "service.budget");
+            resolve_text(graph, ?service.target, target, resolver, diagnostics, source, "service.target");
+            resolve_text(graph, ?service.budget, optional_string(?item.data.table, "budget", diagnostics, source), resolver, diagnostics, source, "service.budget");
             service.status = optional_usize(?item.data.table, "status", default_status(service.kind), false, diagnostics, source)::u16;
-            resolve_text(?service.content_type, optional_string(?item.data.table, "content_type", diagnostics, source), resolver, diagnostics, source, "service.content_type");
-            resolve_text(?service.index, optional_string(?item.data.table, "index", diagnostics, source), resolver, diagnostics, source, "service.index");
-            service.precompressed = optional_bool(?item.data.table, "precompressed", false, diagnostics, source);
-            service.cache         = optional_bool(?item.data.table, "cache", false, diagnostics, source);
-            service.memory_bytes  = optional_usize(?item.data.table, "memory_bytes", 0, false, diagnostics, source);
-            schema.reset_service(service);
+            resolve_text(graph, ?service.content_type, optional_string(?item.data.table, "content_type", diagnostics, source), resolver, diagnostics, source, "service.content_type");
+            resolve_text(graph, ?service.index, optional_string(?item.data.table, "index", diagnostics, source), resolver, diagnostics, source, "service.index");
+            service.precompressed    = optional_bool(?item.data.table, "precompressed", false, diagnostics, source);
+            service.cache            = optional_bool(?item.data.table, "cache", false, diagnostics, source);
+            service.memory_bytes     = optional_usize(?item.data.table, "memory_bytes", 0, false, diagnostics, source);
             service.upstream_idle_ms = optional_u64(?item.data.table, "upstream_idle_ms",
                 schema.DEFAULT_UPSTREAM_IDLE_MS, false, diagnostics, source);
             val lifetime: opt[usize] = optional_size(?item.data.table, "upstream_lifetime_ms", diagnostics, source);
@@ -1110,10 +1085,10 @@ fun parse_services(graph: *schema.Graph, section: *toml_value.Table, resolver: *
                 diagnose(diagnostics, schema.INVALID_VALUE, source, "service.upstream_lifetime_ms",
                     "an upstream timeout applies only to a proxy service");
             }
-            parse_cache_control(service, ?item.data.table, resolver, diagnostics, source);
-            parse_not_found(service, ?item.data.table, resolver, diagnostics, source);
-            parse_media_types(service, ?item.data.table, resolver, diagnostics, source);
-            parse_compression(service, ?item.data.table, resolver, diagnostics, source);
+            parse_cache_control(graph, service, ?item.data.table, resolver, diagnostics, source);
+            parse_not_found(graph, service, ?item.data.table, resolver, diagnostics, source);
+            parse_media_types(graph, service, ?item.data.table, resolver, diagnostics, source);
+            parse_compression(graph, service, ?item.data.table, resolver, diagnostics, source);
         }
         i = i + 1;
     }
@@ -1134,9 +1109,9 @@ fun parse_budgets(graph: *schema.Graph, section: *toml_value.Table, resolver: *R
         or {
             var allowed: [4]str = [4]str{"concurrency", "queue", "timeout_ms", "memory_bytes"};
             validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 4);
-            val budget: *schema.Budget = ?graph.budgets[graph.budget_count];
-            graph.budget_count = graph.budget_count + 1;
-            resolve_text(?budget.name, name, resolver, diagnostics, source, "budget.name");
+            val budget: *schema.Budget = schema.add_budgets(graph, 1);
+            if (budget == nil) { ret; }
+            resolve_text(graph, ?budget.name, name, resolver, diagnostics, source, "budget.name");
             budget.concurrency  = optional_usize(?item.data.table, "concurrency", 1, false, diagnostics, source);
             budget.queue        = optional_usize(?item.data.table, "queue", 0, true, diagnostics, source);
             budget.timeout_ms   = optional_u64(?item.data.table, "timeout_ms", graph.timeouts.request_ms, false, diagnostics, source);
@@ -1155,17 +1130,14 @@ fun parse_secrets(graph: *schema.Graph, section: *toml_value.Table, resolver: *R
         if (item == nil || item.tag != toml_value.TYPE_TABLE) {
             diagnose(diagnostics, schema.WRONG_TYPE, source, name, "secret must be a table");
         }
-        or (graph.secret_count >= schema.MAX_SECRETS) {
-            diagnose(diagnostics, schema.RESOURCE_LIMIT, source, name, "secret count exceeds the configured bound");
-        }
         or {
             var allowed: [3]str = [3]str{"provider", "key", "optional"};
             validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 3);
-            val secret: *schema.Secret = ?graph.secrets[graph.secret_count];
-            graph.secret_count = graph.secret_count + 1;
-            resolve_text(?secret.name, name, resolver, diagnostics, source, "secret.name");
-            resolve_text(?secret.provider, required_string(?item.data.table, "provider", diagnostics, source), resolver, diagnostics, source, "secret.provider");
-            resolve_text(?secret.key, required_string(?item.data.table, "key", diagnostics, source), resolver, diagnostics, source, "secret.key");
+            val secret: *schema.Secret = schema.add_secrets(graph, 1);
+            if (secret == nil) { ret; }
+            resolve_text(graph, ?secret.name, name, resolver, diagnostics, source, "secret.name");
+            resolve_text(graph, ?secret.provider, required_string(?item.data.table, "provider", diagnostics, source), resolver, diagnostics, source, "secret.provider");
+            resolve_text(graph, ?secret.key, required_string(?item.data.table, "key", diagnostics, source), resolver, diagnostics, source, "secret.key");
             secret.optional = optional_bool(?item.data.table, "optional", false, diagnostics, source);
         }
         i = i + 1;
@@ -1198,7 +1170,7 @@ fun grant_name_valid(name: str) bool {
     ret true;
 }
 
-fun parse_grants(application: *schema.Application, section: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
+fun parse_grants(graph: *schema.Graph, application: *schema.Application, section: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
     if (section == nil) { ret; }
     var i: usize = 0;
     for (i < toml_lookup.table_len(section)) {
@@ -1214,10 +1186,10 @@ fun parse_grants(application: *schema.Application, section: *toml_value.Table, r
             diagnose(diagnostics, schema.RESOURCE_LIMIT, source, name, "application secret count exceeds the configured bound");
         }
         or {
-            val grant: *schema.Grant = ?application.grants[application.grant_count];
-            application.grant_count = application.grant_count + 1;
-            resolve_text(?grant.name, name, resolver, diagnostics, source, "application.secrets");
-            resolve_text(?grant.secret, item.data.string, resolver, diagnostics, source, "application.secrets");
+            val grant: *schema.Grant = schema.add_grants(graph, application, 1);
+            if (grant == nil) { ret; }
+            resolve_text(graph, ?grant.name, name, resolver, diagnostics, source, "application.secrets");
+            resolve_text(graph, ?grant.secret, item.data.string, resolver, diagnostics, source, "application.secrets");
         }
         i = i + 1;
     }
@@ -1249,38 +1221,16 @@ fun secret_reference(raw: str) view.View {
     ret view.view(?raw[9], n - 10);
 }
 
-# appends one setting, or says which bound it broke
-fun add_setting(graph: *schema.Graph, key: *u8, key_len: usize, kind: schema.SettingKind,
-    value: *u8, value_len: usize, integer: i64, float: f64,
-    diagnostics: *schema.Diagnostics, source: str) bool {
-    val settings: *schema.Settings = ?graph.settings;
-    if (settings.count >= schema.MAX_SETTINGS
-        || key_len + value_len > schema.MAX_SETTING_BYTES - settings.used) {
-        diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "application.settings", "application settings exceed the configured bound");
-        ret false;
-    }
-    val item: *schema.Setting = ?settings.items[settings.count];
+# appends one setting, or says that there is no memory for it
+fun add_setting(graph: *schema.Graph, application: *schema.Application, key: *u8, key_len: usize,
+    kind: schema.SettingKind, value: *u8, value_len: usize, integer: i64, float: f64) bool {
+    val item: *schema.Setting = schema.add_settings(graph, application, 1);
+    if (item == nil) { ret false; }
     item.kind    = kind;
-    item.key_at  = settings.used;
-    item.key_len = key_len;
-    var i: usize = 0;
-    for (i < key_len) {
-        settings.bytes[settings.used + i] = key[i];
-        i                                 = i + 1;
-    }
-    settings.used  = settings.used + key_len;
-    item.value_at  = settings.used;
-    item.value_len = value_len;
-    i              = 0;
-    for (i < value_len) {
-        settings.bytes[settings.used + i] = value[i];
-        i                                 = i + 1;
-    }
-    settings.used  = settings.used + value_len;
-    item.integer   = integer;
-    item.float     = float;
-    settings.count = settings.count + 1;
-    ret true;
+    item.integer = integer;
+    item.float   = float;
+    ret schema.copy_text(graph, ?item.key, key, key_len)
+        && schema.copy_text(graph, ?item.value, value, value_len);
 }
 
 # the decimal text of `value` into `output`, which holds 20 bytes
@@ -1337,46 +1287,44 @@ fun extend_key(key: *u8, key_len: usize, segment: *u8, segment_len: usize,
 
 # flattens one value of a settings section under its dotted key. hedge reads
 # only its shape, never what it means
-fun flatten_setting(graph: *schema.Graph, key: *u8, key_len: usize, item: *toml_value.Value,
-    diagnostics: *schema.Diagnostics, source: str) bool {
+fun flatten_setting(graph: *schema.Graph, application: *schema.Application, key: *u8,
+    key_len: usize, item: *toml_value.Value, diagnostics: *schema.Diagnostics, source: str) bool {
     var text: [20]u8;
     if (item.tag == toml_value.TYPE_STRING) {
         val reference: view.View = secret_reference(item.data.string);
         if (reference.len != 0) {
-            ret add_setting(graph, key, key_len, schema.SETTING_SECRET, reference.data,
-                reference.len, 0, 0.0, diagnostics, source);
+            ret add_setting(graph, application, key, key_len, schema.SETTING_SECRET, reference.data,
+                reference.len, 0, 0.0);
         }
-        ret add_setting(graph, key, key_len, schema.SETTING_STRING, item.data.string,
-            str_len(item.data.string), 0, 0.0, diagnostics, source);
+        ret add_setting(graph, application, key, key_len, schema.SETTING_STRING, item.data.string,
+            str_len(item.data.string), 0, 0.0);
     }
     if (item.tag == toml_value.TYPE_INTEGER) {
-        ret add_setting(graph, key, key_len, schema.SETTING_INTEGER, ?text[0],
-            decimal(item.data.integer, ?text[0]), item.data.integer, 0.0, diagnostics, source);
+        ret add_setting(graph, application, key, key_len, schema.SETTING_INTEGER, ?text[0],
+            decimal(item.data.integer, ?text[0]), item.data.integer, 0.0);
     }
     if (item.tag == toml_value.TYPE_BOOL) {
         if (item.data.boolean) {
-            ret add_setting(graph, key, key_len, schema.SETTING_BOOLEAN, "true", 4, 1, 0.0,
-                diagnostics, source);
+            ret add_setting(graph, application, key, key_len, schema.SETTING_BOOLEAN, "true", 4, 1, 0.0);
         }
-        ret add_setting(graph, key, key_len, schema.SETTING_BOOLEAN, "false", 5, 0, 0.0,
-            diagnostics, source);
+        ret add_setting(graph, application, key, key_len, schema.SETTING_BOOLEAN, "false", 5, 0, 0.0);
     }
     if (item.tag == toml_value.TYPE_FLOAT) {
         var float:  FloatText     = FloatText{len: 0};
         var output: writer.Writer = writer.Writer{ctx: (?float)::ptr, fn_write: float_text_write};
         format.write_f64(?output, item.data.float);
-        ret add_setting(graph, key, key_len, schema.SETTING_FLOAT, ?float.data[0], float.len, 0,
-            item.data.float, diagnostics, source);
+        ret add_setting(graph, application, key, key_len, schema.SETTING_FLOAT, ?float.data[0], float.len, 0,
+            item.data.float);
     }
     if (item.tag == toml_value.TYPE_ARRAY) {
         val count: usize = toml_lookup.array_len(?item.data.array);
-        if (!add_setting(graph, key, key_len, schema.SETTING_ARRAY, ?text[0],
-            decimal(count::i64, ?text[0]), count::i64, 0.0, diagnostics, source)) { ret false; }
+        if (!add_setting(graph, application, key, key_len, schema.SETTING_ARRAY, ?text[0],
+            decimal(count::i64, ?text[0]), count::i64, 0.0)) { ret false; }
         var i: usize = 0;
         for (i < count) {
             val length: usize = extend_key(key, key_len, ?text[0], decimal(i::i64, ?text[0]),
                 diagnostics, source);
-            if (length == 0 || !flatten_setting(graph, key, length, array_at(?item.data.array, i),
+            if (length == 0 || !flatten_setting(graph, application, key, length, array_at(?item.data.array, i),
                 diagnostics, source)) { ret false; }
             i = i + 1;
         }
@@ -1384,13 +1332,13 @@ fun flatten_setting(graph: *schema.Graph, key: *u8, key_len: usize, item: *toml_
     }
     if (item.tag == toml_value.TYPE_TABLE) {
         val count: usize = toml_lookup.table_len(?item.data.table);
-        if (key_len != 0 && !add_setting(graph, key, key_len, schema.SETTING_TABLE, ?text[0],
-            decimal(count::i64, ?text[0]), count::i64, 0.0, diagnostics, source)) { ret false; }
+        if (key_len != 0 && !add_setting(graph, application, key, key_len, schema.SETTING_TABLE, ?text[0],
+            decimal(count::i64, ?text[0]), count::i64, 0.0)) { ret false; }
         var i: usize = 0;
         for (i < count) {
             val name:   str   = key_at(?item.data.table, i);
             val length: usize = extend_key(key, key_len, name, str_len(name), diagnostics, source);
-            if (length == 0 || !flatten_setting(graph, key, length, value_at(?item.data.table, i),
+            if (length == 0 || !flatten_setting(graph, application, key, length, value_at(?item.data.table, i),
                 diagnostics, source)) { ret false; }
             i = i + 1;
         }
@@ -1415,13 +1363,10 @@ fun parse_applications(graph: *schema.Graph, section: *toml_value.Table, resolve
         or {
             var allowed: [2]str = [2]str{"secrets", "settings"};
             validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 2);
-            val application: *schema.Application = ?graph.applications[graph.application_count];
-            graph.application_count   = graph.application_count + 1;
-            application.grant_count   = 0;
-            application.setting_first = graph.settings.count;
-            application.setting_count = 0;
-            resolve_text(?application.name, name, resolver, diagnostics, source, "application.name");
-            parse_grants(application, optional_table(?item.data.table, "secrets", diagnostics, source), resolver, diagnostics, source);
+            val application: *schema.Application = schema.add_applications(graph, 1);
+            if (application == nil) { ret; }
+            resolve_text(graph, ?application.name, name, resolver, diagnostics, source, "application.name");
+            parse_grants(graph, application, optional_table(?item.data.table, "secrets", diagnostics, source), resolver, diagnostics, source);
             val settings: *toml_value.Value = value(?item.data.table, "settings");
             if (settings != nil) {
                 if (settings.tag != toml_value.TYPE_TABLE) {
@@ -1429,10 +1374,9 @@ fun parse_applications(graph: *schema.Graph, section: *toml_value.Table, resolve
                 }
                 or {
                     var key: [schema.MAX_SETTING_KEY_BYTES]u8;
-                    flatten_setting(graph, ?key[0], 0, settings, diagnostics, source);
+                    flatten_setting(graph, application, ?key[0], 0, settings, diagnostics, source);
                 }
             }
-            application.setting_count = graph.settings.count - application.setting_first;
         }
         i = i + 1;
     }
@@ -1474,7 +1418,7 @@ fun parse_cache(graph: *schema.Graph, section: *toml_value.Table, resolver: *Res
     graph.cache.enabled      = optional_bool(section, "enabled", false, diagnostics, source);
     graph.cache.memory_bytes = optional_usize(section, "memory_bytes", graph.cache.memory_bytes, false, diagnostics, source);
     graph.cache.disk_bytes   = optional_usize(section, "disk_bytes", graph.cache.disk_bytes, true, diagnostics, source);
-    resolve_text(?graph.cache.disk_root, optional_string(section, "disk_root", diagnostics, source), resolver, diagnostics, source, "cache.disk_root");
+    resolve_text(graph, ?graph.cache.disk_root, optional_string(section, "disk_root", diagnostics, source), resolver, diagnostics, source, "cache.disk_root");
     graph.cache.max_entry_bytes   = optional_usize(section, "max_entry_bytes", graph.cache.max_entry_bytes, false, diagnostics, source);
     graph.cache.entries           = optional_usize(section, "entries", graph.cache.entries, false, diagnostics, source);
     graph.cache.heuristic_percent = optional_u64(section, "heuristic_percent", graph.cache.heuristic_percent, true, diagnostics, source);
@@ -1489,8 +1433,7 @@ fun parse_challenge(value: str, diagnostics: *schema.Diagnostics, source: str) u
     ret 0;
 }
 
-fun parse_acme_names(certificate: *schema.AcmeCertificate, names: *toml_value.Value, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
-    certificate.name_count = 0;
+fun parse_acme_names(graph: *schema.Graph, certificate: *schema.AcmeCertificate, names: *toml_value.Value, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
     if (names == nil) {
         diagnose(diagnostics, schema.MISSING_FIELD, source, "acme.names", "acme requires at least one name");
         ret;
@@ -1509,8 +1452,9 @@ fun parse_acme_names(certificate: *schema.AcmeCertificate, names: *toml_value.Va
             diagnose(diagnostics, schema.WRONG_TYPE, source, "acme.names", "acme name entries must be strings");
         }
         or {
-            resolve_text(?certificate.names[certificate.name_count], entry.data.string, resolver, diagnostics, source, "acme.names");
-            certificate.name_count = certificate.name_count + 1;
+            val name: *schema.Text = schema.add_certificate_names(graph, certificate, 1);
+            if (name == nil) { ret; }
+            resolve_text(graph, name, entry.data.string, resolver, diagnostics, source, "acme.names");
         }
         i = i + 1;
     }
@@ -1522,10 +1466,7 @@ fun next_acme_certificate(graph: *schema.Graph, diagnostics: *schema.Diagnostics
         diagnose(diagnostics, schema.RESOURCE_LIMIT, source, "acme.certificate", "acme certificate count exceeds the configured bound");
         ret nil;
     }
-    val certificate: *schema.AcmeCertificate = ?graph.acme.certificates[graph.acme.certificate_count];
-    schema.clear_acme_certificate(certificate);
-    graph.acme.certificate_count = graph.acme.certificate_count + 1;
-    ret certificate;
+    ret schema.add_certificates(graph, 1);
 }
 
 fun parse_acme_certificates(graph: *schema.Graph, section: *toml_value.Table, resolver: *Resolver, diagnostics: *schema.Diagnostics, source: str) {
@@ -1542,10 +1483,10 @@ fun parse_acme_certificates(graph: *schema.Graph, section: *toml_value.Table, re
             if (certificate != nil) {
                 var allowed: [3]str = [3]str{"names", "challenge", "listener"};
                 validate_fields(?item.data.table, diagnostics, source, ?allowed[0], 3);
-                resolve_text(?certificate.id, id, resolver, diagnostics, source, "acme.certificate");
-                resolve_text(?certificate.listener, optional_string(?item.data.table, "listener", diagnostics, source), resolver, diagnostics, source, "acme.listener");
+                resolve_text(graph, ?certificate.id, id, resolver, diagnostics, source, "acme.certificate");
+                resolve_text(graph, ?certificate.listener, optional_string(?item.data.table, "listener", diagnostics, source), resolver, diagnostics, source, "acme.listener");
                 certificate.challenge = parse_challenge(optional_string(?item.data.table, "challenge", diagnostics, source), diagnostics, source);
-                parse_acme_names(certificate, value(?item.data.table, "names"), resolver, diagnostics, source);
+                parse_acme_names(graph, certificate, value(?item.data.table, "names"), resolver, diagnostics, source);
             }
         }
         i = i + 1;
@@ -1569,14 +1510,13 @@ fun parse_acme(graph: *schema.Graph, section: *toml_value.Table, resolver: *Reso
         i = i + 1;
     }
     graph.acme.enabled = optional_bool(section, "enabled", true, diagnostics, source);
-    resolve_text(?graph.acme.directory, optional_string(section, "directory", diagnostics, source), resolver, diagnostics, source, "acme.directory");
-    resolve_text(?graph.acme.contact, optional_string(section, "contact", diagnostics, source), resolver, diagnostics, source, "acme.contact");
-    resolve_text(?graph.acme.storage, optional_string(section, "storage", diagnostics, source), resolver, diagnostics, source, "acme.storage");
-    resolve_text(?graph.acme.origin, optional_string(section, "origin", diagnostics, source), resolver, diagnostics, source, "acme.origin");
-    resolve_text(?graph.acme.trust, optional_string(section, "trust", diagnostics, source), resolver, diagnostics, source, "acme.trust");
+    resolve_text(graph, ?graph.acme.directory, optional_string(section, "directory", diagnostics, source), resolver, diagnostics, source, "acme.directory");
+    resolve_text(graph, ?graph.acme.contact, optional_string(section, "contact", diagnostics, source), resolver, diagnostics, source, "acme.contact");
+    resolve_text(graph, ?graph.acme.storage, optional_string(section, "storage", diagnostics, source), resolver, diagnostics, source, "acme.storage");
+    resolve_text(graph, ?graph.acme.origin, optional_string(section, "origin", diagnostics, source), resolver, diagnostics, source, "acme.origin");
+    resolve_text(graph, ?graph.acme.trust, optional_string(section, "trust", diagnostics, source), resolver, diagnostics, source, "acme.trust");
     graph.acme.terms_agreed         = optional_bool(section, "terms_agreed", false, diagnostics, source);
     graph.acme.renew_before_seconds = optional_u64(section, "renew_before", graph.acme.renew_before_seconds, false, diagnostics, source);
-    graph.acme.certificate_count    = 0;
     parse_acme_certificates(graph, optional_table(section, "certificate", diagnostics, source), resolver, diagnostics, source);
 }
 
@@ -1585,8 +1525,8 @@ fun parse_admin(graph: *schema.Graph, section: *toml_value.Table, resolver: *Res
     var allowed: [4]str = [4]str{"enabled", "listener", "auth_secret", "max_response_bytes"};
     validate_fields(section, diagnostics, source, ?allowed[0], 4);
     graph.admin.enabled = optional_bool(section, "enabled", true, diagnostics, source);
-    resolve_text(?graph.admin.listener, optional_string(section, "listener", diagnostics, source), resolver, diagnostics, source, "admin.listener");
-    resolve_text(?graph.admin.auth_secret, optional_string(section, "auth_secret", diagnostics, source), resolver, diagnostics, source, "admin.auth_secret");
+    resolve_text(graph, ?graph.admin.listener, optional_string(section, "listener", diagnostics, source), resolver, diagnostics, source, "admin.listener");
+    resolve_text(graph, ?graph.admin.auth_secret, optional_string(section, "auth_secret", diagnostics, source), resolver, diagnostics, source, "admin.auth_secret");
     graph.admin.max_response_bytes = optional_usize(section, "max_response_bytes", graph.admin.max_response_bytes, false, diagnostics, source);
 }
 
@@ -1619,10 +1559,38 @@ fun parse_table(graph: *schema.Graph, table: *toml_value.Table, resolver: *Resol
 fun stack_contains(workspace: *Workspace, name: str) bool {
     var i: usize = 0;
     for (i < workspace.depth) {
-        if (schema.text_equals(?workspace.stack[i], name)) { ret true; }
+        if (str_equals(workspace.stack[i], name)) { ret true; }
         i = i + 1;
     }
     ret false;
+}
+
+# the text of an included source, or nil with the reason diagnosed
+# ---
+# a:    where the text is kept
+# from: the source that includes it
+fun read_include(graph: *schema.Graph, a: *allocator.Allocator, from: str, name: str, resolver: *Resolver,
+    diagnostics: *schema.Diagnostics) str {
+    val length: i64 = resolver.include(resolver.context, name, nil, 0);
+    if (length < 0) {
+        diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, from, name, "included source was not found");
+        ret nil;
+    }
+    if (length::usize > MAX_SOURCE_BYTES) {
+        diagnose(diagnostics, schema.RESOURCE_LIMIT, from, name, "a configuration source may have at most 16 MiB");
+        ret nil;
+    }
+    val bytes: res[*u8, allocator.Error] = allocator.allocate[u8](a, length::usize + 1);
+    if (sel bytes.err) {
+        graph.exhausted = true;
+        ret nil;
+    }
+    if (resolver.include(resolver.context, name, bytes.ok, length::usize + 1) != length) {
+        diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, from, name, "included source changed while it was read");
+        ret nil;
+    }
+    bytes.ok[length::usize] = 0;
+    ret bytes.ok;
 }
 
 fun process_source(
@@ -1642,11 +1610,12 @@ fun process_source(
         diagnose(diagnostics, schema.INCLUDE_CYCLE, source_name, "include", "configuration include cycle detected");
         ret false;
     }
-    if (!schema.set_text(?workspace.stack[workspace.depth], source_name)) {
-        diagnose(diagnostics, schema.RESOURCE_LIMIT, source_name, "include", "source name exceeds the configured bound");
+    if (str_len(source) > MAX_SOURCE_BYTES) {
+        diagnose(diagnostics, schema.RESOURCE_LIMIT, source_name, "", "a configuration source may have at most 16 MiB");
         ret false;
     }
-    workspace.depth = workspace.depth + 1;
+    workspace.stack[workspace.depth] = source_name;
+    workspace.depth                  = workspace.depth + 1;
     val parsed: res[toml_value.Table, TomlError] = toml_parse.parse(a, source);
     if (sel parsed.err) {
         diagnose(diagnostics, schema.SOURCE_ERROR, source_name, "", toml_error_text(parsed.err));
@@ -1670,16 +1639,9 @@ fun process_source(
                     diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source_name, "include", "include has no source resolver");
                 }
                 or {
-                    val bytes: i64 = resolver.include(resolver.context, include.data.string, ?workspace.source[0], MAX_SOURCE_BYTES);
-                    if (bytes < 0) {
-                        diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, source_name, include.data.string, "included source was not found");
-                    }
-                    or (bytes::usize >= MAX_SOURCE_BYTES) {
-                        diagnose(diagnostics, schema.RESOURCE_LIMIT, source_name, include.data.string, "included source exceeds the configured bound");
-                    }
-                    or {
-                        workspace.source[bytes::usize] = 0;
-                        process_source(graph, diagnostics, a, include.data.string, (?workspace.source[0])::str, resolver, workspace);
+                    val included: str = read_include(graph, a, source_name, include.data.string, resolver, diagnostics);
+                    if (included != nil) {
+                        process_source(graph, diagnostics, a, include.data.string, included, resolver, workspace);
                     }
                 }
                 i = i + 1;
@@ -1687,7 +1649,6 @@ fun process_source(
         }
     }
     parse_table(graph, ?table, resolver, diagnostics, source_name);
-    toml_tree.dnit(a, ?table);
     workspace.depth = workspace.depth - 1;
     ret true;
 }
@@ -2288,9 +2249,9 @@ pub fun validate(graph: *schema.Graph, capabilities: Capabilities, diagnostics: 
         }
         var k: usize = 0;
         for (k < application.setting_count) {
-            val setting: *schema.Setting = ?graph.settings.items[application.setting_first + k];
+            val setting: *schema.Setting = ?application.settings[k];
             if (setting.kind == schema.SETTING_SECRET && !granted(application,
-                ?graph.settings.bytes[setting.value_at], setting.value_len)) {
+                setting.value.data, setting.value.len)) {
                 diagnose(diagnostics, schema.UNRESOLVED_REFERENCE, "validation", schema.text(?application.name), "an application setting references a secret the application is not granted");
             }
             k = k + 1;
@@ -2336,6 +2297,10 @@ pub fun validate(graph: *schema.Graph, capabilities: Capabilities, diagnostics: 
     ret diagnostics.error_count == 0;
 }
 
+# read a configuration and everything it includes into `graph`, which owns what it holds
+# from then on, valid or not
+# ---
+# a: memory for reading it, all given back
 pub fun build(
     graph: *schema.Graph,
     diagnostics: *schema.Diagnostics,
@@ -2348,14 +2313,34 @@ pub fun build(
     if (graph == nil || diagnostics == nil || a == nil || source == nil) { ret false; }
     schema.reset_graph(graph);
     schema.reset_diagnostics(diagnostics);
+
+    # what is parsed lives until the graph has its own copy of it
+    var parsing: arena.Arena;
+    var scratch: allocator.Allocator;
+    arena.init(?parsing, a, 0);
+    arena.allocator(?scratch, ?parsing);
     var workspace: Workspace;
-    workspace.depth = 0;
-    process_source(graph, diagnostics, a, source_name, source, resolver, ?workspace);
+    process_source(graph, diagnostics, ?scratch, source_name, source, resolver, ?workspace);
+    arena.dnit(?parsing);
+
+    if (graph.exhausted) {
+        diagnose(diagnostics, schema.RESOURCE_LIMIT, source_name, "", "there is no memory for the configuration");
+        ret false;
+    }
     ret validate(graph, capabilities, diagnostics);
 }
 
 #[testing]
 fun test_resolve(context: ptr, name: str, output: *u8, capacity: usize) i64 {
+    # far longer than what is asked for at first
+    if (str_equals(name, "LONG")) {
+        var at: usize = 0;
+        for (at < 5000 && capacity > 5000) {
+            output[at] = 'y';
+            at         = at + 1;
+        }
+        ret 5000;
+    }
     if (!str_equals(name, "HOST")) { ret -1; }
     val value: str   = "example.com";
     val n:     usize = str_len(value);
@@ -2619,7 +2604,7 @@ test max_pipeline_depth__storage_bound {
     var i: usize = 0;
     for (i < diagnostics.count) {
         if (diagnostics.items[i].code == schema.RESOURCE_LIMIT
-            && schema.text_equals(?diagnostics.items[i].path,
+            && str_equals(schema.excerpt(?diagnostics.items[i].path),
             "server.limits.max_pipeline_depth")) { ret 0; }
         i = i + 1;
     }
@@ -2649,7 +2634,7 @@ fun has_diagnostic(diagnostics: *schema.Diagnostics, code: u16, path: str) bool 
     var i: usize = 0;
     for (i < diagnostics.count) {
         if (diagnostics.items[i].code == code
-            && schema.text_equals(?diagnostics.items[i].path, path)) { ret true; }
+            && str_equals(schema.excerpt(?diagnostics.items[i].path), path)) { ret true; }
         i = i + 1;
     }
     ret false;
@@ -2864,23 +2849,27 @@ test admin__isolated_listener {
 }
 
 test resolve_text__environment_default {
-    val output:      *schema.Text = testing.heap[schema.Text](1);
+    val graph:       *schema.Graph = testing.heap[schema.Graph](1);
+    val output:      *schema.Text  = testing.heap[schema.Text](1);
     var diagnostics: schema.Diagnostics;
+    schema.reset_graph(graph);
     schema.reset_diagnostics(?diagnostics);
     var resolver: Resolver = Resolver{context: nil, include: (0::usize)::ResolveFun,
         environment: test_resolve};
-    if (!resolve_text(output, "${ENV:HOST:-127.0.0.1:8000}", ?resolver, ?diagnostics, "t", "p")
+    if (!resolve_text(graph, output, "${ENV:HOST:-127.0.0.1:8000}", ?resolver, ?diagnostics, "t", "p")
         || !schema.text_equals(output, "example.com")) { ret 1; }
-    if (!resolve_text(output, "${ENV:UNSET:-127.0.0.1:8000}", ?resolver, ?diagnostics, "t", "p")
+    if (!resolve_text(graph, output, "${ENV:UNSET:-127.0.0.1:8000}", ?resolver, ?diagnostics, "t", "p")
         || !schema.text_equals(output, "127.0.0.1:8000")) { ret 2; }
-    if (!resolve_text(output, "${ENV:UNSET:-}", ?resolver, ?diagnostics, "t", "p")
+    if (!resolve_text(graph, output, "${ENV:UNSET:-}", ?resolver, ?diagnostics, "t", "p")
         || output.len != 0) { ret 3; }
     if (diagnostics.count != 0) { ret 4; }
-    if (resolve_text(output, "${ENV:UNSET}", ?resolver, ?diagnostics, "t", "p")
+    if (resolve_text(graph, output, "${ENV:UNSET}", ?resolver, ?diagnostics, "t", "p")
         || !saw_code(?diagnostics, schema.UNRESOLVED_REFERENCE)) { ret 5; }
     schema.reset_diagnostics(?diagnostics);
-    if (resolve_text(output, "${ENV::-x}", ?resolver, ?diagnostics, "t", "p")
+    if (resolve_text(graph, output, "${ENV::-x}", ?resolver, ?diagnostics, "t", "p")
         || !saw_code(?diagnostics, schema.INVALID_VALUE)) { ret 6; }
+    if (!resolve_text(graph, output, "${ENV:LONG}", ?resolver, ?diagnostics, "t", "p")
+        || output.len != 5000 || output.data[4999] != 'y' || output.data[5000] != 0) { ret 7; }
     ret 0;
 }
 
@@ -2901,12 +2890,12 @@ test application__secret_grants_and_settings {
         || !schema.text_equals(?site.grants[0].name, "database")
         || !schema.text_equals(?site.grants[0].secret, "db")) { ret 2; }
     # name, ratio, peers, peers.0, peers.1, db, db.password, db.pool
-    if (site.setting_count != 8 || !setting_is(graph, 4, "peers.1", schema.SETTING_STRING, "b")
-        || !setting_is(graph, 1, "ratio", schema.SETTING_FLOAT, "0.5")
-        || !setting_is(graph, 2, "peers", schema.SETTING_ARRAY, "2")
-        || !setting_is(graph, 6, "db.password", schema.SETTING_SECRET, "database")
-        || !setting_is(graph, 7, "db.pool", schema.SETTING_INTEGER, "8")
-        || graph.settings.items[7].integer != 8) { ret 5; }
+    if (site.setting_count != 8 || !setting_is(site, 4, "peers.1", schema.SETTING_STRING, "b")
+        || !setting_is(site, 1, "ratio", schema.SETTING_FLOAT, "0.5")
+        || !setting_is(site, 2, "peers", schema.SETTING_ARRAY, "2")
+        || !setting_is(site, 6, "db.password", schema.SETTING_SECRET, "database")
+        || !setting_is(site, 7, "db.pool", schema.SETTING_INTEGER, "8")
+        || site.settings[7].integer != 8) { ret 5; }
 
     fixed.make(?a, ?fixed_state, ?memory[0], 1048576);
     if (!join_source(?source[0], 2048, base, "[application.site.secrets]\ndatabase = \"missing\"\n")
@@ -2932,22 +2921,11 @@ test application__secret_grants_and_settings {
 }
 
 #[testing]
-fun setting_is(graph: *schema.Graph, index: usize, key: str, kind: schema.SettingKind,
-    value: str) bool {
-    val item: *schema.Setting = ?graph.settings.items[index];
-    if (item.kind != kind || item.key_len != str_len(key)
-        || item.value_len != str_len(value)) { ret false; }
-    var i: usize = 0;
-    for (i < item.key_len) {
-        if (graph.settings.bytes[item.key_at + i] != key[i]) { ret false; }
-        i = i + 1;
-    }
-    i = 0;
-    for (i < item.value_len) {
-        if (graph.settings.bytes[item.value_at + i] != value[i]) { ret false; }
-        i = i + 1;
-    }
-    ret true;
+fun setting_is(application: *schema.Application, index: usize, key: str,
+    kind: schema.SettingKind, value: str) bool {
+    val item: *schema.Setting = ?application.settings[index];
+    ret item.kind == kind && schema.text_equals(?item.key, key)
+        && schema.text_equals(?item.value, value);
 }
 
 #[testing]
@@ -3544,7 +3522,7 @@ test connection_memory__derived_and_bounded {
     diagnostics.count                    = 0;
     validate_memory(graph, ?diagnostics);
     if (diagnostics.count != 0) { ret 5; }
-    graph.listener_count         = 1;
+    schema.add_listeners(graph, 1);
     graph.listeners[0].transport = schema.TRANSPORT_QUIC;
     validate_memory(graph, ?diagnostics);
     if (!has_diagnostic(?diagnostics, schema.RESOURCE_LIMIT,

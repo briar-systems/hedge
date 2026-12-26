@@ -9,14 +9,16 @@ use hedge_socket: hedge.socket;
 use hedge.spread;
 use hedge_storage: hedge.storage;
 use A:             std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.monotonic;
 use std.chrono.time;
 use io_error:  std.io.error;
 use io_handle: std.io.handle;
 use std.io.lifecycle;
-use io_route:    std.io.route;
-use io_runtime:  std.io.runtime;
+use io_route:   std.io.route;
+use io_runtime: std.io.runtime;
+use std.memory;
 use net_async:   std.net.async;
 use local_async: std.net.async.local;
 use std.net.ip;
@@ -91,9 +93,10 @@ val CONNECTION_CLOSING: u8 = 3;
 
 val NO_INDEX: usize = 0xffffffffffffffff;
 
-# the accepts one listener names, so an accept's binding can name its set, its
-# listener and its slot in one number
-val LISTENER_ACCEPTS: usize = MAX_ACCEPT_DEPTH;
+# an accept's binding names its set, its listener and its slot in one number
+fun accept_name(set_index: usize, listener_index: usize, slot: usize) usize {
+    ret (listener_index * MAX_ACCEPT_DEPTH + slot) * 2 + set_index;
+}
 
 # an accept pending in its own child of the set's scope, so it can be cancelled
 # and armed again on its own (recycle_accepts)
@@ -127,9 +130,10 @@ pub rec SocketBuffers {
 }
 
 pub rec OwnedListener {
-    state:              u8;
-    transport:          u8;
-    policy:             Policy;
+    state:     u8;
+    transport: u8;
+    policy:    Policy;
+    # these and the policy's name are copies in the set's memory
     name:               schema.Text;
     configured_address: schema.Text;
     bound_endpoint:     ip.Endpoint;
@@ -152,10 +156,15 @@ pub rec OwnedListener {
     setup_pending:      bool;
     setup_completion:   io_runtime.Completion;
     setup:              io_route.Binding;
-    accepts:            [64]AcceptSlot;
+    accepts:            [MAX_ACCEPT_DEPTH]AcceptSlot;
 }
 
+# ---
+# memory:    what the set's listeners and their text are in, kept until the set is made
+#            again or its owner stops, since connections name the listener they came by
+# listeners: `listener_count` of them, which stay where they are
 pub rec ListenerSet {
+    memory:            arena.Arena;
     state:             u8;
     index:             usize;
     generation:        u64;
@@ -163,7 +172,7 @@ pub rec ListenerSet {
     pending_accepts:   usize;
     scope_initialized: bool;
     scope:             cancel.Scope;
-    listeners:         [16]OwnedListener;
+    listeners:         *OwnedListener;
 }
 
 pub rec ConnectionToken {
@@ -372,7 +381,7 @@ fun release_connection_slot(owner: *Owner, index: usize) bool {
     if (connection.state == CONNECTION_FREE
         || !process_admission.release(?owner.admission,
         connection.lease)) { ret false; }
-    if (connection.listener_index < schema.MAX_LISTENERS && owner.active_set != NO_INDEX) {
+    if (owner.active_set != NO_INDEX) {
         var set_index: usize = 0;
         for (set_index < 2) {
             val set: *ListenerSet = ?owner.sets[set_index];
@@ -740,10 +749,10 @@ fun refuse_arrivals(owner: *Owner) {
 # served or closed like any other
 fun settle_accept(context: ptr, name: usize, completion: io_runtime.Completion) {
     val owner:          *Owner         = context::*Owner;
-    val set:            *ListenerSet   = ?owner.sets[name / LISTENER_ACCEPTS / schema.MAX_LISTENERS];
-    val listener_index: usize          = name / LISTENER_ACCEPTS % schema.MAX_LISTENERS;
+    val set:            *ListenerSet   = ?owner.sets[name % 2];
+    val listener_index: usize          = name / 2 / MAX_ACCEPT_DEPTH;
     val listener:       *OwnedListener = ?set.listeners[listener_index];
-    val slot:           *AcceptSlot    = ?listener.accepts[name % LISTENER_ACCEPTS];
+    val slot:           *AcceptSlot    = ?listener.accepts[name / 2 % MAX_ACCEPT_DEPTH];
     slot.active = false;
     release_accept_scope(slot);
     if (listener.accept_pending > 0) { listener.accept_pending = listener.accept_pending - 1; }
@@ -891,13 +900,24 @@ fun wait_listener_setup(owner: *Owner, listener: *OwnedListener) bool {
     ret !listener.setup_completion.has_error;
 }
 
-fun initialize_policy(policy: *Policy, configured: *schema.Listener) {
+# copy a configured value for as long as the set serves
+fun keep_text(set: *ListenerSet, output: *schema.Text, value: *schema.Text) bool {
+    if (!hedge_storage.region_table[u8](?set.memory, value.len + 1, ?output.data)) { ret false; }
+    memory.raw_copy(output.data, value.data, value.len);
+    output.len = value.len;
+    ret true;
+}
+
+fun initialize_policy(set: *ListenerSet, policy: *Policy, configured: *schema.Listener) bool {
     policy.protocols      = configured.protocols;
     policy.transport      = configured.transport;
     policy.secure         = configured.tls_policy.len != 0;
-    policy.tls_policy     = configured.tls_policy;
     policy.proxy_protocol = configured.proxy_protocol;
-    trust.clear(?policy.trusted);
+    var prefixes: *trust.Prefix;
+    if (!keep_text(set, ?policy.tls_policy, ?configured.tls_policy)
+        || !hedge_storage.region_table[trust.Prefix](?set.memory, configured.trusted_peer_count,
+        ?prefixes)) { ret false; }
+    trust.make(?policy.trusted, prefixes, configured.trusted_peer_count);
     var i: usize = 0;
     for (i < configured.trusted_peer_count) {
         # validation already rejected an unparsable prefix, so a refusal here
@@ -905,10 +925,11 @@ fun initialize_policy(policy: *Policy, configured: *schema.Listener) {
         # trust rather than widen it
         if (!trust.add(?policy.trusted, schema.text(?configured.trusted_peers[i]))) {
             trust.clear(?policy.trusted);
-            ret;
+            ret true;
         }
         i = i + 1;
     }
+    ret true;
 }
 
 fun size_or(value: opt[usize], fallback: usize) usize {
@@ -931,13 +952,15 @@ fun size_socket_buffer(handle: io_handle.SocketHandle, option: socket.ValueOptio
     ret true;
 }
 
-fun initialize_owned_listener(owner: *Owner, listener: *OwnedListener, set_index: usize, listener_index: usize, configured: *schema.Listener, graph: *schema.Graph) {
+fun initialize_owned_listener(owner: *Owner, set: *ListenerSet, listener_index: usize,
+    configured: *schema.Listener, graph: *schema.Graph) bool {
+    val listener: *OwnedListener = ?set.listeners[listener_index];
     listener.state     = LISTENER_UNUSED;
     listener.transport = configured.transport;
     listener.hands_off = spread.of(configured) == spread.HANDOFF;
-    initialize_policy(?listener.policy, configured);
-    listener.name               = configured.name;
-    listener.configured_address = configured.address;
+    if (!initialize_policy(set, ?listener.policy, configured)
+        || !keep_text(set, ?listener.name, ?configured.name)
+        || !keep_text(set, ?listener.configured_address, ?configured.address)) { ret false; }
     listener.has_bound_endpoint = false;
     listener.backlog            = configured.backlog;
     listener.accept_depth       = configured.accept_depth;
@@ -957,14 +980,15 @@ fun initialize_owned_listener(owner: *Owner, listener: *OwnedListener, set_index
     listener.has_local_listener = false;
     listener.setup_pending      = false;
     listener.setup              = io_route.make((listener)::ptr, settle_setup, 0);
-    val first: usize = (set_index * schema.MAX_LISTENERS + listener_index) * LISTENER_ACCEPTS;
-    var i:     usize = 0;
+    var i: usize = 0;
     for (i < MAX_ACCEPT_DEPTH) {
         listener.accepts[i].active  = false;
         listener.accepts[i].scoped  = false;
-        listener.accepts[i].binding = io_route.make((owner)::ptr, settle_accept, first + i);
-        i                           = i + 1;
+        listener.accepts[i].binding = io_route.make((owner)::ptr, settle_accept,
+            accept_name(set.index, listener_index, i));
+        i = i + 1;
     }
+    ret true;
 }
 
 fun prepare_local(owner: *Owner, set: *ListenerSet, listener: *OwnedListener, diagnostics: *schema.Diagnostics) bool {
@@ -1180,10 +1204,28 @@ fun drain_set(owner: *Owner, set: *ListenerSet) bool {
     ret success;
 }
 
+# give back what the listener sets were made of, once nothing is in flight on them
+fun release_sets(owner: *Owner) {
+    var i: usize = 0;
+    for (i < 2) {
+        if (!owner.sets[i].scope_initialized) {
+            arena.dnit(?owner.sets[i].memory);
+            owner.sets[i].listeners      = nil;
+            owner.sets[i].listener_count = 0;
+        }
+        i = i + 1;
+    }
+}
+
 fun prepare_set(owner: *Owner, set_index: usize, generation: u64, graph: *schema.Graph, diagnostics: *schema.Diagnostics) bool {
     val set: *ListenerSet = ?owner.sets[set_index];
     if (set.scope_initialized && !drain_set(owner, set)) {
         diagnose(diagnostics, schema.SOURCE_ERROR, "listener", "previous listener set did not drain");
+        ret false;
+    }
+    hedge_storage.renew_region(?set.memory);
+    if (!hedge_storage.region_table[OwnedListener](?set.memory, graph.listener_count, ?set.listeners)) {
+        diagnose(diagnostics, schema.RESOURCE_LIMIT, "listener", "there is no memory for the listeners");
         ret false;
     }
     set.index           = set_index;
@@ -1199,7 +1241,12 @@ fun prepare_set(owner: *Owner, set_index: usize, generation: u64, graph: *schema
     var i: usize = 0;
     for (i < graph.listener_count) {
         val configured: *schema.Listener = ?graph.listeners[i];
-        initialize_owned_listener(owner, ?set.listeners[i], set_index, i, configured, graph);
+        if (!initialize_owned_listener(owner, set, i, configured, graph)) {
+            diagnose(diagnostics, schema.RESOURCE_LIMIT, schema.text(?configured.name), "there is no memory for the listener");
+            set.listener_count = i;
+            drain_set(owner, set);
+            ret false;
+        }
         i = i + 1;
     }
     i = 0;
@@ -1355,6 +1402,7 @@ fun cleanup_start_failure(owner: *Owner) {
         owner.root_scope_initialized = false;
     }
     release_connection_storage(owner);
+    release_sets(owner);
     owner.admission.initialized = false;
     owner.state                 = OWNER_STOPPED;
 }
@@ -1394,7 +1442,7 @@ pub fun start_with(owner: *Owner, generation: u64, graph: *schema.Graph,
     diagnostics: *schema.Diagnostics, options: StartOptions) bool {
     val owns_process: bool = options.owns_process;
     if (owner != nil) { owner.options = options; }
-    if (owner == nil || graph == nil || diagnostics == nil || generation == 0 || graph.listener_count == 0 || graph.listener_count > schema.MAX_LISTENERS || !limits_valid(graph)) {
+    if (owner == nil || graph == nil || diagnostics == nil || generation == 0 || graph.listener_count == 0 || !limits_valid(graph)) {
         diagnose(diagnostics, schema.INVALID_VALUE, "server", "runtime configuration is invalid");
         ret false;
     }
@@ -1682,6 +1730,7 @@ pub fun stop(owner: *Owner) bool {
         owner.root_scope_initialized = false;
     }
     if (!release_connection_storage(owner)) { success = false; }
+    release_sets(owner);
     owner.admission.initialized   = false;
     owner.active_set              = NO_INDEX;
     owner.connection_count        = 0;
