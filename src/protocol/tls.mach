@@ -31,11 +31,12 @@ use A: std.allocator;
 use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.time;
+use std.collections.vector;
 use std.filesystem;
 use io_error: std.io.error;
-use std.io.file;
 use std.io.stream;
 use std.memory.buffers;
+use std.memory.raw_copy;
 use secret_memory: std.memory.secret;
 use std.sync.atomic;
 use std.types.bool.bool;
@@ -51,6 +52,7 @@ use tls_buffer: tls.buffer;
 use tls.cert.credentials;
 use tls_clock:  tls.clock;
 use tls_config: tls.config;
+use tls.handshake;
 use tls.record;
 use tls_server: tls.server;
 use tls.session;
@@ -67,13 +69,9 @@ fun fs_ok(outcome: err[filesystem.FsError]) bool {
 }
 
 # a DNS name has at most 253 bytes
-val     NAME_BYTES:  usize = 256;
-pub val MAX_CHAIN:   usize = 4;
-pub val MAX_ANCHORS: usize = 4;
-# one PEM chain file, and the DER it decodes to
-pub val MAX_PEM_BYTES:  usize = 8192;
-pub val MAX_KEY_BYTES:  usize = 4096;
-pub val MAX_ALPN:       usize = 3;
+val NAME_BYTES: usize = 256;
+# the protocols hedge speaks and the ALPN challenge, and the longest name of one
+pub val MAX_ALPN:       usize = 4;
 pub val MAX_ALPN_BYTES: usize = 10;
 
 pub def Status: u8;
@@ -91,32 +89,42 @@ pub val EXHAUSTED:   Status = 6;
 pub val RETIRED_IN_USE: Status = 7;
 # a private key file group or other can read
 pub val EXPOSED: Status = 8;
+# a chain whose flight a connection's memory does not fund
+pub val TOO_LONG: Status = 9;
 
-# the largest handshake messages a listener takes and sends. their buffers come
-# from the connection's TLS lane, so a configuration whose flight cannot fit
-# that lane fails at load rather than at the first handshake
-pub val HANDSHAKE_INPUT_BYTES:  usize = 16384;
-pub val HANDSHAKE_OUTPUT_BYTES: usize = 16384;
-pub val HELLO_BYTES:            usize = 8192;
+# what a failed publish tells the operator
+pub fun message(status: Status) str {
+    if (status == UNREADABLE)  { ret "the file cannot be read, or is empty"; }
+    if (status == UNDECODABLE) { ret "the file does not hold the PEM certificates or private key it should"; }
+    if (status == EXPOSED)     { ret secret_file.message(secret_file.EXPOSED); }
+    if (status == TOO_LONG)    { ret "the certificate chain is longer than server.limits.connection_memory_bytes lets a handshake send"; }
+    if (status == EXHAUSTED)   { ret "there is no memory for the TLS policy"; }
+    ret "the TLS policy could not be published";
+}
 
+# room for the transport parameters a QUIC handshake adds to its flight
+val EXTENSION_BYTES: usize = 1024;
+
+# what a listener takes from a client is held to a part of the connection's TLS
+# lane, which has room for a hello three times over beside the listener's own
+# flight. the flight has no limit but the protocol's: `fit_flight` sizes it
 pub fun listener_limits() tls_config.Limits {
     var limits: tls_config.Limits = tls_config.production_limits();
-    limits.max_peer_handshake_bytes = HANDSHAKE_INPUT_BYTES;
-    limits.max_client_hello_bytes   = HELLO_BYTES;
-    limits.max_client_flight_bytes  = HANDSHAKE_INPUT_BYTES;
-    limits.max_server_flight_bytes  = HANDSHAKE_OUTPUT_BYTES;
-    limits.max_chain_bytes          = MAX_PEM_BYTES;
-    limits.max_ticket_bytes         = 4096;
+    limits.max_peer_handshake_bytes = memory.HANDSHAKE_MESSAGE_BYTES;
+    limits.max_client_hello_bytes   = memory.HANDSHAKE_MESSAGE_BYTES;
+    limits.max_client_flight_bytes  = memory.HANDSHAKE_MESSAGE_BYTES;
+    limits.max_server_flight_bytes  = handshake.MAX_BODY_SIZE;
+    limits.max_certificate_bytes    = handshake.MAX_BODY_SIZE;
+    # a client sends no tickets of its own
+    limits.max_ticket_bytes = 4096;
     ret limits;
 }
 
 rec Identity {
-    der:          [MAX_PEM_BYTES]u8;
-    certificates: [MAX_CHAIN]cert.Certificate;
-    chain_len:    usize;
-    private_key:  keys.PrivateKey;
-    name:         schema.Text;
-    live:         bool;
+    chain:       cert.Chain;
+    private_key: keys.PrivateKey;
+    name:        schema.Text;
+    live:        bool;
 }
 
 # two banks, so a replacement is built while the current one is still leased
@@ -140,14 +148,16 @@ rec Name {
 
 # one issuance of a managed certificate: its chain, its key, and the names it
 # is published under. every name shares the one chain and key
+# ---
+# memory: holds the chain and the names
 rec Issued {
-    der:          [MAX_PEM_BYTES]u8;
-    certificates: [MAX_CHAIN]cert.Certificate;
-    chain_len:    usize;
-    private_key:  keys.PrivateKey;
-    names:        [acme.MAX_NAMES]Name;
-    name_count:   usize;
-    live:         bool;
+    memory:      arena.Arena;
+    chain:       cert.Chain;
+    chain_bytes: usize;
+    private_key: keys.PrivateKey;
+    names:       *Name;
+    name_count:  usize;
+    live:        bool;
 }
 
 # a managed certificate as the TLS layer holds it. it belongs to one policy for
@@ -184,7 +194,10 @@ rec Published {
 }
 
 # ---
-# memory: holds the names, which are the configuration's and outlive it here
+# memory:        holds the names, chains and authorities, which are read from the
+#                configuration and outlive it here
+# flight_room:   how far the TLS lane of a connection may grow for a flight
+# flight_growth: how far it does, by which every connection's is wider
 pub rec Policy {
     memory: arena.Arena;
     name:   schema.Text;
@@ -212,8 +225,6 @@ pub rec Policy {
     # array from the one store pointer it is handed
     challenge_stores:    *credentials.Store;
     challenge_enabled:   bool;
-    anchor_der:          [MAX_PEM_BYTES]u8;
-    anchor_certificates: [MAX_ANCHORS]cert.Certificate;
     client_trust:        cert.TrustStore;
     require_client_auth: bool;
     alpn_storage:        [MAX_ALPN][MAX_ALPN_BYTES]u8;
@@ -245,6 +256,8 @@ pub rec Policy {
     tickets_live:           bool;
     replay_live:            bool;
     configuration:          tls_config.ServerConfig;
+    flight_room:            usize;
+    flight_growth:          usize;
     live:                   bool;
 }
 
@@ -265,7 +278,9 @@ var managed_count:   usize;
 # each key holding a dangling pointer, and destroying one then calls a function
 # pointer read from a dead frame. This lives beside the table the keys do.
 var identity_owner: secret.Allocator;
-var scratch:        [MAX_PEM_BYTES]u8;
+
+# the shortest line that opens or closes a certificate in a PEM file
+val PEM_LINE_BYTES: usize = 25;
 
 fun table[T](count: usize, output: **T) bool {
     val made: err[io_error.Error] = secret_memory.allocate_typed[T](count, output);
@@ -381,27 +396,52 @@ fun copy_view_name(output: *u8, length: *usize, value: view.View) bool {
     ret true;
 }
 
-fun read_file(path: str, buffer: *u8, capacity: usize, length: *usize) bool {
-    if (path == nil || path[0] == 0) { ret false; }
-    val opened: res[stream.File, io_error.Error] = filesystem.open(path);
-    if (sel opened.err) { ret false; }
-    var handle: stream.File                = opened.ok;
-    val read:   res[usize, io_error.Error] = file.read_at(handle, buffer, capacity, 0);
-    stream.close(?handle);
-    if (sel read.err) { ret false; }
-    @length = read.ok;
-    # a file that exactly fills the buffer may have been truncated, and a
-    # truncated chain would be published as if it were the whole one
-    ret @length != 0 && @length < capacity;
+# the certificates of the PEM file at `path`, in `region`
+# ---
+# bytes: how much DER they are
+fun load_certificates(region: *arena.Arena, path: str, output: *cert.Chain,
+    bytes: *usize) Status {
+    @output = cert.Chain{certificates: nil, len: 0};
+    if (path == nil || path[0] == 0) { ret UNREADABLE; }
+    var pages: A.Allocator;
+    page.make(?pages);
+    val read: res[vector.Vector[u8], filesystem.FsError] = filesystem.read_bytes(?pages, path);
+    if (sel read.err) { ret UNREADABLE; }
+    var file:   vector.Vector[u8] = read.ok;
+    var status: Status            = UNREADABLE;
+    if (file.len != 0) {
+        status = decode_certificates(region, contracts.Bytes{data: file.data, len: file.len},
+            output, bytes);
+    }
+    vector.dnit[u8](?file);
+    ret status;
 }
 
-# the private key file the last failed publish could not load
-var refused_key_path: str = nil;
+fun decode_certificates(region: *arena.Arena, pem: contracts.Bytes, output: *cert.Chain,
+    bytes: *usize) Status {
+    # every certificate has a line that opens it and one that closes it
+    val most:         usize = pem.len / (2 * PEM_LINE_BYTES) + 1;
+    var certificates: *cert.Certificate;
+    if (!storage.region_table[cert.Certificate](region, most, ?certificates)) { ret EXHAUSTED; }
 
-# the private key file the last failed publish could not load, nil when a
-# publish failed before any key or on something else
-pub fun refused_key() str {
-    ret refused_key_path;
+    val sized: contracts.Operation = load.chain_pem(pem,
+        contracts.Buffer{data: nil, capacity: 0}, certificates, most, output);
+    if (sized.error != contracts.OUTPUT_TOO_SMALL || sized.written == 0) { ret UNDECODABLE; }
+    var der: *u8;
+    if (!storage.region_table[u8](region, sized.written, ?der)) { ret EXHAUSTED; }
+    val decoded: contracts.Operation = load.chain_pem(pem,
+        contracts.Buffer{data: der, capacity: sized.written}, certificates, most, output);
+    if (decoded.error != contracts.OK || output.len == 0) { ret UNDECODABLE; }
+    @bytes = decoded.written;
+    ret OK;
+}
+
+# the file the last failed publish could not load or serve, nil when it failed on
+# something else
+var refused_path: str = nil;
+
+pub fun refused_file() str {
+    ret refused_path;
 }
 
 # the key file is read straight into secret storage and parsed from there, so
@@ -410,10 +450,9 @@ pub fun refused_key() str {
 fun load_key(path: str, owner: *secret.Allocator,
     output: *keys.PrivateKey) Status {
     var bytes: filesystem.SecretBytes;
-    val read:  secret_file.Status = secret_file.read(path, MAX_KEY_BYTES + 1, ?bytes);
-    if (read == secret_file.EXPOSED)   { ret EXPOSED; }
-    if (read == secret_file.TOO_LARGE) { ret UNDECODABLE; }
-    if (read != secret_file.OK)        { ret UNREADABLE; }
+    val read:  secret_file.Status = secret_file.read(path, ?bytes);
+    if (read == secret_file.EXPOSED) { ret EXPOSED; }
+    if (read != secret_file.OK)      { ret UNREADABLE; }
     var status: Status = UNREADABLE;
     if (bytes.size != 0) {
         status = UNDECODABLE;
@@ -440,39 +479,31 @@ fun load_identity(policy: *Policy, configured: *schema.TlsIdentity,
     if (!schema.keep_text(?policy.memory, ?identity.name, ?configured.server_name)) {
         ret EXHAUSTED;
     }
-    var pem_length: usize = 0;
-    if (!read_file(schema.text(?configured.certificate), ?scratch[0],
-        MAX_PEM_BYTES, ?pem_length)) { ret UNREADABLE; }
-    var chain:   cert.Chain;
-    val decoded: contracts.Operation = load.chain_pem(
-        contracts.Bytes{data: ?scratch[0], len: pem_length},
-        contracts.Buffer{data: ?identity.der[0], capacity: MAX_PEM_BYTES},
-        ?identity.certificates[0], MAX_CHAIN, ?chain);
-    if (decoded.error != contracts.OK || chain.len == 0) { ret UNDECODABLE; }
+    refused_path = schema.text(?configured.certificate);
+    var chain_bytes: usize  = 0;
+    var loaded:      Status = load_certificates(?policy.memory, refused_path, ?identity.chain,
+        ?chain_bytes);
+    if (loaded != OK) { ret loaded; }
+    loaded = fit_flight(policy, chain_bytes);
+    if (loaded != OK) { ret loaded; }
+
+    refused_path         = schema.text(?configured.key);
     identity.private_key = keys.empty_private();
-    val loaded: Status = load_key(schema.text(?configured.key), owner,
-        ?identity.private_key);
-    if (loaded != OK) {
-        refused_key_path = schema.text(?configured.key);
-        ret loaded;
-    }
-    identity.chain_len    = chain.len;
+    loaded               = load_key(refused_path, owner, ?identity.private_key);
+    if (loaded != OK) { ret loaded; }
+    refused_path          = nil;
     identity.live         = true;
     policy.identity_count = policy.identity_count + 1;
     ret OK;
 }
 
-fun load_anchor(policy: *Policy, path: str) Status {
-    var pem_length: usize = 0;
-    if (!read_file(path, ?scratch[0], MAX_PEM_BYTES, ?pem_length)) {
-        ret UNREADABLE;
-    }
-    var chain:   cert.Chain;
-    val decoded: contracts.Operation = load.chain_pem(
-        contracts.Bytes{data: ?scratch[0], len: pem_length},
-        contracts.Buffer{data: ?policy.anchor_der[0], capacity: MAX_PEM_BYTES},
-        ?policy.anchor_certificates[0], MAX_ANCHORS, ?chain);
-    if (decoded.error != contracts.OK || chain.len == 0) { ret UNDECODABLE; }
+fun load_anchors(policy: *Policy, path: str) Status {
+    refused_path = path;
+    var chain:  cert.Chain;
+    var bytes:  usize  = 0;
+    val loaded: Status = load_certificates(?policy.memory, path, ?chain, ?bytes);
+    if (loaded != OK) { ret loaded; }
+    refused_path                = nil;
     policy.client_trust.anchors = chain.certificates;
     policy.client_trust.len     = chain.len;
     ret OK;
@@ -495,11 +526,13 @@ fun offer_protocol(policy: *Policy, value: str) {
 }
 
 pub rec PublishOptions {
+    # how far a connection's TLS lane may grow for a flight that needs it
+    flight_room:        usize;
     tls_alpn_challenge: bool;
 }
 
 pub fun publish_options() PublishOptions {
-    ret PublishOptions{tls_alpn_challenge: false};
+    ret PublishOptions{flight_room: 0, tls_alpn_challenge: false};
 }
 
 # the listener's preference order, not the client's. mach-tls walks this list in
@@ -598,20 +631,54 @@ fun build_configuration(policy: *Policy) Status {
         configuration.tickets_per_connection = 0;
     }
     configuration.limits = listener_limits();
-    policy.configuration = configuration;
+    # `fit_flight` raises it to the longest chain the listener sends
+    configuration.limits.max_chain_bytes = 0;
+    policy.configuration                 = configuration;
+    policy.flight_growth                 = 0;
 
-    var extra: tls_server.ExtraExtension;
-    extra.kind      = 0;
-    extra.data.data = nil;
-    extra.data.len  = 0;
-    var hello_required:  usize = 0;
-    var flight_required: usize = 0;
-    if (!tls_server.storage_requirements(?policy.configuration, extra,
-        ?hello_required, ?flight_required)) { ret UNSUPPORTED; }
-    # the handshake's output comes from the connection's TLS lane, so a
-    # configuration that needs more than the lane holds fails here
-    if (hello_required + flight_required > memory.HANDSHAKE_BUDGET) { ret UNSUPPORTED; }
+    ret fit_flight(policy, CHALLENGE_BYTES);
+}
+
+# has every handshake from now on hold a flight that sends `chain_bytes` of
+# certificates, or TOO_LONG where a connection's memory does not reach. it takes the
+# whole of the chunk its flight is charged as, so a renewal a little longer than the
+# last changes nothing
+fun fit_flight(policy: *Policy, chain_bytes: usize) Status {
+    if (chain_bytes <= policy.configuration.limits.max_chain_bytes) { ret OK; }
+    if (chain_bytes > handshake.MAX_BODY_SIZE)                      { ret TOO_LONG; }
+    var sized: tls_config.ServerConfig = policy.configuration;
+    sized.limits.max_chain_bytes = chain_bytes;
+    var none: tls_server.ExtraExtension;
+    none.kind      = 0;
+    none.data.data = nil;
+    none.data.len  = 0;
+    var hello:  usize = 0;
+    var flight: usize = 0;
+    if (!tls_server.storage_requirements(?sized, none, ?hello, ?flight)) { ret UNSUPPORTED; }
+    val needed: usize = hello + flight + EXTENSION_BYTES
+        + policy.configuration.tickets_per_connection::usize * tls_server.TICKET_MESSAGE_BYTES;
+    if (needed > handshake.MAX_BODY_SIZE) { ret TOO_LONG; }
+
+    var output: usize = memory.charged(needed);
+    # one limit holds what a client may send of its chain too, for which every listener
+    # has the room its flight is counted at
+    if (policy.require_client_auth && output < memory.FLIGHT_BYTES) {
+        output = memory.FLIGHT_BYTES;
+    }
+    if (output > memory.FLIGHT_BYTES) {
+        val growth: usize = output - memory.FLIGHT_BYTES;
+        if (growth > policy.flight_room) { ret TOO_LONG; }
+        # before the limit that makes use of it, for the workers that read both
+        if (growth > policy.flight_growth) { atomic.store_word(?policy.flight_growth, growth); }
+    }
+    atomic.store_word(?policy.configuration.limits.max_chain_bytes, chain_bytes + (output - needed));
     ret OK;
+}
+
+# how much wider than usual the TLS lane of a connection under `policy` is
+pub fun lane_growth(policy: *Policy) usize {
+    if (policy == nil) { ret 0; }
+    ret atomic.load_word(?policy.flight_growth);
 }
 
 fun ticket_ignore_misuse(context: ptr) {}
@@ -744,8 +811,9 @@ fun destroy_issued(issued: *Issued) bool {
     }
     issued.live       = false;
     issued.name_count = 0;
-    issued.chain_len  = 0;
-    ret success;
+    issued.chain      = cert.Chain{certificates: nil, len: 0};
+    val freed: err[A.Error] = arena.dnit(?issued.memory);
+    ret success && sel freed.ok;
 }
 
 # forget what a bank's generation published. its keys belong to the configured
@@ -823,9 +891,7 @@ fun compose_bank(index: usize, bank: usize, replacing: usize,
         val identity: *Identity       = ?policy.identities[i];
         val name:     contracts.Bytes = text_bytes(?identity.name);
         if (name.len == 0 || !managed_serves(index, replacing, pending, name)) {
-            publish_entry(published, name, cert.Chain{
-                certificates: ?identity.certificates[0], len: identity.chain_len
-            }, ?identity.private_key);
+            publish_entry(published, name, identity.chain, ?identity.private_key);
         }
         i = i + 1;
     }
@@ -835,9 +901,8 @@ fun compose_bank(index: usize, bank: usize, replacing: usize,
         if (issued != nil) {
             i = 0;
             for (i < issued.name_count) {
-                publish_entry(published, issued_name(issued, i), cert.Chain{
-                    certificates: ?issued.certificates[0], len: issued.chain_len
-                }, ?issued.private_key);
+                publish_entry(published, issued_name(issued, i), issued.chain,
+                    ?issued.private_key);
                 i = i + 1;
             }
         }
@@ -890,6 +955,15 @@ fun publish_into(index: usize, name: str, configured: *schema.TlsPolicy, protoco
     if (resumable != OK)                                                 { ret resumable; }
     if (!table[Identity](configured.identity_count, ?policy.identities)) { ret EXHAUSTED; }
     policy.identity_capacity = configured.identity_count;
+    offer_protocols(policy, protocols);
+    if (policy.challenge_enabled) { offer_protocol(policy, "acme-tls/1"); }
+    # a listener that serves nothing over TLS has nothing to negotiate, and a
+    # client that offers nothing we serve is refused rather than defaulted
+    policy.require_alpn = policy.alpn_len != 0;
+    policy.flight_room  = options.flight_room;
+    val built: Status = build_configuration(policy);
+    if (built != OK) { ret built; }
+
     var i: usize = 0;
     for (i < configured.identity_count) {
         val loaded: Status = load_identity(policy, ?configured.identities[i],
@@ -899,17 +973,12 @@ fun publish_into(index: usize, name: str, configured: *schema.TlsPolicy, protoco
     }
     var trust: *cert.TrustStore = nil;
     if (configured.client_auth) {
-        val anchored: Status = load_anchor(policy,
+        val anchored: Status = load_anchors(policy,
             schema.text(?configured.client_trust));
         if (anchored != OK) { ret anchored; }
         trust = ?policy.client_trust;
     }
 
-    offer_protocols(policy, protocols);
-    if (policy.challenge_enabled) { offer_protocol(policy, "acme-tls/1"); }
-    # a listener that serves nothing over TLS has nothing to negotiate, and a
-    # client that offers nothing we serve is refused rather than defaulted
-    policy.require_alpn = policy.alpn_len != 0;
     # no managed certificate is installed on a policy not yet published
     if (!compose_bank(index, 0, managed_count, nil)) { ret EXHAUSTED; }
     if (hedge_credentials.publish(?policy.bindings, ?policy.generations[0],
@@ -917,7 +986,7 @@ fun publish_into(index: usize, name: str, configured: *schema.TlsPolicy, protoco
         default_index(policy, 0), trust,
         configured.client_auth) != hedge_credentials.OK) { ret UNSUPPORTED; }
     policy.generation_live[0] = true;
-    ret build_configuration(policy);
+    ret OK;
 }
 
 # published once per secure listener rather than once per configured policy, and
@@ -926,7 +995,7 @@ fun publish_into(index: usize, name: str, configured: *schema.TlsPolicy, protoco
 # share one published generation.
 fun publish_inner(name: str, configured: *schema.TlsPolicy, protocols: u8,
     options: PublishOptions) Status {
-    refused_key_path = nil;
+    refused_path = nil;
     if (configured == nil || name == nil) { ret INVALID; }
     if (policy_count >= policy_capacity)  { ret EXHAUSTED; }
     identity_owner = system_allocator.make();
@@ -971,8 +1040,9 @@ pub fun servable(index: usize, name: str) bool {
 fun load_issued(issued: *Issued, manager: *acme.Manager) Status {
     val names:     usize = acme.name_count(manager);
     val chain_len: usize = acme.chain_count(manager);
-    if (names == 0 || names > acme.MAX_NAMES || chain_len == 0
-        || chain_len > MAX_CHAIN) { ret INVALID; }
+    if (names == 0 || chain_len == 0) { ret INVALID; }
+    storage.renew_region(?issued.memory);
+    if (!storage.region_table[Name](?issued.memory, names, ?issued.names)) { ret EXHAUSTED; }
     var name_index: usize = 0;
     for (name_index < names) {
         val name: *Name = ?issued.names[name_index];
@@ -981,24 +1051,21 @@ fun load_issued(issued: *Issued, manager: *acme.Manager) Status {
         }
         name_index = name_index + 1;
     }
+    var certificates: *cert.Certificate;
+    if (!storage.region_table[cert.Certificate](?issued.memory, chain_len, ?certificates)) {
+        ret EXHAUSTED;
+    }
     var chain_bytes:       usize = 0;
     var certificate_index: usize = 0;
     for (certificate_index < chain_len) {
         var encoded: view.View;
         if (!acme.chain_entry(manager, certificate_index, ?encoded)
             || encoded.data == nil || encoded.len == 0) { ret UNDECODABLE; }
-        if (encoded.len > MAX_PEM_BYTES - chain_bytes) { ret EXHAUSTED; }
-        var byte_index: usize = 0;
-        for (byte_index < encoded.len) {
-            issued.der[chain_bytes + byte_index] = encoded.data[byte_index];
-            byte_index                           = byte_index + 1;
-        }
-        if (load.certificate_der(contracts.Bytes{
-            data: ?issued.der[chain_bytes], len: encoded.len
-        },
-            ?issued.certificates[certificate_index]) != contracts.OK) {
-            ret UNDECODABLE;
-        }
+        var der: *u8;
+        if (!storage.region_table[u8](?issued.memory, encoded.len, ?der)) { ret EXHAUSTED; }
+        raw_copy(der, encoded.data, encoded.len);
+        if (load.certificate_der(contracts.Bytes{data: der, len: encoded.len},
+            ?certificates[certificate_index]) != contracts.OK) { ret UNDECODABLE; }
         chain_bytes       = chain_bytes + encoded.len;
         certificate_index = certificate_index + 1;
     }
@@ -1007,9 +1074,10 @@ fun load_issued(issued: *Issued, manager: *acme.Manager) Status {
         cert.PKCS8_DER, ?identity_owner, ?issued.private_key) != contracts.OK) {
         ret UNDECODABLE;
     }
-    issued.name_count = names;
-    issued.chain_len  = chain_len;
-    issued.live       = true;
+    issued.name_count  = names;
+    issued.chain       = cert.Chain{certificates: certificates, len: chain_len};
+    issued.chain_bytes = chain_bytes;
+    issued.live        = true;
     ret OK;
 }
 
@@ -1040,6 +1108,11 @@ pub fun install_acme(index: usize, manager: *acme.Manager) Status {
     if (loaded != OK) {
         destroy_issued(pending);
         ret loaded;
+    }
+    val fitted: Status = fit_flight(policy, pending.chain_bytes);
+    if (fitted != OK) {
+        destroy_issued(pending);
+        ret fitted;
     }
     if (!compose_bank(index, target, certificate, pending)) {
         destroy_issued(pending);
@@ -1172,8 +1245,7 @@ pub fun install_tls_alpn(index: usize, slot: usize, name: view.View,
     if (presented == nil || name.data == nil ||
         name.len == 0 || name.len >= NAME_BYTES || certificate.data == nil ||
         certificate.len == 0 || certificate.len > CHALLENGE_BYTES ||
-        private_der.data == nil || private_der.len == 0 ||
-        private_der.len > MAX_KEY_BYTES) { ret INVALID; }
+        private_der.data == nil || private_der.len == 0) { ret INVALID; }
     val policy: *Policy = policy_at(index);
     if (presented.live) {
         if (!presented.retiring) { ret INVALID; }
@@ -1322,9 +1394,12 @@ test offer_protocols__listener_order {
 
 test build_configuration__bounded_tls13_only {
     var policy: Policy;
-    policy.entropy  = system_entropy.make();
-    policy.clock    = tls_clock.system();
-    policy.alpn_len = 0;
+    policy.entropy                = system_entropy.make();
+    policy.clock                  = tls_clock.system();
+    policy.alpn_len               = 0;
+    policy.tickets_per_connection = 0;
+    policy.require_client_auth    = false;
+    policy.flight_room            = 0;
     # the widest offer this listener can make, which is what sizes the flight
     offer_protocols(?policy, schema.PROTOCOL_HTTP1 | schema.PROTOCOL_HTTP2);
     policy.require_alpn       = true;
@@ -1336,10 +1411,15 @@ test build_configuration__bounded_tls13_only {
     # the same call the listener makes, so an oversized configuration is caught
     # here rather than at the first handshake
     if (build_configuration(?policy) != OK) { ret 1; }
-    if (policy.configuration.limits.max_peer_handshake_bytes != HANDSHAKE_INPUT_BYTES) {
-        ret 2;
-    }
-    if (policy.configuration.limits.max_client_hello_bytes != HELLO_BYTES) { ret 3; }
+    # what a flight without a long chain needs is in every lane
+    if (lane_growth(?policy) != 0
+        || policy.configuration.limits.max_chain_bytes < CHALLENGE_BYTES) { ret 2; }
+    # a long one widens it, as far as the connection's memory allows
+    if (fit_flight(?policy, 40000) != TOO_LONG || lane_growth(?policy) != 0) { ret 3; }
+    policy.flight_room = 65536;
+    if (fit_flight(?policy, 40000) != OK
+        || lane_growth(?policy) != 65536 - memory.FLIGHT_BYTES
+        || policy.configuration.limits.max_chain_bytes < 40000) { ret 6; }
     if (!policy.configuration.require_alpn || policy.configuration.alpn_len != 2) {
         ret 4;
     }
@@ -1348,6 +1428,8 @@ test build_configuration__bounded_tls13_only {
         || policy.configuration.versions[0] != tls13.VERSION) { ret 5; }
     ret 0;
 }
+
+val OVERSIZED_BYTES: usize = 9000;
 
 test publish__unreadable_or_empty_refused {
     if (!reset(1, 0)) { ret 14; }
@@ -1375,18 +1457,18 @@ test publish__unreadable_or_empty_refused {
     if (publish("secure", configured, schema.PROTOCOL_HTTP1) != INVALID) { ret 4; }
     if (count() != 0)                                                    { ret 5; }
     # the key is read into secret storage: a missing key file is unreadable, one
-    # group or other can read is exposed and named, and one that is not a key,
-    # or is past the bound, is undecodable
+    # group or other can read is exposed and named, and one that is not a key is
+    # undecodable however long it is
     val dir: str = "out/tls-load";
     if (!material_written(dir)) { ret 6; }
-    var oversized: [MAX_KEY_BYTES + 1]u8;
+    var oversized: [OVERSIZED_BYTES]u8;
     var i:         usize = 0;
-    for (i < MAX_KEY_BYTES + 1) {
+    for (i < OVERSIZED_BYTES) {
         oversized[i] = 'A';
         i            = i + 1;
     }
     if (!secret_file.write_owner_only(joined(dir, "big.key", 1), ?oversized[0],
-        MAX_KEY_BYTES + 1)
+        OVERSIZED_BYTES)
         || !secret_file.write_owner_only(joined(dir, "cert.key", 2), api_cert_pem::*u8,
         str_len(api_cert_pem))) { ret 7; }
     configure(configured, "api.hedge.test", joined(dir, "api.pem", 0),
@@ -1399,7 +1481,7 @@ test publish__unreadable_or_empty_refused {
         configure(configured, "api.hedge.test", joined(dir, "api.pem", 0),
             joined(dir, "api.pem", 1));
         if (publish("secure", configured, schema.PROTOCOL_HTTP1) != EXPOSED
-            || !schema.text_equals(?configured.identities[0].key, refused_key())) {
+            || !schema.text_equals(?configured.identities[0].key, refused_file())) {
             ret 13;
         }
     }

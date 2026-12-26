@@ -170,6 +170,11 @@ for every key file hedge reads, QUIC key files and the ACME store included.
 Windows is not checked, since it has no such mode.
 
 `client_auth` requires and verifies a client certificate against `client_trust`.
+That file may hold any number of authorities, and a `certificate` file a chain of any
+length. A handshake holds the chain in memory while it sends it, so one that
+`server.limits.connection_memory_bytes` cannot hold is refused at the start. TLS
+clients commonly take no more than 10 to 16 certificates. A client's own chain may be
+about 14 KB, or as long as the listener's where that is longer.
 
 Session resumption is disabled unless the policy contains a `resumption` table:
 
@@ -483,7 +488,8 @@ A connection's budget is split into lanes:
 
 - the TLS lane gets 103 KiB, for record and handshake buffers: up to four records
   written at once, and one read. On a QUIC connection it gets 65 KiB, for the
-  handshake alone.
+  handshake alone. It is wider during a handshake that sends more than about 14 KB of
+  certificates, by what they need.
 - the I/O lane gets 96 KiB, for the read and write buffers of whichever protocol
   engine runs, and more when the HTTP/2 streams offered need it for their
   records (356 KiB at 100). An idle HTTP/3 connection holds about 4 KiB of it. The buffers for
