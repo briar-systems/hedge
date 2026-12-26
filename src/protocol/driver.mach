@@ -20,6 +20,7 @@ use hedge.budget;
 use hedge.clock;
 use hedge.dispatch;
 use hedge.dispatch.call;
+use hedge.dispatch.patience;
 use hedge.dispatch.plan;
 use hedge.memory;
 use hedge.protocol.channel;
@@ -28,6 +29,7 @@ use hedge.protocol.expect;
 use table: hedge.protocol.requests;
 use hedge.protocol.tunnel;
 use hedge.service;
+use hedge_socket: hedge.socket;
 use hedge.storage;
 use telemetry_trace: hedge.telemetry.trace;
 use http.core.body;
@@ -47,6 +49,7 @@ use std.sync.cancel;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
@@ -126,6 +129,8 @@ pub rec Loan {
 #              nothing was upgraded, nil when nothing can be
 # carry:       leaves the stream to the tunnel its request opened, whose exchange is
 #              over. false when the stream has gone, nil when a stream carries none
+# holds:       whether some of the response that was sent has yet to be written, or `left` to
+#              be told of it
 # release:     gives the stream back. false to be asked again
 pub rec Wire[S] {
     stage_bytes: usize;
@@ -149,18 +154,23 @@ pub rec Wire[S] {
     closed:      fun(*S, *Request) bool;
     tunnel:      fun(*S, *Request, call.TunnelOwner) bool;
     carry:       fun(*S, *Request) bool;
+    holds:       fun(*S, *Request) bool;
     release:     fun(*S, *Request) bool;
 }
 
 # what every request of a connection is served with
 # ---
-# scope:             the connection's, which outlives its requests
-# source:            where records and stages are borrowed from
-# account:           what they are charged to
-# release_failed:    a request's finalizer or charge failed on its way out
-# tunnel_timeout_ns: how long a tunnel's bytes may stop moving, zero for never
-# tunnels:           where its tunnels are counted
-# drain_at_ns:       when a drain that has begun cuts what is left, zero for none
+# request_timeout_ns: how long a request may stand still where its service does not say,
+#                     zero for ever
+# socket:             what the responses are written to, for a protocol that is not told what
+#                     its clients take. nil for one that calls `moved` for all of it
+# scope:              the connection's, which outlives its requests
+# source:             where records and stages are borrowed from
+# account:            what they are charged to
+# release_failed:     a request's finalizer or charge failed on its way out
+# tunnel_timeout_ns:  how long a tunnel's bytes may stop moving, zero for never
+# tunnels:            where its tunnels are counted
+# drain_at_ns:        when a drain that has begun cuts what is left, zero for none
 pub rec Host {
     plan:               *plan.Plan;
     budgets:            *budget.Set;
@@ -171,6 +181,7 @@ pub rec Host {
     peer:               message.Endpoint;
     local:              message.Endpoint;
     request_timeout_ns: u64;
+    socket:             *hedge_socket.Socket;
     call_memory_bytes:  usize;
     chunks:             *storage.Chunks;
     waker:              io_wake.Waker;
@@ -268,6 +279,8 @@ rec Carried {
 # carries:  what comes on the stream is a tunnel's: of one this request may yet open, or
 #           of the one it has
 # carried:  that tunnel, from just before the head that opens it is sent. nil for none
+# patience: when it is cut. nothing else ends a request for the time it takes
+# turn_ns:  the time of its latest turn
 pub rec Request {
     entry:             table.Entry[Request];
     chunk:             buffers.Chunk;
@@ -286,7 +299,8 @@ pub rec Request {
     stream_released:   bool;
     scope:             cancel.Scope;
     scope_live:        bool;
-    deadline_ns:       u64;
+    patience:          patience.Patience;
+    turn_ns:           u64;
     inbound:           Inbound;
     request:           message.Request;
     response:          message.Response;
@@ -500,8 +514,40 @@ pub fun wants(request: *Request) bool {
         && !body.reader_terminal_state(request.request.body));
 }
 
+# the client took some of the request's answer
+pub fun moved(request: *Request, now: time.Instant) {
+    patience.moved(?request.patience, time.instant_to_nsec(now));
+}
+
+# the host took some of it with a write to `socket`, which has counted it
+pub fun left(request: *Request, now: time.Instant) {
+    patience.left(?request.patience, request.host.socket.flow.written, time.instant_to_nsec(now));
+}
+
+# some of the response was given to a connection that writes it when it can
+fun handed(request: *Request) {
+    if (request.host.socket != nil) { patience.handed(?request.patience, request.turn_ns); }
+}
+
+# whether the request's time has run out, after a look at what its client took of the
+# response while nobody was told
+fun is_over[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) bool {
+    val now_ns: u64 = time.instant_to_nsec(now);
+    if (patience.wants_look(?request.patience, now_ns)) {
+        var reading: patience.Reading = patience.Reading{taken: 0, held: false};
+        var known:   bool             = false;
+        if (request.host.socket != nil && request.patience.out) {
+            known        = hedge_socket.taken(request.host.socket, ?reading.taken);
+            reading.held = wire.holds(session, request);
+        }
+        patience.look(?request.patience, known, reading, now_ns);
+    }
+    ret patience.over(?request.patience, now_ns);
+}
+
 # some of the request's body came, so its client waits for nothing
-pub fun arrived(request: *Request) {
+pub fun arrived(request: *Request, now: time.Instant) {
+    patience.moved(?request.patience, time.instant_to_nsec(now));
     request.inbound.expectation = expect.NONE;
 }
 
@@ -605,13 +651,11 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
     request.host       = host;
     request.generation = generation;
 
-    # the scope has to carry the deadline. the worker's wheel is what enforces it on
-    # a service that submits no io
-    if (host.request_timeout_ns != 0) {
-        request.deadline_ns = clock.after_ns(time.instant_to_nsec(now), host.request_timeout_ns);
-    }
+    # a scope's deadline cannot be put off, so the scope has none and is timed out when the
+    # request's patience is over
+    request.patience = patience.make(host.request_timeout_ns, time.instant_to_nsec(now));
     if (!operation_ok(cancel.make_child(?request.scope, host.scope,
-        clock.deadline(request.deadline_ns)))) { ret false; }
+        opt[time.Instant].none{}))) { ret false; }
     request.scope_live = true;
 
     val taken: declared.Declared = declared.of_request(head.method.kind, head.framing,
@@ -640,7 +684,7 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
         local:      host.local,
         # calendar time: telemetry and caching measure from it
         received_at:   clock.wall(),
-        deadline:      clock.deadline(request.deadline_ns),
+        deadline:      opt[time.Instant].none{},
         request_index: head.index,
     };
     if (!message.init_request(?request.request, head.method, head.target, metadata, head.fields,
@@ -659,7 +703,7 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
     if (!call.make_memory(?request.memory, host.chunks, host.call_memory_bytes)
         || !telemetry_trace.make_root(?request.trace, false)
         || !call.bind(?request.active_call, ?request.exchange, ?request.memory, ?request.trace,
-        host.plan.generation, host.listener_name, host.vouched,
+        ?request.patience, host.plan.generation, host.listener_name, host.vouched,
         io_wake.for_call(host.waker, head.number))) { ret false; }
     if (head.tunnels || request.carries) { call.allow_tunnel(?request.active_call); }
     if (head.refusal != 0)               { call.refuse(?request.active_call, head.refusal); }
@@ -804,6 +848,7 @@ fun begin_response[S](wire: *Wire[S], session: *S, request: *Request) Turn {
         ret begin_response[S](wire, session, request);
     }
     if (sent != SENT_TAKEN) { ret of_sent(sent); }
+    handed(request);
 
     request.phase = PHASE_RESPONDING;
     if (ends || request.carries) { request.phase = PHASE_SETTLING; }
@@ -861,6 +906,7 @@ fun send_piece[S](wire: *Wire[S], session: *S, request: *Request) Turn {
             && !call.records_sent(?request.active_call)) {
             val sent: Sent = wire.file(session, request);
             if (sent == SENT_FAILED) { ret reset_response[S](wire, session, request); }
+            if (sent == SENT_TAKEN)  { handed(request); }
             if (sent != SENT_NONE)   { ret of_sent(sent); }
         }
         val filled: Turn = fill_stage[S](wire, session, request);
@@ -876,6 +922,7 @@ fun send_piece[S](wire: *Wire[S], session: *S, request: *Request) Turn {
             request.stage_length - request.stage_offset);
         if (offered.sent == SENT_FAILED) { ret reset_response[S](wire, session, request); }
         request.stage_offset = request.stage_offset + offered.count;
+        if (offered.count != 0)         { handed(request); }
         if (offered.sent != SENT_TAKEN) { ret of_sent(offered.sent); }
         schedule[S](wire, session, request, true);
         ret TURN_MOVED;
@@ -884,6 +931,7 @@ fun send_piece[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     val sent: Sent = wire.end(session, request);
     if (sent == SENT_FAILED) { ret reset_response[S](wire, session, request); }
     if (sent != SENT_TAKEN)  { ret of_sent(sent); }
+    handed(request);
     request.phase = PHASE_SETTLING;
     schedule[S](wire, session, request, false);
     ret TURN_MOVED;
@@ -995,7 +1043,6 @@ fun begin_tunnel[S](wire: *Wire[S], session: *S, request: *Request, now: time.In
     # a tunnel ends as a stream does, with nothing after its bytes
     request.response.trailers.len = 0;
     request.phase                 = PHASE_TUNNEL;
-    request.deadline_ns           = 0;
     if (!tunnel.begin(?carried.run, tunnel.Opening{
         transport:   ?carried.channel.transport,
         root:        ?carried.channel.root,
@@ -1025,10 +1072,7 @@ fun cut_tunnel[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 # has the time of one to leave
 fun end_tunnel[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
     leave_tunnel(request);
-    if (request.host.request_timeout_ns != 0) {
-        request.deadline_ns = clock.after_ns(time.instant_to_nsec(now),
-            request.host.request_timeout_ns);
-    }
+    moved(request, now);
     request.phase = PHASE_SETTLING;
     if (request.carried.channel.shut) { ret TURN_MOVED; }
     request.phase = PHASE_RESPONDING;
@@ -1142,12 +1186,17 @@ fun release_charge(request: *Request) bool {
 # ---
 # ret: FINISH_OK once it has ended, FINISH_BODY_PENDING while a body still lets go
 pub fun cancel_exchange(request: *Request) exchange.FinishStatus {
+    val parked: bool = request.parked;
     request.parked = false;
     if (!request.live || terminal(request.exchange.state)) { ret exchange.FINISH_OK; }
     val first: bool = !request.cancelling;
     request.cancelling = true;
-    if (first && scope_active(?request.scope)) {
-        ret exchange.cancel_exchange(?request.exchange);
+    if (first) {
+        if (scope_active(?request.scope)) { cancel.cancel(?request.scope); }
+        # a service that waits is entered once more, to see that nobody does for it
+        if (parked) {
+            dispatch.tell_cancelled(request.host.plan, ?request.active_call, ?request.charge);
+        }
     }
     ret exchange.settle_cancellation(?request.exchange);
 }
@@ -1210,6 +1259,14 @@ fun leave[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     ret release[S](wire, session, request);
 }
 
+# whether the service waits for a time that has come. one that does as the request's runs
+# out has the last word
+fun waits_until(request: *Request, now: time.Instant) bool {
+    var at: u64 = 0;
+    ret request.parked && call.wait_deadline(?request.active_call, ?at)
+        && time.instant_to_nsec(now) >= at;
+}
+
 fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
     if (request.phase == PHASE_TUNNEL) {
         ret turn_tunnel[S](wire, session, request, now, wire.schedule == nil);
@@ -1219,10 +1276,17 @@ fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Insta
         ret cancelled[S](wire, session, request);
     }
 
-    # a service that never completes submits no io under the request's scope, so its
-    # deadline is enforced here or not at all
-    if (request.deadline_ns != 0 && time.instant_to_nsec(now) >= request.deadline_ns) {
-        cancel.expire(?request.scope, now);
+    if (is_over[S](wire, session, request, now)) {
+        if (waits_until(request, now)) {
+            val said: Turn = wait_on_service[S](wire, session, request, now);
+            if (said == TURN_GONE || said == TURN_FAILED) { ret said; }
+            # its answer has the time a request has from the start
+            if (!request.parked) {
+                moved(request, now);
+                ret said;
+            }
+        }
+        cancel.timeout(?request.scope);
     }
     if (!scope_active(?request.scope)) {
         if (!wire.reset(session, request, RESET_CANCELLED)) { ret TURN_FAILED; }
@@ -1246,6 +1310,7 @@ fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Insta
 # now: the time of the turn
 # ret: where it is left. a request that is GONE or RETRIES has ended its exchange
 pub fun turn[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
+    request.turn_ns = time.instant_to_nsec(now);
     begin_loan[S](wire, session, request);
     take_body(request, now);
     val stepped: Turn = take_step[S](wire, session, request, now);
@@ -1266,6 +1331,7 @@ pub fun send[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instan
         wire.schedule(session, request, false);
         ret TURN_WAITS;
     }
+    request.turn_ns = time.instant_to_nsec(now);
     begin_loan[S](wire, session, request);
     val stepped: Turn = send_piece[S](wire, session, request);
     if (stepped == TURN_GONE || stepped == TURN_FAILED) { ret stepped; }
@@ -1324,8 +1390,9 @@ pub fun drain(host: *Host, live: *table.Table[Request], drain_at_ns: u64) {
     }
 }
 
-# when the request must have a turn for a deadline alone, zero for never: its own, a
-# parked service's, or its tunnel's
+# when the request must have a turn for a deadline alone, zero for never: its own or a look
+# at what its client took, a parked service's, or its tunnel's. its own may since have been
+# put off, and asking again then tells to when
 pub fun due_of(request: *Request) u64 {
     if (request.phase == PHASE_TUNNEL) {
         val run_due:    u64 = tunnel.due_of(?request.carried.run);
@@ -1336,7 +1403,7 @@ pub fun due_of(request: *Request) u64 {
     if (!request.live || request.lost || request.cancelling || request.phase == PHASE_LEAVING) {
         ret 0;
     }
-    var due:    u64 = request.deadline_ns;
+    var due:    u64 = patience.next(?request.patience);
     var waited: u64 = 0;
     if (request.parked && call.wait_deadline(?request.active_call, ?waited)
         && (due == 0 || waited < due)) { due = waited; }

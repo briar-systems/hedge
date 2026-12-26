@@ -556,6 +556,50 @@ second, with the `connections` and `requests` it refused since the last one.
 `memory_bytes` in it is the most hedge could come to use, as configured or as the
 host says.
 
+## Request timeouts
+
+`server.timeouts.request_ms` is how long a request may stand still, 30000 by default
+(30 seconds), and not how long it may take. Its time starts again whenever some of its
+body arrives and whenever its client takes some of its answer. So a long download, a slow
+upload or a stream goes on for as long as something of it moves, and one that has stopped
+is ended. It is the same for files, cached and compressed answers, applications and proxied
+requests, over HTTP/1.1, HTTP/2 and HTTP/3.
+
+- What counts is what moves of the request itself. Other requests on its connection, pings
+  and window updates do not, and neither does an upload that nobody reads once there is no
+  more room for it.
+- What an upstream takes of a request counts as well.
+- A request that waits for its service to answer moves nothing, so it has `request_ms` for
+  that. A `proxy` service then answers 504, or 408 where the client was to send more. Any
+  other ends its stream, or over HTTP/1.1 its connection, and so does an answer that has
+  begun.
+
+A service may have a time of its own, and 0 is none. That is what a stream needs that is
+silent for long, such as server-sent events or a gRPC call that waits for news:
+
+```toml
+[service.events]
+kind = "proxy"
+upstream = "127.0.0.1:9000"
+request_ms = 0
+```
+
+A connection to an upstream that is not made, or over HTTP/2 not spoken on, within
+`server.timeouts.handshake_ms` is given up whatever the service's time is.
+
+`server.timeouts.write_ms`, 30000 by default, is how long a write to a client may wait
+without the client taking any of what is on its way to it. The connection is then closed,
+with all requests on it. It holds for a service without a time of its own too. A tunnel
+has `tunnel_ms` in its place.
+
+A server's host takes an answer in long before a slow client has it, so hedge asks the host
+how much of it the client took, a few times at growing intervals while there is some on its
+way. A client that is slow is never cut for that, and one that has stopped may be cut late
+by up to a quarter of the time. On Windows, and on a listener with `transport = "local"`, the host does
+not say. There only an ended write counts, so a client needs to take what the host holds for
+it, up to a few megabytes, within the time. What a client has received and not yet used
+counts as taken everywhere.
+
 ## Budgets
 
 A named `budget` carries four bounds, and a listener that names one is held to
@@ -700,11 +744,12 @@ did not. A request with a transfer coding other than `chunked` is answered 501.
   and `Connection: close` gets no more of the body either.
 - When a client breaks its body off, or sends more than
   `server.limits.max_body_bytes`, after the answer began, the answer breaks off too.
-- The whole exchange, streaming included, has `server.timeouts.request_ms`
-  (default 30000, 30 seconds). A service with long streams needs more.
-- A client that stops sending is answered 408 once half of the request's
-  remaining time has passed with no more of the body. That does not count
+- A client that stops sending is answered 408 once `request_ms` has passed with no
+  more of the body (see [Request timeouts](#request-timeouts)). That does not count
   against the upstream.
+- An upstream that stops taking the body, or has all of it and does not answer, is
+  given up after half of the time the request has left, and the request is answered
+  504.
 
 ### Proxied trailers
 

@@ -12,9 +12,11 @@ use hedge.clock;
 use hedge.config.lanes;
 use hedge.config.schema;
 use hedge.dispatch.call;
+use hedge.dispatch.patience;
 use hedge.dispatch.plan;
 use hedge.listener;
 use hedge.memory;
+use hedge.outflow;
 use hedge.protocol.declared;
 use hedge.protocol.driver;
 use hedge.protocol.h2;
@@ -164,7 +166,8 @@ pub rec Config {
     call_memory_bytes:   usize;
     memory_budgets:      memory.Budgets;
     # how long a connection may wait on memory before it is shed
-    memory_wait_ns: u64;
+    memory_wait_ns:   u64;
+    write_timeout_ns: u64;
     # how long a tunnel's bytes may stop moving before it is cut, zero for never
     tunnel_timeout_ns: u64;
 }
@@ -183,9 +186,11 @@ pub fun config_from(graph: *schema.Graph) Config {
     engine.slot_lane          = memory.LANE_REQUEST;
     engine.connection_lane    = memory.LANE_IO;
     engine.header_timeout_ns  = graph.timeouts.header_ms * 1000000;
-    engine.request_timeout_ns = graph.timeouts.request_ms * 1000000;
+    # when a request has taken too long is its driver's to say, and how long a write may
+    # take this connection's, over every protocol
+    engine.request_timeout_ns = 0;
     engine.idle_timeout_ns    = graph.timeouts.keep_alive_ms * 1000000;
-    engine.write_timeout_ns   = graph.timeouts.write_ms * 1000000;
+    engine.write_timeout_ns   = 0;
     engine.linger_timeout_ns  = graph.timeouts.linger_ms * 1000000;
     # a connection lives until its peer closes it or a configured timeout ends
     # it, never for a fixed lifetime (#294)
@@ -196,6 +201,7 @@ pub fun config_from(graph: *schema.Graph) Config {
         call_memory_bytes:   graph.limits.call_memory_bytes,
         memory_budgets:      lanes.budgets(?graph.limits),
         memory_wait_ns:      graph.timeouts.header_ms * 1000000,
+        write_timeout_ns:    graph.timeouts.write_ms * 1000000,
         tunnel_timeout_ns:   graph.timeouts.tunnel_ms * 1000000};
 }
 
@@ -257,8 +263,10 @@ pub rec Connection {
     account_live:       bool;
     refused_memory:     bool;
     memory_deadline_ns: u64;
-    memory_expired:     bool;
-    file_sends:         u64;
+    # how long what is written may wait for the peer
+    stall:          outflow.Stall;
+    memory_expired: bool;
+    file_sends:     u64;
     # what every request is served with, once the protocol is known
     host: driver.Host;
     # the HTTP/1.1 request being served, and whether there is one
@@ -490,11 +498,23 @@ pub fun translate(settled: *transport.Completion, source: io_runtime.Completion,
     ret true;
 }
 
+# settles an operation the HTTP/1.1 engine started. what a write took is of the one request
+# there is, and the host has counted it by now
+fun complete_engine(owner: *Connection, settled: *transport.Completion,
+    now: time.Instant) connection.Event {
+    if (settled.kind == transport.WRITE && settled.count != 0 && owner.exchange_live) {
+        driver.left(?owner.active, now);
+    }
+    ret connection.complete_io(?owner.engine, settled, now);
+}
+
 # one completion belongs to exactly one connection and settles exactly one operation
 fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion) {
     val owner: *Connection = context::*Connection;
     if (owner == nil || !owner.initialized || !owner.engine_live) { ret; }
     fin { notify(owner); }
+    var source: io_runtime.Completion = completion;
+    hedge_socket.settled(?owner.socket, ?source);
     var settled: transport.Completion;
     if (!translate(?settled, completion, token_context)) { ret; }
     val now: time.Instant = clock.instant();
@@ -514,7 +534,7 @@ fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion
     # complete_io settles the transport slot and advances the engine, so the event
     # it returns is the next event this connection will ever produce. dropping it
     # would silently skip a request.
-    val event: connection.Event = connection.complete_io(?owner.engine, ?settled, now);
+    val event: connection.Event = complete_engine(owner, ?settled, now);
     if (!runnable(owner)) { ret; }
     apply(owner, event, now);
     if (runnable(owner)) { advance(owner, now); }
@@ -761,6 +781,7 @@ pub fun make(
     # never holds one. a refusal here is admission turning the connection away
     owner.memory_deadline_ns = 0;
     owner.memory_expired     = false;
+    owner.stall              = outflow.make_stall(configured.write_timeout_ns);
     memory.borrower(?owner.borrower, pool, waker.owner, 0,
         memory.widened(configured.memory_budgets,
         hedge_tls.lane_growth(hedge_tls.policy_at(policy))));
@@ -869,6 +890,9 @@ pub fun next_deadline(owner: *Connection, output: *u64) bool {
     if (owner.memory_deadline_ns != 0) {
         found = earliest(found, owner.memory_deadline_ns, output);
     }
+    if (times_writes(owner) && outflow.due(?owner.stall) != 0) {
+        found = earliest(found, outflow.due(?owner.stall), output);
+    }
     if (tunnel.due_of(?owner.tunnel) != 0) {
         found = earliest(found, tunnel.due_of(?owner.tunnel), output);
     }
@@ -903,6 +927,7 @@ pub fun expire(owner: *Connection, now_ns: u64) {
         tunnel.abandon(?owner.tunnel);
         owner.state = FAILED;
     }
+    if (times_writes(owner)) { watch_write(owner, now_ns); }
     # shedding a connection that cannot get memory is deliberate: under
     # pressure the pool is kept for the connections that can still finish
     if (owner.memory_deadline_ns != 0 && now_ns >= owner.memory_deadline_ns
@@ -911,6 +936,25 @@ pub fun expire(owner: *Connection, now_ns: u64) {
         shed_for_memory(owner);
         owner.state = FAILED;
     }
+}
+
+# a handshake and a tunnel have times of their own
+fun times_writes(owner: *Connection) bool {
+    ret owner.engine_live && !owner.tunnel_open && owner.stall.live;
+}
+
+# end a connection whose peer takes nothing of what is written to it. its engine closes it
+# once its scope is over
+fun watch_write(owner: *Connection, now_ns: u64) {
+    val clock: *patience.Patience = ?owner.stall.clock;
+    if (patience.wants_look(clock, now_ns)) {
+        var reading: patience.Reading = patience.Reading{taken: 0, held: true};
+        val known:   bool             = hedge_socket.taken(?owner.socket, ?reading.taken);
+        patience.look(clock, known, reading, now_ns);
+    }
+    if (!patience.over(clock, now_ns)) { ret; }
+    owner.stall.live = false;
+    cancel.timeout(?owner.engine_scope);
 }
 
 fun shed_for_memory(owner: *Connection) {
@@ -1022,6 +1066,7 @@ fun bind_host(owner: *Connection) {
         local: endpoint_metadata(owner.local_kind, ?owner.local_text[0], owner.local_len,
             owner.local_port),
         request_timeout_ns: owner.configured.request_timeout_ns,
+        socket:             ?owner.socket,
         call_memory_bytes:  owner.configured.call_memory_bytes,
         chunks:             ?owner.shared.chunks,
         waker:              owner.waker,
@@ -1066,10 +1111,8 @@ fun start_engine(owner: *Connection, now: time.Instant) Step {
         }
         if (!h2.begin(h2_of(owner), ?owner.channel, ?owner.host, owner.configured.max_streams,
             h2.Timeouts{header_ns: owner.configured.engine.header_timeout_ns,
-            request_ns: owner.configured.engine.request_timeout_ns,
-            idle_ns:    owner.configured.engine.idle_timeout_ns,
-            write_ns:   owner.configured.engine.write_timeout_ns,
-            linger_ns:  owner.configured.engine.linger_timeout_ns}, now)) {
+            idle_ns:   owner.configured.engine.idle_timeout_ns,
+            linger_ns: owner.configured.engine.linger_timeout_ns}, now)) {
             ret refuse(owner, prologue.REFUSED_UNBOUND);
         }
         owner.engine_live = true;
@@ -1116,6 +1159,7 @@ fun settle_secure(context: ptr, token_context: usize,
         ret;
     }
     var settled: io_runtime.Completion = completion;
+    hedge_socket.settled(?owner.socket, ?settled);
     secure.accept(owner.session, ?settled);
 }
 
@@ -1302,7 +1346,7 @@ fun runnable(owner: *Connection) bool {
 # starts what the engine has to write
 fun flush(owner: *Connection) {
     if (owner.engine.write_length != 0 && !owner.engine.write_pending) {
-        connection.submit_write(?owner.engine, clock.instant());
+        connection.submit_write(?owner.engine, owner.now);
     }
 }
 
@@ -1432,8 +1476,11 @@ fun wire_end(owner: *Connection, request: *driver.Request) driver.Sent {
 
 # the engine marks a response complete when its last write settles
 fun wire_left(owner: *Connection, request: *driver.Request) bool {
-    ret owner.engine_slots[request.id::usize].outbound_complete
-        && !owner.engine.write_pending && owner.engine.write_length == 0;
+    ret owner.engine_slots[request.id::usize].outbound_complete && !wire_holds(owner, request);
+}
+
+fun wire_holds(owner: *Connection, request: *driver.Request) bool {
+    ret owner.engine.write_pending || owner.engine.write_length != 0;
 }
 
 # nothing but the end of the connection ends a response that is not whole
@@ -1477,6 +1524,7 @@ val WIRE: driver.Wire[Connection] = driver.Wire[Connection]{
     reset:       wire_reset,
     closed:      wire_closed,
     tunnel:      wire_tunnel,
+    holds:       wire_holds,
     release:     wire_release,
 };
 
@@ -1530,13 +1578,14 @@ fun turn_exchange(owner: *Connection, now: time.Instant) Step {
 }
 
 # the request's body has ended, with the trailers that came behind it
-fun end_inbound(owner: *Connection, slot: usize) Step {
+fun end_inbound(owner: *Connection, slot: usize, now: time.Instant) Step {
     val parsed: *parser.Parsed = connection.parsed(?owner.engine, slot);
     if (parsed != nil && parsed.trailers.len != 0 && !driver.take_trailers(?owner.active,
         parsed.trailers.items, parsed.trailers.len)) {
         owner.state = FAILED;
         ret STEP_ERROR;
     }
+    driver.arrived(?owner.active, now);
     driver.ended(?owner.active);
     ret STEP_PROGRESS;
 }
@@ -1575,7 +1624,7 @@ fun begin_rejection(owner: *Connection, slot: usize, now: time.Instant) Step {
 fun pump_rejection(owner: *Connection, now: time.Instant) Step {
     if (owner.engine.write_pending) { ret STEP_BLOCKED; }
     if (owner.engine.write_length != 0) {
-        if (!connection.submit_write(?owner.engine, clock.instant())) {
+        if (!connection.submit_write(?owner.engine, now)) {
             owner.state = FAILED;
             ret STEP_ERROR;
         }
@@ -1654,8 +1703,8 @@ fun apply(owner: *Connection, event: connection.Event, now: time.Instant) Step {
         ret start_slot(owner, event.slot, now);
     }
     if (!owner.exchange_live)                            { ret STEP_PROGRESS; }
-    if (event.kind == connection.EVENT_REQUEST_BODY)     { driver.arrived(?owner.active); }
-    if (event.kind == connection.EVENT_REQUEST_COMPLETE) { ret end_inbound(owner, event.slot); }
+    if (event.kind == connection.EVENT_REQUEST_BODY)     { driver.arrived(?owner.active, now); }
+    if (event.kind == connection.EVENT_REQUEST_COMPLETE) { ret end_inbound(owner, event.slot, now); }
     ret STEP_PROGRESS;
 }
 
@@ -1754,8 +1803,7 @@ pub fun step(owner: *Connection, now: time.Instant) Step {
                 }
             }
             or (!route_tunnel_io(owner, ?settled, now)) {
-                val event: connection.Event = connection.complete_io(?owner.engine,
-                    ?settled, now);
+                val event: connection.Event = complete_engine(owner, ?settled, now);
                 if (runnable(owner)) { apply(owner, event, now); }
             }
             secure.drive(owner.session);
@@ -1838,6 +1886,7 @@ pub fun step(owner: *Connection, now: time.Instant) Step {
 pub fun advance(owner: *Connection, now: time.Instant) Step {
     if (owner == nil || !owner.initialized) { ret STEP_ERROR; }
     fin { track_memory(owner, now); }
+    fin { outflow.follow(?owner.stall, ?owner.socket.flow, time.instant_to_nsec(now)); }
     # what the engines submit to the secure channel while this runs is started
     # here, and whatever is left unstarted queues the connection again
     if (!secure.absent(owner.session)) { secure.begin_step(owner.session); }
