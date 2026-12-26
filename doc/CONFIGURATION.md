@@ -676,8 +676,11 @@ did not. A request with a transfer coding other than `chunked` is answered 501.
 ### Upstream connections
 
 A `proxy` service keeps the connections it opens to its upstreams in a pool and
-sends each later request to the same upstream over an idle one. Two settings
-decide how long a pooled connection is kept:
+sends each later request to the same upstream over an idle one. It opens as many
+as there are requests in flight. To keep fewer in flight, name a budget on the
+service and set its `concurrency`. When the host has no memory or no open files
+left for another, the request is answered `503 Service Unavailable` and the idle
+ones are closed. Two settings decide how long a pooled connection is kept:
 
 ```toml
 [service.api]

@@ -82,6 +82,23 @@ pub val STEP_HEADERS:  Step = 4;
 pub val STEP_DONE:     Step = 5;
 pub val STEP_ERROR:    Step = 6;
 
+# how opening a connection went
+pub def Made: u8;
+pub val MADE: Made = 1;
+# this host has no memory or no descriptor for one, which is not the upstream's doing
+pub val MADE_EXHAUSTED: Made = 2;
+pub val MADE_FAILED:    Made = 3;
+
+# links that wait for the proxy plane to visit them, a link on one queue at most
+# ---
+# plane: woken when a link moves
+pub rec Queue {
+    head:  *Link;
+    tail:  *Link;
+    count: usize;
+    plane: wake.Waker;
+}
+
 pub rec Link {
     state:           State;
     upstream:        usize;
@@ -126,19 +143,62 @@ pub rec Link {
     configured:       engine_h1.Config;
     lifetime_ns:      opt[u64];
     retire:           http_deadline.Deadline;
-    # the plane is woken on every completion, so a link that moved is
-    # stepped on the worker's next turn rather than at its next deadline
-    plane:              wake.Waker;
+    # the queue a link that moved joins, so the worker's next turn steps it, and
+    # the queue it is on
+    moved:  *Queue;
+    queue:  *Queue;
+    ahead:  *Link;
+    behind: *Link;
+    # the last step stopped for want of memory
+    starving:           bool;
     initialized:        bool;
     close_started:      bool;
     close_failed:       bool;
     engine_close_owned: bool;
 }
 
+pub fun no_queue() Queue {
+    ret Queue{head: nil, tail: nil, count: 0, plane: wake.no_waker()};
+}
+
+# take a link off the queue it is on
+pub fun leave(link: *Link) {
+    val queue: *Queue = link.queue;
+    if (queue == nil)       { ret; }
+    if (link.ahead != nil)  { link.ahead.behind = link.behind; }
+    or                      { queue.head = link.behind; }
+    if (link.behind != nil) { link.behind.ahead = link.ahead; }
+    or                      { queue.tail = link.ahead; }
+    link.queue  = nil;
+    link.ahead  = nil;
+    link.behind = nil;
+    queue.count = queue.count - 1;
+}
+
+# put a link at the end of `queue`, unless it already waits there
+pub fun join(link: *Link, queue: *Queue) {
+    if (link.queue == queue) { ret; }
+    leave(link);
+    link.queue  = queue;
+    link.ahead  = queue.tail;
+    link.behind = nil;
+    if (queue.tail != nil) { queue.tail.behind = link; }
+    or                     { queue.head = link; }
+    queue.tail  = link;
+    queue.count = queue.count + 1;
+}
+
+# have the plane visit a link on its next turn
+pub fun stir(link: *Link) {
+    if (link.moved == nil) { ret; }
+    join(link, link.moved);
+    wake.wake(?link.moved.plane);
+}
+
 fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion) {
     val link: *Link = context::*Link;
     if (link == nil || !link.initialized) { ret; }
-    wake.wake(?link.plane);
+    stir(link);
     var settled: transport.Completion;
     if (!connection.translate(?settled, completion, token_context)) { ret; }
     val was_closing: bool            = link.state == CLOSING;
@@ -211,7 +271,7 @@ fun connect_settled(context: ptr, token_context: usize, completion: io_runtime.C
     if (link == nil || !link.connect_pending
         || token_context::u64 != link.generation) { ret; }
     link.connect_pending = false;
-    wake.wake(?link.plane);
+    stir(link);
     if (completion.has_error) {
         link.connect_failed = true;
         if (link.state != CLOSING) { link.state = FAILED; }
@@ -253,22 +313,10 @@ pub fun link_config(base: engine_h1.Config, reuse: Reuse) engine_h1.Config {
     ret configured;
 }
 
-pub fun free(link: *Link) bool {
-    ret link != nil && link.state == FREE && !link.leased;
-}
-
-# an idle link keeps its connected socket for the next request to the same upstream
-pub fun idle_for(link: *Link, upstream_index: usize) bool {
-    ret link != nil && link.state == IDLE && !link.leased && link.initialized
-        && link.upstream == upstream_index
-        && link.engine.state == engine_h1.OPEN;
-}
-
 # take an idle connection for one more exchange
 pub fun lease(link: *Link) bool {
     if (link == nil || link.state != IDLE || link.leased) { ret false; }
     link.leased           = true;
-    link.generation       = link.generation + 1;
     link.reusable         = false;
     link.slot             = engine_h1.NO_SLOT;
     link.have_headers     = false;
@@ -295,18 +343,38 @@ pub fun release_idle(link: *Link, now: time.Instant) bool {
     ret true;
 }
 
-# the account is opened under an owner no protocol routes: the pool waking it
-# only gives the worker a turn, and every turn drives the links
+# a link nothing has been opened on. `generation` tells it from every other link
+# its record held
+pub fun reset(link: *Link, moved: *Queue, generation: u64) {
+    link.state              = FREE;
+    link.generation         = generation;
+    link.leased             = false;
+    link.moved              = moved;
+    link.queue              = nil;
+    link.ahead              = nil;
+    link.behind             = nil;
+    link.starving           = false;
+    link.initialized        = false;
+    link.has_stream         = false;
+    link.connect_pending    = false;
+    link.scopes_live        = false;
+    link.account_live       = false;
+    link.close_started      = false;
+    link.close_failed       = false;
+    link.engine_close_owned = false;
+}
+
+# open a connection on a link `reset` prepared
+#
+# the account is opened under the plane's owner, since the pool waking it only
+# gives the plane a turn, and the plane then visits every link that starves
 pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
-    budgets: memory.Budgets, plane: wake.Waker, upstream: usize,
-    endpoint: ip.Endpoint, configured: engine_h1.Config, reuse: Reuse,
-    now: time.Instant) bool {
-    if (link == nil || driver == nil || pool == nil) { ret false; }
-    link.plane              = plane;
+    budgets: memory.Budgets, upstream: usize, endpoint: ip.Endpoint,
+    configured: engine_h1.Config, reuse: Reuse, now: time.Instant) Made {
+    if (link == nil || driver == nil || pool == nil || link.moved == nil) { ret MADE_FAILED; }
     link.account_live       = false;
     link.state              = CONNECTING;
     link.upstream           = upstream;
-    link.generation         = link.generation + 1;
     link.leased             = true;
     link.reusable           = false;
     link.endpoint           = endpoint;
@@ -333,20 +401,21 @@ pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
     link.connect_binding    = io_route.make((link)::ptr, connect_settled, link.generation::usize);
     if (!operation_ok(cancel.make_root(?link.operation_root, opt[time.Instant].none{}))
         || !operation_ok(cancel.make_root(?link.control_scope, opt[time.Instant].none{}))
-        || !operation_ok(cancel.make_child(?link.engine_scope, ?link.operation_root, opt[time.Instant].none{}))) { ret false; }
+        || !operation_ok(cancel.make_child(?link.engine_scope, ?link.operation_root, opt[time.Instant].none{}))) { ret MADE_FAILED; }
     link.scopes_live = true;
-    memory.borrower(?link.borrower, pool, link.plane.owner, 0, budgets);
-    if (!memory.open(?link.borrower, ?link.account)) { ret false; }
+    memory.borrower(?link.borrower, pool, link.moved.plane.owner, 0, budgets);
+    if (!memory.open(?link.borrower, ?link.account)) { ret MADE_EXHAUSTED; }
     link.source       = memory.borrowed_source(?link.borrower);
     link.account_live = true;
     val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_connect(
         driver, ?link.operation_root, endpoint, io_route.context(?link.connect_binding));
     if (sel submitted.err) {
         link.state = FAILED;
-        ret false;
+        if (submitted.err.kind == io_error.RESOURCE_EXHAUSTED) { ret MADE_EXHAUSTED; }
+        ret MADE_FAILED;
     }
     link.connect_pending = true;
-    ret true;
+    ret MADE;
 }
 
 # bind the transport and engine once the socket exists
@@ -443,7 +512,10 @@ fun step_outbound(link: *Link) Step {
         link.state = FAILED;
         ret STEP_ERROR;
     }
-    if (offered.status == engine_h1.OFFER_BLOCKED) { ret STEP_BLOCKED; }
+    if (offered.status == engine_h1.OFFER_BLOCKED) {
+        link.starving = offered.error == engine_h1.ERROR_MEMORY;
+        ret STEP_BLOCKED;
+    }
     link.body_offset = link.body_offset + offered.consumed;
     if (link.engine.write_length != 0) { engine_h1.submit_write(?link.engine); }
     # the head is out and the body has yet to continue
@@ -500,9 +572,15 @@ pub fun response(link: *Link) *parser.Parsed {
     ret engine_h1.parsed(?link.engine, link.slot);
 }
 
+# whether the last step stopped for want of memory
+pub fun starved(link: *Link) bool {
+    ret link != nil && link.starving;
+}
+
 # drive the upstream leg one step
 pub fun step(link: *Link, now: time.Instant) Step {
     if (link == nil) { ret STEP_ERROR; }
+    link.starving = false;
     if (link.state == CLOSING) {
         if (close(link))                             { ret STEP_DONE; }
         if (link.close_failed && link.state == FREE) { ret STEP_ERROR; }
@@ -547,8 +625,11 @@ pub fun step(link: *Link, now: time.Instant) Step {
             engine_h1.submit_read(?link.engine);
             ret STEP_BLOCKED;
         }
-        if (event.kind == engine_h1.EVENT_NONE
-            || event.kind == engine_h1.EVENT_MEMORY_BLOCKED) { ret STEP_BLOCKED; }
+        if (event.kind == engine_h1.EVENT_MEMORY_BLOCKED) {
+            link.starving = true;
+            ret STEP_BLOCKED;
+        }
+        if (event.kind == engine_h1.EVENT_NONE) { ret STEP_BLOCKED; }
         absorb(link, event);
         if (link.state == FAILED) { ret STEP_ERROR; }
         if (event.kind == engine_h1.EVENT_RESPONSE_HEADERS) {
@@ -588,12 +669,6 @@ pub fun take_body(link: *Link, output: *u8, capacity: usize, produced: *usize,
     link.reported_held = link.engine.held_length;
     @produced          = count;
     @complete          = link.inbound_complete && link.engine.held_length == 0;
-    ret true;
-}
-
-pub fun release(link: *Link) bool {
-    if (link == nil) { ret false; }
-    close(link);
     ret true;
 }
 
@@ -653,16 +728,14 @@ pub fun close(link: *Link) bool {
 
 # the earliest engine deadline of a live link, as monotonic nanoseconds
 pub fun deadline(link: *Link, at_ns: *u64) bool {
-    if (link == nil || link.state == FREE) { ret false; }
+    # a link that ended or comes down waits for nothing its engine would time out
+    if (link == nil || !link.initialized || link.state == FAILED || link.state == DONE
+        || link.state == CLOSING) { ret false; }
     var next: engine_h1.Deadline = engine_h1.next_deadline(?link.engine);
     if (link.state == IDLE) { next = http_deadline.earlier(next, link.retire); }
     if (!next.active)       { ret false; }
     @at_ns = time.instant_to_nsec(next.at);
     ret true;
-}
-
-pub fun closing(link: *Link) bool {
-    ret link != nil && link.state == CLOSING;
 }
 
 pub fun teardown_failed(link: *Link) bool {
