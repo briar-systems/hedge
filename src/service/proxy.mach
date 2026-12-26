@@ -8,6 +8,7 @@
 use hedge.clock;
 use hedge.config.schema;
 use hedge.dispatch.call;
+use hedge.dispatch.patience;
 use hedge_memory: hedge.memory;
 use hedge.proxy.fault;
 use hedge.proxy.forward;
@@ -82,16 +83,16 @@ pub rec Attempt {
     # the request on its link, and the upstream's answer
     exchange: link.Exchange;
     # the link was opened for an earlier request
-    reused:           bool;
-    attempts:         usize;
-    replay:           forward.Replay;
-    framing:          forward.Framing;
-    websocket:        websocket.Opening;
-    has_deadline:     bool;
-    attempt_deadline: time.Instant;
-    attempt_scope:    cancel.Scope;
-    scope_live:       bool;
-    outbound:         field.Fields;
+    reused:    bool;
+    attempts:  usize;
+    replay:    forward.Replay;
+    framing:   forward.Framing;
+    websocket: websocket.Opening;
+    # how long the upstream may take nothing of the request and answer nothing
+    clock:         patience.Patience;
+    attempt_scope: cancel.Scope;
+    scope_live:    bool;
+    outbound:      field.Fields;
     # what follows the request's body, once that has been read
     trailers:    field.Fields;
     forwarded:   [forward.MAX_FORWARDED_BYTES]u8;
@@ -316,8 +317,37 @@ pub fun poll(context: ptr, now: time.Instant) bool {
 fun park_attempt(attempt: *Attempt, active: *call.Call,
     wait: call.Wait) exchange.ServiceStatus {
     var deadline_ns: u64 = 0;
-    if (attempt.has_deadline) { deadline_ns = time.instant_to_nsec(attempt.attempt_deadline); }
+    var at:          time.Instant;
+    if (deadline_of(attempt, active, ?at)) { deadline_ns = time.instant_to_nsec(at); }
     ret call.park(active, wait, deadline_ns);
+}
+
+# when the attempt is given up. an upstream has a share of the request's time, so that
+# another can still be asked or the client answered, and a client that is waited for has
+# all of it
+fun deadline_of(attempt: *Attempt, active: *call.Call, output: *time.Instant) bool {
+    if (attempt.request_token != 0) { ret call.deadline(active, output); }
+    val at: u64 = patience.next(?attempt.clock);
+    @output = time.instant_from_nsec(at);
+    ret at != 0;
+}
+
+fun is_late(attempt: *Attempt, active: *call.Call, now: time.Instant) bool {
+    if (attempt.request_token != 0) {
+        var at: time.Instant;
+        ret call.deadline(active, ?at) && clock.between_ns(now, at) == 0;
+    }
+    val now_ns: u64 = time.instant_to_nsec(now);
+    if (patience.wants_look(?attempt.clock, now_ns)) { link.look(?attempt.exchange, now); }
+    ret patience.over(?attempt.clock, now_ns);
+}
+
+# what the upstream takes of the request is as much the request's as what its client sends
+fun look_upstream(context: ptr, now_ns: u64, moved_ns: *u64) bool {
+    val attempt: *Attempt = context::*Attempt;
+    link.look(?attempt.exchange, time.instant_from_nsec(now_ns));
+    @moved_ns = attempt.clock.moved_ns;
+    ret attempt.clock.out || !attempt.exchange.sent;
 }
 
 # a record for one request's state, nil where there is no memory for it
@@ -421,6 +451,7 @@ fun upstream_finish(context: ptr, mode: body.Mode, trailers: *field.Fields) body
         # the time ran out on the upstream only where it was what the reader waited for
         if (mode == body.TIMEOUT && state.pending_token != 0) {
             report_fault(state.attempt, state.attempt.owner_call, fault.RESPONSE_TIMED_OUT);
+            link.doubt(?state.attempt.exchange, clock.instant());
         }
         let_go(state.attempt, clock.instant());
         if (state.attempt.exchange.ended) { reuse = body.REUSE_ALLOWED; }
@@ -462,18 +493,12 @@ test regression__release_keeps_attempt_live {
 
 # --- deadlines ---
 
-# one attempt gets a child of the request deadline, never a fresh full one
-pub fun attempt_deadline(now: time.Instant, request_deadline: opt[time.Instant],
-    output: *time.Instant) bool {
-    if (output == nil || !(sel request_deadline.some)) { ret false; }
-    var remaining: u64 = 0;
-    if (sel request_deadline.some) { remaining = clock.between_ns(now, request_deadline.some); }
-    if (remaining == 0)            { ret false; }
+# what one attempt gets of the time its request has left, never a fresh full one
+fun share_of(remaining: u64) u64 {
     var share: u64 = remaining / ATTEMPT_DENOMINATOR * ATTEMPT_NUMERATOR;
     if (share < MIN_ATTEMPT_NS) { share = remaining; }
     if (share > remaining)      { share = remaining; }
-    @output = clock.after(now, share);
-    ret true;
+    ret share;
 }
 
 # --- the handler ---
@@ -649,7 +674,8 @@ fun begin_attempt(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         settle_attempt(attempt, upstream.ABANDONED, now);
         ret bad_gateway(active, status.BAD_GATEWAY);
     }
-    link.prepare(?attempt.exchange, request, attempt.waker);
+    link.prepare(?attempt.exchange, request, attempt.waker, ?attempt.clock);
+    call.watch(active, (attempt)::ptr, look_upstream, now);
     val made: link.Made = links.carry(?runtime.links, ?attempt.route.shelves[selection.index],
         ?attempt.exchange, chosen.endpoint, now, ?attempt.reused);
     if (attempt.reused) { runtime.total_reused = runtime.total_reused + 1; }
@@ -670,6 +696,7 @@ fun begin_attempt(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
 # nothing of its health, unless it could not be reached at all, and neither does one this
 # host had no memory for
 fun verdict(failure: *link.Failure) upstream.Outcome {
+    if (failure.reason == fault.CONNECT_TIMED_OUT)                  { ret upstream.TIMEOUT; }
     if (failure.reason == fault.CONNECT_FAILED)                     { ret upstream.FAILURE; }
     if (failure.unseen || failure.reason == fault.OUT_OF_RESOURCES) { ret upstream.ABANDONED; }
     ret upstream.FAILURE;
@@ -695,7 +722,9 @@ fun fail_over(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
 
     attempt.phase = PHASE_SETTLED;
     call.note_head_fault(active, failure.head);
-    ret bad_gateway(active, status.BAD_GATEWAY);
+    var code: status.Status = status.BAD_GATEWAY;
+    if (failure.reason == fault.CONNECT_TIMED_OUT) { code = status.GATEWAY_TIMEOUT; }
+    ret bad_gateway(active, code);
 }
 
 # what an attempt that ran out of time was waiting for
@@ -739,13 +768,17 @@ fun timed_out(active: *call.Call) bool {
 fun finish_attempt(context: ptr, active: *call.Call) bool {
     val attempt: *Attempt = context::*Attempt;
     if (attempt == nil || !attempt.live) { ret false; }
+    call.unwatch(active);
     val owned: bool = attempt.owner_call == active
         && active != nil && active.exchange != nil
         && attempt.owner_generation == active.exchange.generation;
     if (attempt.selection.admission == upstream.ADMITTED) {
         var outcome: upstream.Outcome = upstream.FAILURE;
         if (client_ended(attempt, active)) { outcome = upstream.ABANDONED; }
-        or (timed_out(active))             { report_fault(attempt, active, overdue(attempt)); }
+        or (timed_out(active)) {
+            report_fault(attempt, active, overdue(attempt));
+            link.doubt(?attempt.exchange, clock.instant());
+        }
         upstream.release(?attempt.route.pool, attempt.selection.index,
             outcome, clock.instant());
         attempt.selection.admission = upstream.NO_UPSTREAM;
@@ -904,6 +937,8 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         || binding.runtime.quiescing) {
         ret bad_gateway(active, status.INTERNAL_SERVER_ERROR);
     }
+    # the finalizer gives the attempt up, and says what it was waiting for
+    if (call.cancelled(active)) { ret exchange.SERVICE_FAILED; }
     val runtime: *Runtime = binding.runtime;
     if (runtime.driver == nil) { ret bad_gateway(active, status.INTERNAL_SERVER_ERROR); }
     val framing: forward.Framing = forward.classify_framing(call.request(active), false);
@@ -964,10 +999,14 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
 }
 
 # an attempt's share of the time left starts again with every piece of body that
-# moves, since a client may take most of its request's time to send one
+# moves
 fun arm_deadline(attempt: *Attempt, active: *call.Call, now: time.Instant) {
-    attempt.has_deadline = attempt_deadline(now,
-        call.request(active).metadata.deadline, ?attempt.attempt_deadline);
+    var at: time.Instant;
+    attempt.clock.limit_ns = 0;
+    if (call.deadline(active, ?at)) {
+        attempt.clock.limit_ns = share_of(clock.between_ns(now, at));
+    }
+    patience.moved(?attempt.clock, time.instant_to_nsec(now));
 }
 
 # the most pieces of a body that one turn sends on
@@ -1052,6 +1091,7 @@ fun feed(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     val room: *u8 = stage_of(attempt);
     if (!link.offer_body(?attempt.exchange, ?room[attempt.staged_at], attempt.staged_length,
         attempt.drained, now)) { ret FEED_FAILED; }
+    call.watch(active, (attempt)::ptr, look_upstream, now);
     ret FEED_MOVED;
 }
 
@@ -1090,7 +1130,7 @@ fun keep_feeding(context: ptr, active: *call.Call, now: time.Instant) bool {
 # none is awaited before an upstream is given a body to expect
 fun await_body(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     now: time.Instant) exchange.ServiceStatus {
-    if (attempt.has_deadline && clock.between_ns(now, attempt.attempt_deadline) == 0) {
+    if (is_late(attempt, active, now)) {
         ret abandon_upload(attempt, active, status.REQUEST_TIMEOUT, now);
     }
     val gathered: Feed = gather(attempt, active, now);
@@ -1128,11 +1168,12 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     if (attempt.phase == PHASE_STREAM || attempt.phase == PHASE_SETTLED) {
         ret exchange.SERVICE_COMPLETE;
     }
-    if (attempt.has_deadline && clock.between_ns(now, attempt.attempt_deadline) == 0) {
+    if (is_late(attempt, active, now)) {
         if (attempt.request_token != 0) {
             ret abandon_upload(attempt, active, status.REQUEST_TIMEOUT, now);
         }
         report_fault(attempt, active, overdue(attempt));
+        link.doubt(?attempt.exchange, now);
         settle_attempt(attempt, upstream.TIMEOUT, now);
         attempt.phase = PHASE_SETTLED;
         ret bad_gateway(active, status.GATEWAY_TIMEOUT);

@@ -16,8 +16,10 @@
 use hedge.clock;
 use hedge.connection;
 use hedge.dispatch.call;
+use hedge.dispatch.patience;
 use hedge.listener;
 use hedge.memory;
+use hedge.outflow;
 use hedge.protocol.requests;
 use hedge.proxy.fault;
 use http_deadline: http.core.deadline;
@@ -202,6 +204,7 @@ pub rec Failure {
 # before, after: its neighbours among the link's
 # entry, id, generation: the carrier's, to find it by
 # waker:   woken when something below changes, unless the owner's own turn did it
+# clock:   the owner's, told of what the upstream takes of the request
 # request: what to send
 # begun:   the carrier has it, and sends it when it can
 # exposed: some of it is on its way, so the upstream may have looked at it
@@ -225,6 +228,7 @@ pub rec Exchange {
     id:           u64;
     generation:   u64;
     waker:        wake.Waker;
+    clock:        *patience.Patience;
     request:      Request;
     begun:        bool;
     exposed:      bool;
@@ -262,6 +266,7 @@ pub rec Exchange {
 # take:    copies out the oldest of an answer's body, as much as fits, and says how
 #          much that was
 # left:    whether some of an answer's body has arrived and not been taken
+# holds:   whether some of an exchange has been framed and `left` not been told of it
 # release: lets go of an exchange, telling the upstream where either side was not done
 # due:     when the protocol has to be stepped for a deadline alone
 # close:   takes the protocol down. false while an operation of it is still in flight.
@@ -275,6 +280,7 @@ pub rec Carrier {
     offered: fun(*Link, *Exchange, time.Instant);
     take:    fun(*Link, *Exchange, *u8, usize) usize;
     left:    fun(*Link, *Exchange) bool;
+    holds:   fun(*Link, *Exchange) bool;
     release: fun(*Link, *Exchange, time.Instant);
     due:     fun(*Link) http_deadline.Deadline;
     close:   fun(*Link) bool;
@@ -308,8 +314,11 @@ pub rec Tunnel {
 # io_failed, io_error: what the host said when the connection failed, once it has
 # borrower, account, source: its memory. it borrows from its worker's pool as a served
 #              connection does
-# retire: when it has lived long enough to take no more exchanges
-# moved:  the queue it joins when it moves, so the plane's next turn visits it
+# opening: when it is given up unless it is ready by then: connected, and for a protocol
+#          where the upstream says something first, told that. nothing else would end one
+#          whose exchanges may wait for ever
+# retire:  when it has lived long enough to take no more exchanges
+# moved:   the queue it joins when it moves, so the plane's next turn visits it
 # queue, ahead, behind: the queue it is on
 # starving: the last step stopped for want of memory
 # runner, run: who runs the tunnel an upgrade left
@@ -327,6 +336,7 @@ pub rec Link {
     assumed:         usize;
     stream:          tcp.Stream;
     has_stream:      bool;
+    flow:            outflow.Outflow;
     driver:          *net_async.Driver;
     connect_binding: io_route.Binding;
     connect_pending: bool;
@@ -346,6 +356,7 @@ pub rec Link {
     source:          buffers.Source;
     account_live:    bool;
     lifetime_ns:     opt[u64];
+    opening:         http_deadline.Deadline;
     retire:          http_deadline.Deadline;
     moved:           *Queue;
     queue:           *Queue;
@@ -444,6 +455,14 @@ pub fun answer_taken(exchange: *Exchange) bool {
     ret exchange.ended && !exchange.link.carrier.left(exchange.link, exchange);
 }
 
+# the time of an exchange ran out. where the upstream's host has yet to take some of it,
+# nothing tells that there is anyone at the other end, so the connection takes no more
+# exchanges. those that are on it go on
+pub fun doubt(exchange: *Exchange, now: time.Instant) {
+    look(exchange, now);
+    if (exchange.link != nil && exchange.clock.out) { exchange.link.retired = true; }
+}
+
 # what became of an exchange, for its carrier to say
 
 # something of an exchange changed that its owner may want to act on
@@ -476,6 +495,11 @@ pub fun fail_exchange(exchange: *Exchange, failure: Failure) {
     exchange.failed  = true;
     exchange.failure = failure;
     notice(exchange);
+}
+
+# the connection has all it needs to carry exchanges
+pub fun ready(link: *Link) {
+    link.opening.active = false;
 }
 
 # the connection is over. every exchange on it that still waits for the upstream fails
@@ -517,9 +541,35 @@ fun fail_connect(link: *Link, reason: fault.Reason) {
 # an exchange with nothing sent and nothing answered
 # ---
 # waker: what to wake when it moves
-pub fun prepare(exchange: *Exchange, request: Request, waker: wake.Waker) {
-    val fresh: Exchange = Exchange{request: request, waker: waker};
+# clock: how long the upstream may take nothing of it, which stays the caller's
+pub fun prepare(exchange: *Exchange, request: Request, waker: wake.Waker,
+    clock: *patience.Patience) {
+    val fresh: Exchange = Exchange{request: request, waker: waker, clock: clock};
     @exchange = fresh;
+    patience.restart(clock);
+}
+
+# look at what the upstream took of a request while nobody was told
+pub fun look(exchange: *Exchange, now: time.Instant) {
+    val link:    *Link            = exchange.link;
+    var reading: patience.Reading = patience.Reading{taken: 0, held: false};
+    var known:   bool             = false;
+    if (link != nil && link.has_stream && exchange.clock.out) {
+        known        = outflow.taken(?link.flow, link.stream.handle, ?reading.taken);
+        reading.held = link.carrier.holds(link, exchange);
+    }
+    patience.look(exchange.clock, known, reading, time.instant_to_nsec(now));
+}
+
+# for a carrier: some of the exchange waits to be written
+pub fun handed(exchange: *Exchange, now: time.Instant) {
+    exchange.exposed = true;
+    patience.handed(exchange.clock, time.instant_to_nsec(now));
+}
+
+# for a carrier: the host took some of the exchange
+pub fun left(exchange: *Exchange, now: time.Instant) {
+    patience.left(exchange.clock, exchange.link.flow.written, time.instant_to_nsec(now));
 }
 
 # put an exchange on a link that has room for it. it goes out as soon as the link is open
@@ -576,6 +626,8 @@ pub fun has_room(link: *Link, now: time.Instant) bool {
 fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion) {
     val link: *Link = context::*Link;
     if (link == nil || !link.carried) { ret; }
+    var source: io_runtime.Completion = completion;
+    outflow.settled(?link.flow, ?source);
     var settled: transport.Completion;
     if (!connection.translate(?settled, completion, token_context)) {
         stir(link);
@@ -698,10 +750,12 @@ pub fun reset(link: *Link, moved: *Queue, generation: u64, carrier: *Carrier, se
     link.granted         = opt[usize].none{};
     link.assumed         = 0;
     link.has_stream      = false;
+    link.flow            = outflow.Outflow{};
     link.connect_pending = false;
     link.io_failed       = false;
     link.scopes_live     = false;
     link.account_live    = false;
+    link.opening.active  = false;
     link.retire.active   = false;
     link.moved           = moved;
     link.queue           = nil;
@@ -724,12 +778,14 @@ pub fun reset(link: *Link, moved: *Queue, generation: u64, carrier: *Carrier, se
 # budgets:     what the link may borrow
 # assumed:     how many exchanges to put on it before the upstream has said how many it
 #              takes
+# open_ns:     how long it has to become ready
 # lifetime_ns: the age past which it takes no more of them
 # ret:         one that could not be opened is FAILED, and is to be closed all the same
 pub fun connect(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
-    budgets: memory.Budgets, endpoint: ip.Endpoint, assumed: usize,
-    lifetime_ns: opt[u64]) Made {
+    budgets: memory.Budgets, endpoint: ip.Endpoint, assumed: usize, open_ns: u64,
+    lifetime_ns: opt[u64], now: time.Instant) Made {
     link.state           = CONNECTING;
+    link.opening         = http_deadline.after(now, open_ns);
     link.driver          = driver;
     link.assumed         = assumed;
     link.lifetime_ns     = lifetime_ns;
@@ -833,6 +889,11 @@ pub fun step(link: *Link, now: time.Instant) Step {
         ret STEP_OVER;
     }
     if (link.state == FREE || link.state == FAILED) { ret STEP_OVER; }
+    if (http_deadline.expired(link.opening, now)) {
+        fail(link, Failure{reason: fault.CONNECT_TIMED_OUT, detail: nil,
+            head: call.HEAD_FAULT_NONE, unseen: false});
+        ret STEP_OVER;
+    }
     if (link.state == CONNECTING) {
         if (link.connect_pending) { ret STEP_WAITS; }
         if (!activate(link, now)) {
@@ -885,10 +946,13 @@ pub fun close(link: *Link) bool {
 # the earliest deadline a live link has, as monotonic nanoseconds
 pub fun deadline(link: *Link, at_ns: *u64) bool {
     # a link that ended or comes down waits for nothing its carrier would time out
-    if (link.state != OPEN) { ret false; }
-    var next: http_deadline.Deadline = link.carrier.due(link);
-    if (link.count == 0) { next = http_deadline.earlier(next, link.retire); }
-    if (!next.active)    { ret false; }
+    if (link.state != CONNECTING && link.state != OPEN) { ret false; }
+    var next: http_deadline.Deadline = link.opening;
+    if (link.state == OPEN) {
+        next = http_deadline.earlier(next, link.carrier.due(link));
+        if (link.count == 0) { next = http_deadline.earlier(next, link.retire); }
+    }
+    if (!next.active) { ret false; }
     @at_ns = time.instant_to_nsec(next.at);
     ret true;
 }
