@@ -118,10 +118,13 @@ pub rec Recorder {
     memory_timeouts:     [5]telemetry_metrics.Token;
     refused_connections: telemetry_metrics.Token;
     # those closed as they waited for their clients, for their memory
-    closed_connections:  telemetry_metrics.Token;
+    closed_connections: telemetry_metrics.Token;
+    # those of requests whose clients were the slowest
+    closed_requests:     telemetry_metrics.Token;
     memory_seen:         [5]hedge_memory.LaneCounters;
     refused_memory_seen: u64;
     closed_memory_seen:  u64;
+    cut_memory_seen:     u64;
     # what this worker has told the process it refused
     refusals_told: Refusals;
     # the timer wheel: entries claimed by a connection or plane, and those armed
@@ -183,6 +186,7 @@ pub rec Runtime {
     # when the last line was written
     refused_connections: i64;
     refused_requests:    i64;
+    cut_requests:        i64;
     refusals_logged_ns:  i64;
     initialized:         bool;
 }
@@ -499,6 +503,7 @@ fun reset_seen(recorder: *Recorder) {
     }
     recorder.refused_memory_seen    = 0;
     recorder.closed_memory_seen     = 0;
+    recorder.cut_memory_seen        = 0;
     recorder.refusals_told          = Refusals{};
     recorder.tunnels_opened_seen    = 0;
     recorder.tunnels_abandoned_seen = 0;
@@ -545,6 +550,9 @@ fun register_built_ins(recorder: *Recorder, capacity: usize) bool {
         && telemetry_metrics.register(?recorder.metrics,
         telemetry_metrics.COUNTER, "hedge_connections_closed_memory_total", nil, 0,
         nil, 0, ?recorder.closed_connections)
+        && telemetry_metrics.register(?recorder.metrics,
+        telemetry_metrics.COUNTER, "hedge_requests_closed_memory_total", nil, 0,
+        nil, 0, ?recorder.closed_requests)
         && telemetry_metrics.register(?recorder.metrics,
         telemetry_metrics.GAUGE, "hedge_quic_handshakes_in_flight", nil, 0,
         nil, 0, ?recorder.handshakes_in_flight)
@@ -881,9 +889,11 @@ fun protocol_name(version: message.Version) str {
     ret "HTTP/3";
 }
 
-# the engine's closure names why a request ended before the outcome does: a
-# request the connection took with it is not one the caller cancelled
-fun failure_code(completion: *exchange.Completion) str {
+# what hedge ended a request for comes first. the engine's closure then names why it
+# ended before the outcome does: a request the connection took with it is not one the
+# caller cancelled
+fun failure_code(cut: call.Cut, completion: *exchange.Completion) str {
+    if (cut == call.CUT_MEMORY) { ret "memory_exhausted"; }
     val cause: exchange.Cause = completion.closure.cause;
     if (cause == exchange.CAUSE_CONNECTION)  { ret "connection_closed"; }
     if (cause == exchange.CAUSE_TRANSPORT)   { ret "transport"; }
@@ -895,7 +905,7 @@ fun failure_code(completion: *exchange.Completion) str {
     ret "failed";
 }
 
-fun request_failure(runtime: *Runtime, completion: *exchange.Completion,
+fun request_failure(runtime: *Runtime, cut: call.Cut, completion: *exchange.Completion,
     trace_id: str) sink.WriteReport {
     if (!runtime.logs_enabled) { ret sink.suppressed(); }
     var message: str = completion.error;
@@ -904,7 +914,7 @@ fun request_failure(runtime: *Runtime, completion: *exchange.Completion,
     fields[0] = record.field_string("kind", "error");
     fields[1] = record.field_string("component", "request");
     fields[2] = record.field_string("operation", "serve");
-    fields[3] = record.field_string("code", failure_code(completion));
+    fields[3] = record.field_string("code", failure_code(cut, completion));
     fields[4] = record.field_string("trace_id", trace_id);
     fields[5] = record.field_u64("close_code", completion.closure.code);
     fields[6] = record.field_u64("transport_error", completion.closure.detail);
@@ -1046,7 +1056,7 @@ fun observe_end(context: ptr, active: *call.Call, complete: bool) {
         head_refusal(runtime, active, trace_text);
     }
     if (!complete || completion.outcome != exchange.OUTCOME_OK) {
-        request_failure(runtime, ?completion, trace_text);
+        request_failure(runtime, call.cut_for(active), ?completion, trace_text);
     }
 }
 
@@ -1306,13 +1316,15 @@ pub fun tunnels(recorder: *Recorder, opened: u64, ended: u64, abandoned: u64) {
 # how often the process may log that it is refusing for want of memory
 val REFUSAL_LOG_NS: u64 = 1000000000;
 
-# what a worker has turned away for want of memory since it started
+# what a worker has turned away or ended for want of memory since it started
 # ---
 # connections: connections refused
 # requests:    times the request lane refused a request its memory
+# closed:      requests ended for their memory because their clients were the slowest
 rec Refusals {
     connections: u64;
     requests:    u64;
+    closed:      u64;
 }
 
 # one line for every worker's refusals since the last, at most once a second, so
@@ -1321,7 +1333,7 @@ fun log_refusals(recorder: *Recorder, pool: *hedge_memory.Memory, now_ns: u64) {
     if (!recorder.runtime.logs_enabled) { ret; }
     val lane:  *hedge_memory.LaneCounters = ?pool.lanes[hedge_memory.LANE_REQUEST::usize];
     val total: Refusals                   = Refusals{connections: pool.refused,
-        requests: lane.refusals + lane.exhausted};
+        requests: lane.refusals + lane.exhausted, closed: pool.slow.closed};
     val told:    Refusals = recorder.refusals_told;
     val runtime: *Runtime = recorder.runtime;
     recorder.refusals_told = total;
@@ -1332,13 +1344,17 @@ fun log_refusals(recorder: *Recorder, pool: *hedge_memory.Memory, now_ns: u64) {
     if (total.requests != told.requests) {
         atomic.fetch_add(?runtime.refused_requests, rise(total.requests, told.requests)::i64);
     }
+    if (total.closed != told.closed) {
+        atomic.fetch_add(?runtime.cut_requests, rise(total.closed, told.closed)::i64);
+    }
     if (atomic.load(?runtime.refused_connections) == 0
-        && atomic.load(?runtime.refused_requests) == 0) { ret; }
+        && atomic.load(?runtime.refused_requests) == 0
+        && atomic.load(?runtime.cut_requests) == 0) { ret; }
     # the worker that moves the time on is the one that writes the line
     var last: i64 = atomic.load(?runtime.refusals_logged_ns);
     if ((last != 0 && now_ns::i64 - last < REFUSAL_LOG_NS::i64)
         || !atomic.cas(?runtime.refusals_logged_ns, ?last, now_ns::i64)) { ret; }
-    var fields: [6]record.Field;
+    var fields: [7]record.Field;
     fields[0] = record.field_string("kind", "error");
     fields[1] = record.field_string("component", "memory");
     fields[2] = record.field_string("code", "memory_exhausted");
@@ -1346,9 +1362,11 @@ fun log_refusals(recorder: *Recorder, pool: *hedge_memory.Memory, now_ns: u64) {
         atomic.exchange(?runtime.refused_connections, 0)::u64);
     fields[4] = record.field_u64("requests",
         atomic.exchange(?runtime.refused_requests, 0)::u64);
-    fields[5] = record.field_u64("memory_bytes", hedge_memory.bound(pool)::u64);
+    fields[5] = record.field_u64("closed_requests",
+        atomic.exchange(?runtime.cut_requests, 0)::u64);
+    fields[6] = record.field_u64("memory_bytes", hedge_memory.bound(pool)::u64);
     telemetry_log.emit(?runtime.logger, record.ERROR,
-        "refused for want of memory", ?fields[0], 6);
+        "refused for want of memory", ?fields[0], 7);
 }
 
 # report a worker's memory from its running totals, so each report adds only the
@@ -1390,9 +1408,14 @@ pub fun memory(recorder: *Recorder, pool: *hedge_memory.Memory, now_ns: u64) {
         if (closed != 0) {
             telemetry_metrics.counter_add(?recorder.metrics, recorder.closed_connections, closed);
         }
+        val requests: u64 = rise(pool.slow.closed, recorder.cut_memory_seen);
+        if (requests != 0) {
+            telemetry_metrics.counter_add(?recorder.metrics, recorder.closed_requests, requests);
+        }
         recorder.memory_seen         = pool.lanes;
         recorder.refused_memory_seen = pool.refused;
         recorder.closed_memory_seen  = pool.idle.closed;
+        recorder.cut_memory_seen     = pool.slow.closed;
     }
 }
 
@@ -1910,11 +1933,13 @@ test recorder__running_totals_add_only_rise {
     pool.lanes[io].exhausted = 2;
     pool.lanes[io].timeouts  = 1;
     pool.refused             = 2;
+    pool.slow.closed         = 1;
     memory(?runtime.own, ?pool, 1);
     memory(?runtime.own, ?pool, 1);
     pool.lanes[io].held     = 0;
     pool.lanes[io].timeouts = 3;
     pool.refused            = 5;
+    pool.slow.closed        = 7;
     memory(?runtime.own, ?pool, 1);
     var sampled: telemetry_metrics.Sample;
     if (!telemetry_metrics.sample(?runtime.own.metrics, runtime.own.memory_held[io], ?sampled)
@@ -1925,6 +1950,8 @@ test recorder__running_totals_add_only_rise {
         || sampled.value != 3) { ret 4; }
     if (!telemetry_metrics.sample(?runtime.own.metrics, runtime.own.refused_connections, ?sampled)
         || sampled.value != 5) { ret 5; }
+    if (!telemetry_metrics.sample(?runtime.own.metrics, runtime.own.closed_requests, ?sampled)
+        || sampled.value != 7) { ret 7; }
     # quic replay refusals arrive as a running total too, so a repeat adds nothing
     quic_replay_full(?runtime.own, 3);
     quic_replay_full(?runtime.own, 3);
@@ -1957,23 +1984,25 @@ test failure_code__closure_before_outcome {
     var completion: exchange.Completion;
     completion.outcome = exchange.OUTCOME_CANCELLED;
     completion.closure = exchange.no_closure();
-    if (!str_equals(failure_code(?completion), "cancelled")) { ret 1; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "cancelled")) { ret 1; }
     completion.closure = exchange.closure(exchange.CAUSE_CALLER, 268, 0);
-    if (!str_equals(failure_code(?completion), "cancelled")) { ret 2; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "cancelled")) { ret 2; }
     completion.closure = exchange.closure(exchange.CAUSE_CONNECTION, 0x101, 0);
-    if (!str_equals(failure_code(?completion), "connection_closed")) { ret 3; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "connection_closed")) { ret 3; }
     completion.closure = exchange.closure(exchange.CAUSE_TRANSPORT, 0x102, 7);
-    if (!str_equals(failure_code(?completion), "transport")) { ret 4; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "transport")) { ret 4; }
     completion.closure = exchange.closure(exchange.CAUSE_PEER_RESET, 0x10c, 0);
-    if (!str_equals(failure_code(?completion), "peer_reset")) { ret 5; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "peer_reset")) { ret 5; }
     completion.closure = exchange.closure(exchange.CAUSE_LOCAL_RESET, 0x10c, 0);
-    if (!str_equals(failure_code(?completion), "local_reset")) { ret 6; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "local_reset")) { ret 6; }
     completion.closure = exchange.closure(exchange.CAUSE_TIMEOUT, 0, 0);
-    if (!str_equals(failure_code(?completion), "timed_out")) { ret 7; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "timed_out")) { ret 7; }
     completion.closure = exchange.no_closure();
     completion.outcome = exchange.OUTCOME_TIMED_OUT;
-    if (!str_equals(failure_code(?completion), "timed_out")) { ret 8; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "timed_out")) { ret 8; }
     completion.outcome = exchange.OUTCOME_FAILED;
-    if (!str_equals(failure_code(?completion), "failed")) { ret 9; }
+    if (!str_equals(failure_code(call.CUT_NONE, ?completion), "failed")) { ret 9; }
+    completion.closure = exchange.closure(exchange.CAUSE_LOCAL_RESET, 0x10c, 0);
+    if (!str_equals(failure_code(call.CUT_MEMORY, ?completion), "memory_exhausted")) { ret 10; }
     ret 0;
 }

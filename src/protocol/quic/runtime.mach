@@ -85,6 +85,7 @@ use hedge.dispatch.plan;
 use hedge.idle;
 use hedge.listener;
 use hedge.memory;
+use hedge.pace;
 use h3_session:    hedge.protocol.h3.session;
 use arrival_queue: hedge.protocol.quic.arrivals;
 use hedge.protocol.quic.cid;
@@ -3819,7 +3820,7 @@ fun start_h3(controls: *ControlView, runtime: *Runtime, value: *Connection,
         runtime.tunnels, now_ns,
         memory.borrowed_source(?value.storage.borrower), ?value.assembly.account,
         runtime.chunks, value.call_memory_bytes,
-        io_wake.waker(runtime.wakes, timer_owner(connection_index)))) {
+        io_wake.waker(runtime.wakes, timer_owner(connection_index)), ?runtime.memory.slow)) {
         if (!h3_session.abandon(?runtime.sessions,
             controls.sessions, index)) {
             value.h3_session    = index;
@@ -4093,6 +4094,46 @@ pub fun shed(controls: *ControlView, runtime: *Runtime, entry: *idle.Entry, now_
     h3_session.forgo_linger(h3_session.session_at(?runtime.sessions, controls.sessions,
         value.h3_session));
     if (!finish(controls, runtime, index, now_ns)) { fail_connection(controls, runtime, index, now_ns); }
+    ret bytes;
+}
+
+# how fast the client is for a request that waits for it
+pub fun speed_of(controls: *ControlView, runtime: *Runtime, waiting: *pace.Pace, now_ns: u64) pace.Speed {
+    val value: *Connection = connection_at(controls, (waiting.client.owner & ~TIMER_MASK)::usize);
+    ret h3_session.speed_of(h3_session.session_at(?runtime.sessions, controls.sessions,
+        value.h3_session), waiting.request, now_ns);
+}
+
+# end a request for its memory, or its connection with all others on it where the request
+# alone gives back less than is wanted
+# ---
+# waiting: the request, from the worker's list
+# wanted:  how many bytes are
+# now_ns:  the time now
+# ret:     the bytes that come back
+pub fun shed_slow(controls: *ControlView, runtime: *Runtime, waiting: *pace.Pace, wanted: usize,
+    now_ns: u64) usize {
+    val index:   usize               = (waiting.client.owner & ~TIMER_MASK)::usize;
+    val value:   *Connection         = connection_at(controls, index);
+    val session: *h3_session.Session = h3_session.session_at(?runtime.sessions, controls.sessions,
+        value.h3_session);
+    val slow:  *pace.List = ?runtime.memory.slow;
+    val alone: usize      = memory.spared(?value.assembly.account, h3_session.set_bytes());
+    if (alone >= wanted) {
+        pace.close(waiting, alone);
+        slow.closed = slow.closed + 1;
+        h3_session.cut_request(session, waiting.request);
+        mark_ready(controls, runtime, index);
+        ret alone;
+    }
+
+    val bytes: usize = memory.charge_of(?value.assembly.account);
+    idle.expect(?runtime.memory.idle, ?value.idle, bytes);
+    slow.closed = slow.closed + h3_session.cut_all(session)::u64;
+    h3_session.cancel_session(session);
+    value.h3_cancelled = true;
+    close_or_cancel_transport(value, h3.H3_EXCESSIVE_LOAD, now_ns);
+    mark_ready(controls, runtime, index);
     ret bytes;
 }
 
@@ -8858,6 +8899,7 @@ rec TestTunnels {
     all:          TestTunnelled;
     counters:     tunnel.Counters;
     streams:      [8]qt.Stream;
+    taken:        *u8;
     # how long a request may stand still and how long its body may be, where a test has its
     # service say, and the server's word on bodies
     service_ms:    opt[u64];
@@ -9177,6 +9219,94 @@ test h3_request__goes_on_while_its_client_takes {
     val other: qt.ReadResult = qt.read_stream[binding.Binding](?dialer.driver,
         live.streams[1], buffer, 1);
     if (other.fin || other.application_error != h3.H3_REQUEST_CANCELLED) { ret 4; }
+    ret 0;
+}
+
+# has the client take what stream 0 has for it while it leaves stream 1 where it is, beside
+# a tunnel with nothing to say and an upload that comes a byte at a time. ten rounds, in
+# one second
+#[testing]
+fun test_crowds(live: *TestTunnels) bool {
+    val length: usize = 4194304;
+    val now_ns: *u64  = ?live.established.now_ns;
+    live.taken             = testing.heap[u8](1048576);
+    live.all.answer        = testing.heap[u8](length);
+    live.all.answer_length = length;
+    if (!test_tunnels(live) || !test_opens(live, 2) || !test_ask(live, 0, "GET", nil)
+        || !test_finish(live, 0) || !test_ask(live, 1, "GET", nil) || !test_finish(live, 1)
+        || !test_ask(live, 3, "POST", nil)) { ret false; }
+    var round: usize = 0;
+    for (round < 10) {
+        @now_ns = @now_ns + 100000000;
+        if (!test_takes(live, 0) || !test_say(live, 3, "a")) { ret false; }
+        round = round + 1;
+    }
+    test_settles(live);
+    ret true;
+}
+
+# whether the client gets some more of the answer on stream `slot`, and has room for as much
+#[testing]
+fun test_takes(live: *TestTunnels, slot: usize) bool {
+    test_settles(live);
+    val read: qt.ReadResult = qt.read_stream[binding.Binding](?dialer.driver,
+        live.streams[slot], live.taken, 1048576);
+    ret read.count != 0 && !read.fin && qt.credit_stream[binding.Binding](?dialer.driver,
+        live.streams[slot], read.count::u64).status == qt.STATUS_OK;
+}
+
+# the pace of the request on stream `slot`, or nil while it does not wait for its client
+#[testing]
+fun test_pace(live: *TestTunnels, slot: usize) *pace.Pace {
+    var waiting: *pace.Pace = live.runtime.memory.slow.first;
+    for (waiting != nil && waiting.request != (live.streams[slot].id / 4)::u32) { waiting = waiting.next; }
+    ret waiting;
+}
+
+#[testing]
+fun test_speed(live: *TestTunnels, slot: usize) u64 {
+    val speed: pace.Speed = speed_of(live.controls, ?live.runtime, test_pace(live, slot),
+        live.established.now_ns);
+    ret pace.per_second(speed.moved, speed.shared_ns);
+}
+
+# the request that its client holds back is slower than the one beside it, and goes alone
+# where that gives back enough
+test h3_request__that_is_held_back_goes_alone {
+    var fixture: TestTunnels;
+    val live:    *TestTunnels = ?fixture;
+    if (!test_crowds(live)) { ret 1; }
+    if (test_pace(live, 2) != nil || test_pace(live, 1) == nil || test_pace(live, 0) == nil
+        || test_pace(live, 3) == nil) { ret 2; }
+    if (test_speed(live, 1) >= test_speed(live, 0) || test_speed(live, 3) >= test_speed(live, 1)) { ret 3; }
+
+    val slow: *pace.List = ?live.runtime.memory.slow;
+    val back: usize      = shed_slow(live.controls, ?live.runtime, test_pace(live, 1), 1,
+        live.established.now_ns);
+    if (back == 0 || slow.closing != back || slow.closed != 1 || live.value.h3_cancelled) { ret 4; }
+    test_settles(live);
+    val gone: qt.ReadResult = qt.read_stream[binding.Binding](?dialer.driver, live.streams[1],
+        live.taken, 1048576);
+    if (gone.application_error != h3.H3_REQUEST_CANCELLED || slow.closing != 0
+        || test_pace(live, 1) != nil || test_pace(live, 0) == nil) { ret 5; }
+    # the others share the connection's window with what comes on stream 0
+    if (!test_say(live, 2, "still here") || !test_takes(live, 0) || !test_takes(live, 0)) { ret 6; }
+    test_settles(live);
+    if (!test_hears(live, 2, "still here")) { ret 7; }
+    ret 0;
+}
+
+# and takes its connection along where it does not
+test h3_request__takes_its_connection_where_more_is_wanted {
+    var fixture: TestTunnels;
+    val live:    *TestTunnels = ?fixture;
+    if (!test_crowds(live)) { ret 1; }
+    val held: *memory.Memory = live.runtime.memory;
+    val back: usize          = shed_slow(live.controls, ?live.runtime, test_pace(live, 1),
+        64 * 1024 * 1024, live.established.now_ns);
+    if (back != memory.charge_of(?live.value.assembly.account) || held.idle.closing != back
+        || held.slow.closing != 0 || held.slow.closed != 4 || held.idle.closed != 0
+        || !live.value.h3_cancelled || !live.value.ready) { ret 2; }
     ret 0;
 }
 
