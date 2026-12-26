@@ -28,6 +28,7 @@
 - **A certificate chain, a `client_trust` file and a key file may be of any length (#672).** A chain could have 4 certificates in a file of 8 KiB, `client_trust` 4 authorities, and a key file 4 KiB. A handshake with an ordinary chain now holds 4 to 8 KiB for what it sends, where it held 16 KiB.
 - **A managed certificate covers as many names as it lists, and the authority sets the limit (#667).** It was limited to 8. The memory that only an issuance uses, about 350 KB for each certificate, is now held during an issuance and given back after it. `directory` and `contact` may be of any length, and `storage` up to what a path can hold.
 - **The cache stores a response whatever its fields, its target and its `Vary` are (#672).** One with more than 32 fields, 4 KiB of them, a target over 512 bytes, or a `Vary` of more than 8 names was served without being stored, and nothing said so. An entry now takes what its own fields need, a few hundred bytes for most, where it took 9 KiB. That is part of `cache.memory_bytes`, so a cache that is mostly on disk needs some. See [Caching](doc/CONFIGURATION.md#caching).
+- **Over HTTP/1.1, trailers may be as many and as long as a head's fields (#672).** A message could have 16 of them, of 8 KiB together. A head and its trailers share `max_header_bytes`, or `max_response_header_bytes` for an upstream's answer. Over HTTP/2 and HTTP/3 a message may have 32 trailers, of 4 KiB together. See [Proxied trailers](doc/CONFIGURATION.md#proxied-trailers).
 - A worker stores as many responses at once, and reads as many off the disk, as its memory allows (#672). It was limited to 16 of each, and the process to 64.
 - A name listed twice in one managed certificate is refused at load (#667). Every order for such a certificate failed.
 - A certificate, key or `client_trust` file that cannot be used is named in the diagnostic, with what is wrong with it (#672). hedge only said that the TLS policy could not be published.
@@ -44,6 +45,7 @@
 - A client that has shown nothing yet can no longer have a TLS handshake keep a message that is not due (briar-systems/mach-tls#212).
 - **An HTTP/2 connection no longer fails with `COMPRESSION_ERROR` once its client has sent more than 64 different short fields (#656).** hedge kept 64 entries of the client's field table where HTTP/2 allows up to 128 in the size hedge states. gRPC clients that set deadlines ran into it.
 - HTTP/3 connections that a reload superseded are closed at the end of its drain, as connections over TCP are. They stayed for as long as their clients kept them (#660).
+- A proxied request always tells its upstream who asked for what. `Forwarded` was left out where it was longer than 255 bytes, as it is with a long host name (#672).
 - An idle upstream connection is closed once `upstream_idle_ms` has passed. With a value below `request_ms` it could stay open longer when the worker had nothing else to do (#657).
 - **A `proxy` service may name any number of upstreams (#655).** Past 16, or with an address over 63 characters, it was refused with nothing to say why.
 

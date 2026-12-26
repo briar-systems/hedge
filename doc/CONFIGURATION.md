@@ -777,8 +777,12 @@ that way.
   reaches the upstream, and so does `Trailer`.
 - HTTP/1.1 has a place for trailers only behind a chunked body, and HTTP/1.0 has
   none. Where there is no place the message goes on without them.
-- A message may have 16 trailers of 8 KiB together. An answer with more breaks off
-  and is logged with `response_trailer_limit`.
+- Trailers have the limits of the head they follow: `max_header_bytes` and
+  `max_header_count` of `server.limits` behind a request, `max_response_header_bytes`
+  and `max_response_header_count` behind an answer. Over HTTP/1.1 the head and the
+  trailers of one message share those bytes. Over HTTP/2 and HTTP/3 a message has 32
+  trailers of 4 KiB together at most. An answer with more breaks off and is logged with
+  `response_trailer_limit`.
 - An answer served from the cache has none.
 
 ### Upstream connections
