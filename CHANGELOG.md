@@ -21,6 +21,10 @@
 - **Breaking: host contract 4.0 (#672).** The constants for what hosted code was limited to are gone, and with them the limits. See [Moving from version 3](doc/HOSTING.md#moving-from-version-3).
 - A worker stores as many responses at once, and reads as many off the disk, as its memory allows (#672). It was limited to 16 of each, and the process to 64.
 
+### Dependencies
+
+- mach-std `^11.15.1` and mach-quic `^0.35.2`. On macOS a connection that is accepted now has the blocking mode it was asked for (briar-systems/mach-std#1433).
+
 ### Fixed
 
 - A route path with more than 8 parameters answers its requests (#672). Every one of them failed with a 500, and a path with more than 16 was refused as not valid.
