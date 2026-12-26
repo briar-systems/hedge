@@ -1,30 +1,33 @@
-# one upstream connection
+# one connection to an upstream, and the requests it carries
 #
-# The upstream leg runs the same HTTP/1 engine the served leg runs, in client
-# role, over the same transport adapter and the same completion routing. A link
-# is generation-owned and leased for exactly one exchange at a time, so an
-# upstream connection is reused without two requests ever sharing one.
+# A `Link` is the socket, its memory and its place among the worker's connections. What
+# is spoken on it is a `Carrier`'s: HTTP/1.1 takes one request at a time, HTTP/2 many.
+#
+# An `Exchange` is one request on a link and the upstream's answer to it. Whoever wants
+# the request answered fills one in and has it put on a link, and from there on looks at
+# nothing but the exchange: whether the upstream wants more of the body, what it
+# answered, and how it failed. The link wakes the exchange's waker when any of that
+# changes. So the proxy's policy is the same whatever carries its requests, and another
+# protocol or transport is another carrier.
+#
+# An exchange stays on its link until it is released, also once it has failed or ended,
+# since the bytes of the answer that nobody has taken yet are the link's.
 
 use hedge.clock;
 use hedge.connection;
 use hedge.dispatch.call;
 use hedge.listener;
 use hedge.memory;
+use hedge.protocol.requests;
 use hedge.proxy.fault;
-use http.core.body;
 use http_deadline: http.core.deadline;
 use http.core.field;
-use http.core.message;
 use http.core.method;
 use http.core.status;
 use http.core.target;
 use http.core.transport;
-use engine_h1: http.h1.connection;
-use http.h1.parser;
 use std.chrono.time;
-use io_error: std.io.error;
-use std.io.handle;
-use io_handle:    std.io.handle;
+use io_error:     std.io.error;
 use io_lifecycle: std.io.lifecycle;
 use io_route:     std.io.route;
 use io_runtime:   std.io.runtime;
@@ -52,39 +55,35 @@ fun transition_ok(outcome: cancel.Transition) bool {
     ret (sel outcome.ok) && outcome.ok;
 }
 
-pub val LINK_SLOTS:           usize = 1;
-pub val LINK_TRANSPORT_SLOTS: usize = 4;
+pub val TRANSPORT_SLOTS: usize = 4;
 
 pub def State: u8;
+# nothing has been opened, or everything has come down
 pub val FREE:       State = 0;
-pub val IDLE:       State = 9;
 pub val CONNECTING: State = 1;
-pub val READY:      State = 2;
-pub val SENDING:    State = 3;
-pub val AWAITING:   State = 4;
-pub val STREAMING:  State = 5;
-pub val DONE:       State = 6;
-pub val FAILED:     State = 7;
-pub val CLOSED:     State = 8;
-# the upstream agreed to upgrade, and the bytes belong to whoever runs the tunnel
-pub val TUNNEL:  State = 9;
-pub val CLOSING: State = 10;
+# connected. it carries exchanges, or waits for the next
+pub val OPEN: State = 2;
+# it is over, and its exchanges with it
+pub val FAILED:  State = 3;
+pub val CLOSING: State = 4;
 
-# how long a pooled connection is kept (#332). `idle_ns` bounds the time it
-# waits between exchanges, and past `lifetime_ns` it finishes the exchange it
-# carries and is not reused. neither ever cuts an exchange short
+# how long a pooled connection is kept (#332)
+# ---
+# idle_ns:     the time it waits between exchanges
+# lifetime_ns: the age past which it takes no more of them. neither ever cuts one short
 pub rec Reuse {
     idle_ns:     u64;
     lifetime_ns: opt[u64];
 }
 
+# where a step left a link
 pub def Step: u8;
-pub val STEP_IDLE:     Step = 1;
-pub val STEP_PROGRESS: Step = 2;
-pub val STEP_BLOCKED:  Step = 3;
-pub val STEP_HEADERS:  Step = 4;
-pub val STEP_DONE:     Step = 5;
-pub val STEP_ERROR:    Step = 6;
+# it moved, and may move again
+pub val STEP_MOVED: Step = 1;
+# a completion, an exchange or its memory gives it its next step
+pub val STEP_WAITS: Step = 2;
+# it has failed or come down
+pub val STEP_OVER: Step = 3;
 
 # how opening a connection went
 pub def Made: u8;
@@ -101,6 +100,184 @@ pub rec Queue {
     tail:  *Link;
     count: usize;
     plane: wake.Waker;
+}
+
+# free slots a request's fields have on either side, for what a carrier writes there
+pub val SPARE_FIELDS: usize = 4;
+
+# what a request says of its body
+pub def Body: u8;
+pub val BODY_NONE: Body = 1;
+# its length is known
+pub val BODY_LENGTH: Body = 2;
+# only its end tells how long it is
+pub val BODY_OPEN: Body = 3;
+
+# a request as an upstream is to get it, over whatever protocol
+#
+# All of it stays the caller's, and where it is until the exchange is released.
+# ---
+# target:         what it asks for, a path and query or the asterisk
+# authority:      the upstream's own, which the request names as its host
+# fields:         the end-to-end fields, none of which frame the message or concern one
+#                 connection. `SPARE_FIELDS` slots are free before the first of them and
+#                 behind the last
+# body:           what follows the head
+# length:         how long that is, for BODY_LENGTH
+# length_text:    the same in digits
+# trailers:       what follows the body. it is read once the body has ended, and may be
+#                 filled in until then
+# upgrade:        the protocol to switch the connection to, empty for none. a carrier that
+#                 cannot leaves it out, and the upstream answers an ordinary request
+# takes_trailers: the client takes trailers
+pub rec Request {
+    method:         method.Method;
+    target:         target.Target;
+    authority:      view.View;
+    fields:         field.Fields;
+    body:           Body;
+    length:         u64;
+    length_text:    view.View;
+    trailers:       *field.Fields;
+    upgrade:        view.View;
+    takes_trailers: bool;
+}
+
+# a field of a carrier's own
+pub fun own_field(name: str, length: usize, value: view.View) field.Field {
+    ret field.Field{name: view.view(name, length), value: value, sensitive: false};
+}
+
+# the fields of a request with a carrier's own ahead of them, in the slots left free
+# there. more may be appended behind
+# ---
+# lead:  the carrier's
+# count: how many, at most `SPARE_FIELDS`
+pub fun head_fields(request: *Request, lead: *field.Field, count: usize) field.Fields {
+    var fields: field.Fields = request.fields;
+    fields.items    = (request.fields.items::usize - count * $size_of(field.Field))::*field.Field;
+    fields.capacity = request.fields.len + count + SPARE_FIELDS;
+    var i: usize = 0;
+    for (i < count) {
+        fields.items[i] = lead[i];
+        fields.bytes    = fields.bytes + lead[i].name.len + lead[i].value.len;
+        i               = i + 1;
+    }
+    fields.len = fields.len + count;
+    ret fields;
+}
+
+# the head of an upstream's answer
+# ---
+# fields:     its fields, as they arrived. they stay the link's
+# has_length: it says how long its body is
+# length:     how long
+pub rec Answer {
+    status:     status.Status;
+    fields:     field.Fields;
+    has_length: bool;
+    length:     u64;
+}
+
+# why an exchange failed
+# ---
+# reason: in the words of the log
+# detail: what the host or the protocol said of it, nil where neither did
+# head:   the limit the head of the answer is past
+# unseen: the upstream has not looked at the request, so sending it again repeats
+#         nothing, whatever its method
+pub rec Failure {
+    reason: fault.Reason;
+    detail: str;
+    head:   call.HeadFault;
+    unseen: bool;
+}
+
+# one request on a link and its answer
+#
+# It is embedded in what the request's owner keeps of it, and may not move while it is
+# on a link.
+# ---
+# link: what carries it, nil for nothing
+# before, after: its neighbours among the link's
+# entry, id, generation: the carrier's, to find it by
+# waker:   woken when something below changes, unless the owner's own turn did it
+# request: what to send
+# begun:   the carrier has it, and sends it when it can
+# exposed: some of it is on its way, so the upstream may have looked at it
+# piece:   the piece of body offered last, still in the owner's memory
+# piece_offset, piece_length: how much of it is on its way, and how much there is
+# piece_final: the body ends with it
+# refused:     the upstream wants no more of the body, though it has yet to end its answer
+# sent:        all of the request is on its way
+# answered:    `answer` is there
+# ended:       the answer is whole, though some of its body may be left to take
+# trailers:    what followed the answer's body, once it has ended. their bytes stay the
+#              link's
+# switched:    the upstream agreed to the upgrade
+# failed:      it is over, and `failure` says why
+# early, early_length: what an upstream that switched sent past its answer
+pub rec Exchange {
+    link:         *Link;
+    before:       *Exchange;
+    after:        *Exchange;
+    entry:        requests.Entry[Exchange];
+    id:           u64;
+    generation:   u64;
+    waker:        wake.Waker;
+    request:      Request;
+    begun:        bool;
+    exposed:      bool;
+    piece:        *u8;
+    piece_offset: usize;
+    piece_length: usize;
+    piece_final:  bool;
+    refused:      bool;
+    sent:         bool;
+    answered:     bool;
+    answer:       Answer;
+    ended:        bool;
+    trailers:     field.Fields;
+    switched:     bool;
+    failed:       bool;
+    failure:      Failure;
+    early:        *u8;
+    early_length: usize;
+}
+
+# what a protocol does for a link
+#
+# A carrier keeps its state in the link's `session`. It says what became of an exchange
+# through `begin_answer`, `end_answer`, `fail_exchange` and `notice`, and of the
+# connection through `fail`.
+# ---
+# open:    starts the protocol on a transport that has just connected. false when it
+#          cannot
+# settle:  takes the completion of an operation the protocol started. false for one it
+#          did not
+# step:    moves the protocol one step on
+# room:    whether it can take another exchange
+# begin:   takes an exchange that was put on the link. one it cannot take fails
+# offered: a piece of an exchange's body is there to be sent
+# take:    copies out the oldest of an answer's body, as much as fits, and says how
+#          much that was
+# left:    whether some of an answer's body has arrived and not been taken
+# release: lets go of an exchange, telling the upstream where either side was not done
+# due:     when the protocol has to be stepped for a deadline alone
+# close:   takes the protocol down. false while an operation of it is still in flight.
+#          it is asked again then, and says true once
+pub rec Carrier {
+    open:    fun(*Link, time.Instant) bool;
+    settle:  fun(*Link, *transport.Completion, time.Instant) bool;
+    step:    fun(*Link, time.Instant) Step;
+    room:    fun(*Link) bool;
+    begin:   fun(*Link, *Exchange, time.Instant);
+    offered: fun(*Link, *Exchange, time.Instant);
+    take:    fun(*Link, *Exchange, *u8, usize) usize;
+    left:    fun(*Link, *Exchange) bool;
+    release: fun(*Link, *Exchange, time.Instant);
+    due:     fun(*Link) http_deadline.Deadline;
+    close:   fun(*Link) bool;
 }
 
 # told how each operation it started on a tunnel's transport came out, with the
@@ -120,70 +297,67 @@ pub rec Tunnel {
     early_length: usize;
 }
 
+# ---
+# generation: tells it from every other link its record held
+# carrier, session: what is spoken on it, and that one's state
+# first, count: the exchanges on it
+# turn:    the exchange whose owner drives the link right now, and needs no waking
+# retired: it takes no more exchanges
+# granted: how many exchanges the upstream says it takes at once, once it has
+# assumed: how many to count on until then
+# io_failed, io_error: what the host said when the connection failed, once it has
+# borrower, account, source: its memory. it borrows from its worker's pool as a served
+#              connection does
+# retire: when it has lived long enough to take no more exchanges
+# moved:  the queue it joins when it moves, so the plane's next turn visits it
+# queue, ahead, behind: the queue it is on
+# starving: the last step stopped for want of memory
+# runner, run: who runs the tunnel an upgrade left
+# socket_gone: the carrier closed the socket itself
 pub rec Link {
     state:           State;
-    upstream:        usize;
     generation:      u64;
-    leased:          bool;
-    reusable:        bool;
-    endpoint:        ip.Endpoint;
+    carrier:         *Carrier;
+    session:         ptr;
+    first:           *Exchange;
+    count:           usize;
+    turn:            *Exchange;
+    retired:         bool;
+    granted:         opt[usize];
+    assumed:         usize;
     stream:          tcp.Stream;
     has_stream:      bool;
     driver:          *net_async.Driver;
     connect_binding: io_route.Binding;
     connect_pending: bool;
-    connect_failed:  bool;
-    # what the host said when the connection failed, once it has
-    io_failed:      bool;
-    io_kind:        io_error.Kind;
-    runtime_stream: transport.RuntimeStream;
-    adapter:        transport.Adapter;
-    channel:        transport.Transport;
-    channel_slots:  [LINK_TRANSPORT_SLOTS]transport.Slot;
-    bindings:       [LINK_TRANSPORT_SLOTS]io_route.Binding;
-    operation_root: cancel.Scope;
-    control_scope:  cancel.Scope;
-    engine_scope:   cancel.Scope;
-    scopes_live:    bool;
-    engine:         engine_h1.Engine;
-    engine_slots:   [LINK_SLOTS]engine_h1.Slot;
-    # the link borrows from its worker's pool like a served connection does
-    borrower:     memory.Borrower;
-    account:      buffers.Account;
-    source:       buffers.Source;
-    account_live: bool;
-    slot:         usize;
-    have_headers: bool;
-    # held response body already reported, since the engine reports what it
-    # holds on every turn until it is taken
-    reported_held: usize;
-    # the piece of request body the owner last offered, still in the owner's
-    # memory, how much of it is on its way, and whether the body ends with it
-    body_data:        *u8;
-    body_offset:      usize;
-    body_length:      usize;
-    body_final:       bool;
-    inbound_complete: bool;
-    configured:       engine_h1.Config;
-    lifetime_ns:      opt[u64];
-    retire:           http_deadline.Deadline;
-    # the queue a link that moved joins, so the worker's next turn steps it, and
-    # the queue it is on
-    moved:  *Queue;
-    queue:  *Queue;
-    ahead:  *Link;
-    behind: *Link;
-    # the last step stopped for want of memory
-    starving: bool;
-    # what the upstream sent past its answer to an upgrade, and who runs the tunnel
-    early:              *u8;
-    early_length:       usize;
-    runner:             ptr;
-    run:                TunnelIoFun;
-    initialized:        bool;
-    close_started:      bool;
-    close_failed:       bool;
-    engine_close_owned: bool;
+    io_failed:       bool;
+    io_kind:         io_error.Kind;
+    runtime_stream:  transport.RuntimeStream;
+    adapter:         transport.Adapter;
+    channel:         transport.Transport;
+    channel_slots:   [TRANSPORT_SLOTS]transport.Slot;
+    bindings:        [TRANSPORT_SLOTS]io_route.Binding;
+    operation_root:  cancel.Scope;
+    control_scope:   cancel.Scope;
+    engine_scope:    cancel.Scope;
+    scopes_live:     bool;
+    borrower:        memory.Borrower;
+    account:         buffers.Account;
+    source:          buffers.Source;
+    account_live:    bool;
+    lifetime_ns:     opt[u64];
+    retire:          http_deadline.Deadline;
+    moved:           *Queue;
+    queue:           *Queue;
+    ahead:           *Link;
+    behind:          *Link;
+    starving:        bool;
+    runner:          ptr;
+    run:             TunnelIoFun;
+    carried:         bool;
+    close_started:   bool;
+    close_failed:    bool;
+    socket_gone:     bool;
 }
 
 pub fun no_queue() Queue {
@@ -224,28 +398,101 @@ pub fun stir(link: *Link) {
     wake.wake(?link.moved.plane);
 }
 
-fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion) {
-    val link: *Link = context::*Link;
-    if (link == nil || !link.initialized) { ret; }
-    var settled:    transport.Completion;
-    val translated: bool = connection.translate(?settled, completion, token_context);
-    # the tunnel's own operations are none of the engine's, nor of the plane's until
-    # the link comes down, which waits for them
-    if (translated && link.runner != nil && !connection.engine_owns(?link.engine, settled.token)) {
-        transport.complete(?link.channel, ?settled);
-        if (link.state == CLOSING) { stir(link); }
-        link.run(link.runner, ?settled);
-        ret;
+# what became of an exchange, for its owner
+
+# whether there is more of the request's body than was offered, and the upstream may still
+# take it
+pub fun lacks_body(exchange: *Exchange) bool {
+    ret !exchange.piece_final && !exchange.sent && !exchange.refused && !exchange.failed
+        && !exchange.ended;
+}
+
+# whether the upstream has taken all of the body it was offered, and the body goes on
+pub fun wants_body(exchange: *Exchange) bool {
+    ret exchange.begun && lacks_body(exchange)
+        && exchange.piece_offset == exchange.piece_length;
+}
+
+# offer the next piece of the request's body
+# ---
+# data:  the bytes, which stay the owner's and must not move until `wants_body` is true
+#        again or the exchange has been released
+# final: the body ends with them. the request's trailers are read from here on
+# ret:   false when the body is not wanted
+pub fun offer_body(exchange: *Exchange, data: *u8, length: usize, final: bool,
+    now: time.Instant) bool {
+    if (!wants_body(exchange) || (length == 0 && !final) || (data == nil && length != 0)) {
+        ret false;
     }
-    stir(link);
-    if (!translated) { ret; }
-    if (settled.status == transport.IO_ERROR && link.state != CLOSING && link.state != FAILED) {
-        note_io(link, settled.error);
+    exchange.piece        = data;
+    exchange.piece_offset = 0;
+    exchange.piece_length = length;
+    exchange.piece_final  = final;
+    exchange.link.carrier.offered(exchange.link, exchange, now);
+    ret true;
+}
+
+# copy out the oldest of the answer's body
+# ---
+# ret: how much of `output` was filled, zero when nothing has arrived
+pub fun take_body(exchange: *Exchange, output: *u8, capacity: usize) usize {
+    ret exchange.link.carrier.take(exchange.link, exchange, output, capacity);
+}
+
+# whether the answer is whole and all of its body has been taken
+pub fun answer_taken(exchange: *Exchange) bool {
+    ret exchange.ended && !exchange.link.carrier.left(exchange.link, exchange);
+}
+
+# what became of an exchange, for its carrier to say
+
+# something of an exchange changed that its owner may want to act on
+pub fun notice(exchange: *Exchange) {
+    if (exchange.link.turn != exchange && wake.valid(?exchange.waker)) {
+        wake.wake(?exchange.waker);
     }
-    val was_closing: bool            = link.state == CLOSING;
-    val event:       engine_h1.Event = engine_h1.complete_io(?link.engine, ?settled, clock.instant());
-    absorb(link, event);
-    if (was_closing) { link.state = CLOSING; }
+}
+
+# the head of the answer is there
+pub fun begin_answer(exchange: *Exchange, answer: Answer) {
+    exchange.answer   = answer;
+    exchange.answered = true;
+    notice(exchange);
+}
+
+# the answer is whole
+# ---
+# trailers: what followed its body
+pub fun end_answer(exchange: *Exchange, trailers: field.Fields) {
+    exchange.trailers = trailers;
+    exchange.ended    = true;
+    notice(exchange);
+}
+
+# end an exchange that will not be answered, or no further. one whose answer is whole
+# has all it needs
+pub fun fail_exchange(exchange: *Exchange, failure: Failure) {
+    if (exchange.failed || exchange.ended) { ret; }
+    exchange.failed  = true;
+    exchange.failure = failure;
+    notice(exchange);
+}
+
+# the connection is over. every exchange on it that still waits for the upstream fails
+# with it
+# ---
+# failure: why, for each of them
+pub fun fail(link: *Link, failure: Failure) {
+    if (link.state == CLOSING || link.state == FREE) { ret; }
+    link.state   = FAILED;
+    link.retired = true;
+    var exchange: *Exchange = link.first;
+    for (exchange != nil) {
+        var own: Failure = failure;
+        if (!exchange.exposed) { own.unseen = true; }
+        fail_exchange(exchange, own);
+        exchange = exchange.after;
+    }
 }
 
 # the first error is the one that holds. later ones come of taking the connection down
@@ -255,15 +502,111 @@ fun note_io(link: *Link, error: io_error.Error) {
     link.io_kind   = error.kind;
 }
 
+# what the host said when the connection failed, or nil where it did not
+pub fun io_detail(link: *Link) str {
+    if (!link.io_failed) { ret nil; }
+    ret io_error.kind_name(link.io_kind);
+}
+
+# the upstream never saw a request on a connection that did not come to be
+fun fail_connect(link: *Link, reason: fault.Reason) {
+    fail(link, Failure{reason: reason, detail: io_detail(link), head: call.HEAD_FAULT_NONE,
+        unseen: true});
+}
+
+# an exchange with nothing sent and nothing answered
+# ---
+# waker: what to wake when it moves
+pub fun prepare(exchange: *Exchange, request: Request, waker: wake.Waker) {
+    val fresh: Exchange = Exchange{request: request, waker: waker};
+    @exchange = fresh;
+}
+
+# put an exchange on a link that has room for it. it goes out as soon as the link is open
+pub fun carry(link: *Link, exchange: *Exchange, now: time.Instant) {
+    exchange.link   = link;
+    exchange.before = nil;
+    exchange.after  = link.first;
+    if (link.first != nil) { link.first.before = exchange; }
+    link.first = exchange;
+    link.count = link.count + 1;
+    if (link.state == OPEN) { begin(link, exchange, now); }
+}
+
+fun begin(link: *Link, exchange: *Exchange, now: time.Instant) {
+    val request: *Request = ?exchange.request;
+    exchange.begun       = true;
+    exchange.piece_final = request.body == BODY_NONE
+        || (request.body == BODY_LENGTH && request.length == 0);
+    link.carrier.begin(link, exchange, now);
+    if (wants_body(exchange)) { notice(exchange); }
+}
+
+# take an exchange off its link, whatever became of it
+pub fun release(exchange: *Exchange, now: time.Instant) {
+    val link: *Link = exchange.link;
+    if (exchange.begun) {
+        link.turn = exchange;
+        link.carrier.release(link, exchange, now);
+        link.turn = nil;
+    }
+    detach(exchange);
+}
+
+fun detach(exchange: *Exchange) {
+    val link: *Link = exchange.link;
+    if (exchange.before != nil) { exchange.before.after = exchange.after; }
+    or                          { link.first = exchange.after; }
+    if (exchange.after != nil)  { exchange.after.before = exchange.before; }
+    link.count      = link.count - 1;
+    exchange.link   = nil;
+    exchange.before = nil;
+    exchange.after  = nil;
+}
+
+# whether a link can take another exchange now
+pub fun has_room(link: *Link, now: time.Instant) bool {
+    if (link.retired || http_deadline.expired(link.retire, now)) { ret false; }
+    if (link.state == CONNECTING)                                { ret link.count < link.assumed; }
+    ret link.state == OPEN && link.carrier.room(link);
+}
+
+# the connection itself
+
+fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion) {
+    val link: *Link = context::*Link;
+    if (link == nil || !link.carried) { ret; }
+    var settled: transport.Completion;
+    if (!connection.translate(?settled, completion, token_context)) {
+        stir(link);
+        ret;
+    }
+    if (settled.status == transport.IO_ERROR && link.state != CLOSING && link.state != FAILED
+        && link.runner == nil) {
+        note_io(link, settled.error);
+    }
+    if (link.carrier.settle(link, ?settled, clock.instant())) {
+        stir(link);
+        ret;
+    }
+
+    # the tunnel's own operations are none of the plane's until the link comes down, which
+    # waits for them
+    if (link.runner == nil) { ret; }
+    transport.complete(?link.channel, ?settled);
+    if (link.state == CLOSING) { stir(link); }
+    link.run(link.runner, ?settled);
+}
+
 fun rejected() res[io_runtime.Token, io_error.Error] {
     ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_SUBMIT)};
 }
 
 fun operation_for(link: *Link, token_context: usize) usize {
     var token: transport.Token;
-    if (!transport.context_token(token_context, ?token)) { ret LINK_TRANSPORT_SLOTS; }
+    if (!transport.context_token(token_context, ?token)) { ret TRANSPORT_SLOTS; }
     val index: usize = token.index::usize;
-    if (index >= LINK_TRANSPORT_SLOTS) { ret LINK_TRANSPORT_SLOTS; }
+    if (index >= TRANSPORT_SLOTS) { ret TRANSPORT_SLOTS; }
     link.bindings[index] = io_route.make((link)::ptr, settle, token_context);
     ret index;
 }
@@ -272,7 +615,7 @@ fun submit_read(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
     token_context: usize) res[io_runtime.Token, io_error.Error] {
     val link:  *Link = context::*Link;
     val index: usize = operation_for(link, token_context);
-    if (index >= LINK_TRANSPORT_SLOTS) { ret rejected(); }
+    if (index >= TRANSPORT_SLOTS) { ret rejected(); }
     ret net_async.submit_read(link.driver, scope, ?link.stream, buffer, length,
         io_route.context(?link.bindings[index]));
 }
@@ -281,7 +624,7 @@ fun submit_readable(context: ptr, scope: *cancel.Scope,
     token_context: usize) res[io_runtime.Token, io_error.Error] {
     val link:  *Link = context::*Link;
     val index: usize = operation_for(link, token_context);
-    if (index >= LINK_TRANSPORT_SLOTS) { ret rejected(); }
+    if (index >= TRANSPORT_SLOTS) { ret rejected(); }
     ret net_async.submit_readable(link.driver, scope, ?link.stream,
         io_route.context(?link.bindings[index]));
 }
@@ -290,7 +633,7 @@ fun submit_write(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize,
     token_context: usize) res[io_runtime.Token, io_error.Error] {
     val link:  *Link = context::*Link;
     val index: usize = operation_for(link, token_context);
-    if (index >= LINK_TRANSPORT_SLOTS) { ret rejected(); }
+    if (index >= TRANSPORT_SLOTS) { ret rejected(); }
     ret net_async.submit_write(link.driver, scope, ?link.stream, buffer, length,
         io_route.context(?link.bindings[index]));
 }
@@ -299,7 +642,7 @@ fun submit_shutdown(context: ptr, scope: *cancel.Scope,
     token_context: usize) res[io_runtime.Token, io_error.Error] {
     val link:  *Link = context::*Link;
     val index: usize = operation_for(link, token_context);
-    if (index >= LINK_TRANSPORT_SLOTS) { ret rejected(); }
+    if (index >= TRANSPORT_SLOTS) { ret rejected(); }
     ret net_async.submit_shutdown_write(link.driver, scope, ?link.stream,
         io_route.context(?link.bindings[index]));
 }
@@ -308,7 +651,7 @@ fun submit_close(context: ptr, scope: *cancel.Scope,
     token_context: usize) res[io_runtime.Token, io_error.Error] {
     val link:  *Link = context::*Link;
     val index: usize = operation_for(link, token_context);
-    if (index >= LINK_TRANSPORT_SLOTS) { ret rejected(); }
+    if (index >= TRANSPORT_SLOTS) { ret rejected(); }
     ret net_async.submit_stream_close(link.driver, scope, ?link.stream,
         io_lifecycle.ABORTIVE, io_route.context(?link.bindings[index]));
 }
@@ -321,9 +664,8 @@ fun connect_settled(context: ptr, token_context: usize, completion: io_runtime.C
     link.connect_pending = false;
     stir(link);
     if (completion.has_error) {
-        link.connect_failed = true;
         note_io(link, completion.error);
-        if (link.state != CLOSING) { link.state = FAILED; }
+        fail_connect(link, fault.CONNECT_FAILED);
         ret;
     }
     var connected: io_runtime.Completion = completion;
@@ -334,148 +676,95 @@ fun connect_settled(context: ptr, token_context: usize, completion: io_runtime.C
     # upstream to answer. the socket is owned before the policy is applied, so a
     # refusal is closed by the ordinary teardown rather than leaked.
     if (!listener.apply_stream_policy(link.stream.handle)) {
-        link.connect_failed = true;
-        if (link.state != CLOSING) { link.state = FAILED; }
+        fail_connect(link, fault.CONNECT_FAILED);
     }
 }
 
-# the engine must be configured to the storage this link actually owns: a
-# pipeline depth or header bound larger than these buffers would have the engine
-# index past them
-# the served configuration's buffers and message bounds carry over, and the
-# route's reuse policy replaces its idle timeout. the engine's whole-life bound
-# is never set, since it would fail an exchange in flight: the lifetime only
-# stops reuse. the served head and write timeouts are what one client is given,
-# and here they would run while a client is still sending its body, so only the
-# request's own bound applies
-pub fun link_config(base: engine_h1.Config, reuse: Reuse) engine_h1.Config {
-    var configured: engine_h1.Config = base;
-    configured.max_pipeline      = LINK_SLOTS;
-    configured.idle_timeout_ns   = reuse.idle_ns;
-    configured.total_timeout_ns  = 0;
-    configured.header_timeout_ns = clock.UNBOUNDED_NS;
-    configured.write_timeout_ns  = 0;
-    if (base.request_timeout_ns != 0) {
-        configured.header_timeout_ns = base.request_timeout_ns;
-        configured.write_timeout_ns  = base.request_timeout_ns;
-    }
-    ret configured;
-}
-
-# take an idle connection for one more exchange
-pub fun lease(link: *Link) bool {
-    if (link == nil || link.state != IDLE || link.leased) { ret false; }
-    link.leased           = true;
-    link.reusable         = false;
-    link.io_failed        = false;
-    link.slot             = engine_h1.NO_SLOT;
-    link.have_headers     = false;
-    link.reported_held    = 0;
-    link.inbound_complete = false;
-    link.state            = READY;
-    ret true;
-}
-
-# hand a finished connection back, keeping it only when both sides agreed it may
-# be reused and the engine is still open for another exchange
-pub fun release_idle(link: *Link, now: time.Instant) bool {
-    if (link == nil || !link.initialized || !link.reusable
-        || link.slot == engine_h1.NO_SLOT
-        || link.engine.state != engine_h1.OPEN
-        || http_deadline.expired(link.retire, now)) { ret false; }
-    if (!engine_h1.release(?link.engine, link.slot, now)) { ret false; }
-    link.leased           = false;
-    link.slot             = engine_h1.NO_SLOT;
-    link.have_headers     = false;
-    link.reported_held    = 0;
-    link.inbound_complete = false;
-    link.state            = IDLE;
-    ret true;
-}
-
-# a link nothing has been opened on. `generation` tells it from every other link
-# its record held
-pub fun reset(link: *Link, moved: *Queue, generation: u64) {
-    link.state              = FREE;
-    link.generation         = generation;
-    link.leased             = false;
-    link.moved              = moved;
-    link.queue              = nil;
-    link.ahead              = nil;
-    link.behind             = nil;
-    link.starving           = false;
-    link.initialized        = false;
-    link.has_stream         = false;
-    link.connect_pending    = false;
-    link.scopes_live        = false;
-    link.account_live       = false;
-    link.close_started      = false;
-    link.close_failed       = false;
-    link.engine_close_owned = false;
+# a link nothing has been opened on
+# ---
+# moved:      the queue of the plane that visits it
+# generation: tells it from every other link its record held
+# carrier:    what is to be spoken on it
+# session:    storage for that one's state, which outlives the link
+pub fun reset(link: *Link, moved: *Queue, generation: u64, carrier: *Carrier, session: ptr) {
+    link.state           = FREE;
+    link.generation      = generation;
+    link.carrier         = carrier;
+    link.session         = session;
+    link.first           = nil;
+    link.count           = 0;
+    link.turn            = nil;
+    link.retired         = false;
+    link.granted         = opt[usize].none{};
+    link.assumed         = 0;
+    link.has_stream      = false;
+    link.connect_pending = false;
+    link.io_failed       = false;
+    link.scopes_live     = false;
+    link.account_live    = false;
+    link.retire.active   = false;
+    link.moved           = moved;
+    link.queue           = nil;
+    link.ahead           = nil;
+    link.behind          = nil;
+    link.starving        = false;
+    link.runner          = nil;
+    link.run             = (0::usize)::TunnelIoFun;
+    link.carried         = false;
+    link.close_started   = false;
+    link.close_failed    = false;
+    link.socket_gone     = false;
 }
 
 # open a connection on a link `reset` prepared
 #
 # the account is opened under the plane's owner, since the pool waking it only
 # gives the plane a turn, and the plane then visits every link that starves
-pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
-    budgets: memory.Budgets, upstream: usize, endpoint: ip.Endpoint,
-    configured: engine_h1.Config, reuse: Reuse, now: time.Instant) Made {
-    if (link == nil || driver == nil || pool == nil || link.moved == nil) { ret MADE_FAILED; }
-    link.account_live       = false;
-    link.state              = CONNECTING;
-    link.upstream           = upstream;
-    link.leased             = true;
-    link.reusable           = false;
-    link.endpoint           = endpoint;
-    link.driver             = driver;
-    link.configured         = link_config(configured, reuse);
-    link.lifetime_ns        = reuse.lifetime_ns;
-    link.retire             = http_deadline.Deadline{active: false, at: now};
-    link.has_stream         = false;
-    link.connect_pending    = false;
-    link.connect_failed     = false;
-    link.io_failed          = false;
-    link.scopes_live        = false;
-    link.initialized        = false;
-    link.close_started      = false;
-    link.close_failed       = false;
-    link.engine_close_owned = false;
-    link.slot               = engine_h1.NO_SLOT;
-    link.have_headers       = false;
-    link.reported_held      = 0;
-    link.body_data          = nil;
-    link.body_offset        = 0;
-    link.body_length        = 0;
-    link.body_final         = false;
-    link.inbound_complete   = false;
-    link.early              = nil;
-    link.early_length       = 0;
-    link.runner             = nil;
-    link.run                = (0::usize)::TunnelIoFun;
-    link.connect_binding    = io_route.make((link)::ptr, connect_settled, link.generation::usize);
+# ---
+# budgets:     what the link may borrow
+# assumed:     how many exchanges to put on it before the upstream has said how many it
+#              takes
+# lifetime_ns: the age past which it takes no more of them
+# ret:         one that could not be opened is FAILED, and is to be closed all the same
+pub fun connect(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
+    budgets: memory.Budgets, endpoint: ip.Endpoint, assumed: usize,
+    lifetime_ns: opt[u64]) Made {
+    link.state           = CONNECTING;
+    link.driver          = driver;
+    link.assumed         = assumed;
+    link.lifetime_ns     = lifetime_ns;
+    link.connect_binding = io_route.make((link)::ptr, connect_settled, link.generation::usize);
     if (!operation_ok(cancel.make_root(?link.operation_root, opt[time.Instant].none{}))
         || !operation_ok(cancel.make_root(?link.control_scope, opt[time.Instant].none{}))
-        || !operation_ok(cancel.make_child(?link.engine_scope, ?link.operation_root, opt[time.Instant].none{}))) { ret MADE_FAILED; }
+        || !operation_ok(cancel.make_child(?link.engine_scope, ?link.operation_root, opt[time.Instant].none{}))) {
+        fail_connect(link, fault.CONNECT_FAILED);
+        ret MADE_FAILED;
+    }
     link.scopes_live = true;
     memory.borrower(?link.borrower, pool, link.moved.plane.owner, 0, budgets);
-    if (!memory.open(?link.borrower, ?link.account)) { ret MADE_EXHAUSTED; }
+    if (!memory.open(?link.borrower, ?link.account)) {
+        fail_connect(link, fault.OUT_OF_RESOURCES);
+        ret MADE_EXHAUSTED;
+    }
     link.source       = memory.borrowed_source(?link.borrower);
     link.account_live = true;
     val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_connect(
         driver, ?link.operation_root, endpoint, io_route.context(?link.connect_binding));
     if (sel submitted.err) {
-        link.state          = FAILED;
-        link.connect_failed = true;
         note_io(link, submitted.err);
-        if (submitted.err.kind == io_error.RESOURCE_EXHAUSTED) { ret MADE_EXHAUSTED; }
+        if (submitted.err.kind == io_error.RESOURCE_EXHAUSTED) {
+            fail_connect(link, fault.OUT_OF_RESOURCES);
+            ret MADE_EXHAUSTED;
+        }
+        fail_connect(link, fault.CONNECT_FAILED);
         ret MADE_FAILED;
     }
     link.connect_pending = true;
     ret MADE;
 }
 
-# bind the transport and engine once the socket exists
+# bind the transport and the carrier once the socket exists, and begin the exchanges that
+# waited for it
 fun activate(link: *Link, now: time.Instant) bool {
     link.runtime_stream = transport.RuntimeStream{
         runtime:               link.driver.core.runtime,
@@ -491,342 +780,88 @@ fun activate(link: *Link, now: time.Instant) bool {
     }
     link.channel.initialized = false;
     if (!transport.init(?link.channel, link.adapter, ?link.operation_root,
-        ?link.control_scope, ?link.channel_slots[0], LINK_TRANSPORT_SLOTS)) { ret false; }
-    link.engine.initialized = false;
-    if (!engine_h1.init(?link.engine, engine_h1.CLIENT, ?link.channel, ?link.engine_scope,
-        ?link.engine_slots[0], LINK_SLOTS, ?link.source, ?link.account,
-        link.configured, now)) { ret false; }
-    link.initialized = true;
-    link.state       = READY;
+        ?link.control_scope, ?link.channel_slots[0], TRANSPORT_SLOTS)) { ret false; }
+    if (!link.carrier.open(link, now)) { ret false; }
+    link.carried = true;
+    link.state   = OPEN;
     # a connection's age counts from when it opened
     if (sel link.lifetime_ns.some) { link.retire = http_deadline.after(now, link.lifetime_ns.some); }
+
+    # the oldest is the last, and goes first
+    var exchange: *Exchange = link.first;
+    for (exchange != nil && exchange.after != nil) { exchange = exchange.after; }
+    for (exchange != nil && link.state == OPEN) {
+        val next: *Exchange = exchange.before;
+        begin(link, exchange, now);
+        exchange = next;
+    }
     ret true;
 }
 
-# whether an idle connection has outlived the pool's reuse policy: past its
-# lifetime, or past a deadline its engine would enforce, which for an idle
-# engine is its idle timeout
+# whether an idle connection has outlived the pool's reuse policy: past its lifetime, or
+# past a deadline its carrier would enforce, which for an idle one is its idle timeout.
+# one that takes no more exchanges and has none left is over as well
 pub fun expired(link: *Link, now: time.Instant) bool {
-    if (link == nil || link.state != IDLE || link.leased || !link.initialized) { ret false; }
-    ret http_deadline.expired(link.retire, now)
-        || http_deadline.expired(engine_h1.next_deadline(?link.engine), now);
-}
-
-# publish the outbound request head. with `has_body` the body its framing fields
-# promise follows through `offer_body`
-pub fun send(link: *Link, request_method: method.Method, request_target: target.Target,
-    fields: *field.Fields, has_body: bool, now: time.Instant) bool {
-    if (link == nil || link.state != READY) { ret false; }
-    link.slot = engine_h1.enqueue_request(?link.engine, message.version_h1(1, 1),
-        request_method, request_target, fields, nil, now);
-    if (link.slot == engine_h1.NO_SLOT) { ret false; }
-    link.body_data   = nil;
-    link.body_offset = 0;
-    link.body_length = 0;
-    link.body_final  = !has_body;
-    link.state       = SENDING;
-    ret true;
-}
-
-# whether the link has passed on all it was offered and the body goes on. an
-# upstream that has answered wants no more of it
-pub fun wants_body(link: *Link) bool {
-    ret link != nil && link.state == SENDING && !link.have_headers && !link.body_final
-        && link.body_offset == link.body_length;
-}
-
-# offer the next piece of the request body, which `final` ends. the bytes stay
-# the owner's and must not move until `wants_body` is true again or the link has
-# left the exchange
-pub fun offer_body(link: *Link, data: *u8, length: usize, final: bool) bool {
-    if (!wants_body(link) || (length == 0 && !final) || (data == nil && length != 0)) {
-        ret false;
-    }
-    link.body_data   = data;
-    link.body_offset = 0;
-    link.body_length = length;
-    link.body_final  = final;
-    ret true;
-}
-
-# move the request head and the offered body toward the upstream
-fun step_outbound(link: *Link) Step {
-    if (link.engine.write_pending) { ret STEP_BLOCKED; }
-    if (link.engine.write_length != 0) {
-        engine_h1.submit_write(?link.engine);
-        ret STEP_PROGRESS;
-    }
-    if (link.engine_slots[link.slot].outbound_complete) {
-        link.state = AWAITING;
-        ret STEP_PROGRESS;
-    }
-    val left:  usize = link.body_length - link.body_offset;
-    var piece: *u8   = nil;
-    if (left != 0) { piece = ?link.body_data[link.body_offset]; }
-    val offered: engine_h1.Offer = engine_h1.offer(?link.engine, link.slot, piece, left,
-        link.body_final);
-    if (offered.status == engine_h1.OFFER_ERROR) {
-        link.state = FAILED;
-        ret STEP_ERROR;
-    }
-    if (offered.status == engine_h1.OFFER_BLOCKED) {
-        link.starving = offered.error == engine_h1.ERROR_MEMORY;
-        ret STEP_BLOCKED;
-    }
-    link.body_offset = link.body_offset + offered.consumed;
-    if (link.engine.write_length != 0) { engine_h1.submit_write(?link.engine); }
-    # the head is out and the body has yet to continue
-    if (offered.status == engine_h1.OFFER_BODY && offered.consumed == 0) { ret STEP_BLOCKED; }
-    ret STEP_PROGRESS;
-}
-
-# the upstream's answer upgraded the connection. what it sent past the answer is the
-# engine's to give once
-fun enter_tunnel(link: *Link) {
-    val opened: engine_h1.Event = engine_h1.process(?link.engine, clock.instant());
-    link.early        = opened.body;
-    link.early_length = opened.body_length;
-    link.state        = TUNNEL;
-}
-
-fun absorb(link: *Link, event: engine_h1.Event) {
-    if (event.kind == engine_h1.EVENT_RESPONSE_HEADERS) {
-        link.have_headers = true;
-        ret;
-    }
-    if (event.kind == engine_h1.EVENT_RESPONSE_BODY) {
-        ret;
-    }
-    if (event.kind == engine_h1.EVENT_RESPONSE_COMPLETE) {
-        link.inbound_complete = true;
-        if (link.engine.state == engine_h1.TUNNEL) { enter_tunnel(link); }
-        ret;
-    }
-    if (event.kind == engine_h1.EVENT_ERROR || event.kind == engine_h1.EVENT_TIMED_OUT
-        || event.kind == engine_h1.EVENT_CANCELLED || event.kind == engine_h1.EVENT_CLOSED
-        || event.kind == engine_h1.EVENT_PEER_CLOSED) {
-        if (!link.inbound_complete) { link.state = FAILED; }
-    }
-}
-
-pub fun headers_ready(link: *Link) bool {
-    ret link != nil && link.have_headers;
-}
-
-pub fun failed(link: *Link) bool {
-    ret link == nil || link.state == FAILED;
-}
-
-pub fun finished(link: *Link) bool {
-    ret link != nil && (link.state == DONE || link.inbound_complete);
-}
-
-# which limit the head of the upstream's response is past, once the link has failed
-pub fun head_fault(link: *Link) call.HeadFault {
-    if (link == nil || !link.initialized || link.slot == engine_h1.NO_SLOT) {
-        ret call.HEAD_FAULT_NONE;
-    }
-    val refused: parser.Error = link.engine_slots[link.slot].parser.error;
-    if (refused == parser.ERROR_HEADER_COUNT_LIMIT) { ret call.HEAD_FAULT_COUNT; }
-    if (refused == parser.ERROR_HEADER_BYTES_LIMIT || refused == parser.ERROR_HEADER_LINE_LIMIT) {
-        ret call.HEAD_FAULT_BYTES;
-    }
-    ret call.HEAD_FAULT_NONE;
-}
-
-# why a link that failed, or finished with no answer to pass on, did so
-pub fun reason(link: *Link) fault.Reason {
-    if (!link.initialized) {
-        if (link.connect_failed || !link.has_stream) { ret fault.CONNECT_FAILED; }
-        ret fault.OUT_OF_RESOURCES;
-    }
-    if (link.inbound_complete) { ret fault.UPGRADE_INVALID; }
-
-    if (head_fault(link) != call.HEAD_FAULT_NONE) { ret fault.RESPONSE_HEAD_LIMIT; }
-    if (link.slot != engine_h1.NO_SLOT) {
-        val refused: parser.Error = link.engine_slots[link.slot].parser.error;
-        if (refused == parser.ERROR_INCOMPLETE) { ret fault.CLOSED_EARLY; }
-        if (refused != parser.ERROR_NONE)       { ret fault.RESPONSE_INVALID; }
-    }
-
-    val ended: engine_h1.Error = link.engine.error;
-    if (link.io_failed)                  { ret fault.CONNECTION_BROKEN; }
-    if (ended == engine_h1.ERROR_NONE)   { ret fault.CLOSED_EARLY; }
-    if (ended == engine_h1.ERROR_MEMORY) { ret fault.OUT_OF_RESOURCES; }
-    if (ended >= engine_h1.ERROR_HEADER_TIMEOUT && ended <= engine_h1.ERROR_TOTAL_TIMEOUT) {
-        ret fault.RESPONSE_TIMED_OUT;
-    }
-    if (ended == engine_h1.ERROR_PROTOCOL || ended == engine_h1.ERROR_LIMIT
-        || ended == engine_h1.ERROR_NO_PROGRESS) { ret fault.RESPONSE_INVALID; }
-    ret fault.CONNECTION_BROKEN;
-}
-
-# what the host said when the connection failed, or nil where it did not
-pub fun detail(link: *Link) str {
-    if (!link.io_failed) { ret nil; }
-    ret io_error.kind_name(link.io_kind);
-}
-
-# whether the upstream has upgraded the connection, as its answer says
-pub fun upgraded(link: *Link) bool {
-    ret link != nil && link.state == TUNNEL;
+    if (link.state != OPEN || link.count != 0 || link.runner != nil) { ret false; }
+    ret link.retired || http_deadline.expired(link.retire, now)
+        || http_deadline.expired(link.carrier.due(link), now);
 }
 
 # hand an upgraded connection to who runs its tunnel. the link stays theirs until they
-# close it, and is never leased again
+# close it, and takes no exchange again
 # ---
-# runner:  given back with every completion
-# settled: told of each operation they start, which may be after they closed the link
-pub fun run_tunnel(link: *Link, runner: ptr, settled: TunnelIoFun) Tunnel {
-    link.runner = runner;
-    link.run    = settled;
+# exchange: the one that upgraded it. it leaves the link, which keeps the answer's fields
+# runner:   given back with every completion
+# settled:  told of each operation they start, which may be after they closed the link
+pub fun run_tunnel(exchange: *Exchange, runner: ptr, settled: TunnelIoFun) Tunnel {
+    val link: *Link = exchange.link;
+    link.runner  = runner;
+    link.run     = settled;
+    link.retired = true;
+    detach(exchange);
     ret Tunnel{
         transport: ?link.channel, scope: ?link.engine_scope,
-        early:     link.early, early_length: link.early_length,
+        early:     exchange.early, early_length: exchange.early_length,
     };
 }
 
-pub fun response(link: *Link) *parser.Parsed {
-    if (link == nil || !link.initialized || link.slot == engine_h1.NO_SLOT) { ret nil; }
-    ret engine_h1.parsed(?link.engine, link.slot);
-}
-
-# whether the last step stopped for want of memory
-pub fun starved(link: *Link) bool {
-    ret link != nil && link.starving;
-}
-
-# drive the upstream leg one step
+# drive the connection one step
 pub fun step(link: *Link, now: time.Instant) Step {
-    if (link == nil) { ret STEP_ERROR; }
     link.starving = false;
     if (link.state == CLOSING) {
-        if (close(link))                             { ret STEP_DONE; }
-        if (link.close_failed && link.state == FREE) { ret STEP_ERROR; }
-        ret STEP_BLOCKED;
+        if (!close(link) && link.state != FREE) { ret STEP_WAITS; }
+        ret STEP_OVER;
     }
-    if (link.state == FAILED) { ret STEP_ERROR; }
+    if (link.state == FREE || link.state == FAILED) { ret STEP_OVER; }
     if (link.state == CONNECTING) {
-        if (link.connect_pending) { ret STEP_BLOCKED; }
-        if (link.connect_failed || !link.has_stream) {
-            link.state = FAILED;
-            ret STEP_ERROR;
-        }
+        if (link.connect_pending) { ret STEP_WAITS; }
         if (!activate(link, now)) {
-            link.state = FAILED;
-            ret STEP_ERROR;
+            fail_connect(link, fault.OUT_OF_RESOURCES);
+            ret STEP_OVER;
         }
-        ret STEP_PROGRESS;
+        ret STEP_MOVED;
     }
-    if (!link.initialized)  { ret STEP_BLOCKED; }
-    if (link.state == IDLE) { ret STEP_BLOCKED; }
-    if (link.state == SENDING && !link.have_headers) {
-        val sent: Step = step_outbound(link);
-        if (sent != STEP_BLOCKED) { ret sent; }
-    }
-    # an upstream may answer before it has the whole body, to refuse it or
-    # because it needs no more, so the response is read while the body is sent.
-    # its answer ends the sending, and leaves the connection unfit for reuse
-    if (link.state == SENDING || link.state == AWAITING || link.state == STREAMING) {
-        if (link.have_headers && link.state != STREAMING) {
-            link.state = STREAMING;
-            ret STEP_HEADERS;
-        }
-        if (link.inbound_complete) {
-            link.state = DONE;
-            # the engine forbids reuse when the exchange said so, and this only
-            # records that the upstream side finished cleanly
-            link.reusable = !link.engine_slots[link.slot].close_after;
-            ret STEP_DONE;
-        }
-        val event: engine_h1.Event = engine_h1.process(?link.engine, now);
-        if (event.kind == engine_h1.EVENT_NEED_READ) {
-            engine_h1.submit_read(?link.engine);
-            ret STEP_BLOCKED;
-        }
-        if (event.kind == engine_h1.EVENT_MEMORY_BLOCKED) {
-            link.starving = true;
-            ret STEP_BLOCKED;
-        }
-        if (event.kind == engine_h1.EVENT_NONE) { ret STEP_BLOCKED; }
-        absorb(link, event);
-        if (link.state == FAILED) { ret STEP_ERROR; }
-        if (event.kind == engine_h1.EVENT_RESPONSE_HEADERS) {
-            link.state = STREAMING;
-            ret STEP_HEADERS;
-        }
-        if (event.kind == engine_h1.EVENT_RESPONSE_BODY) {
-            # the same bytes reported again are backpressure, not progress
-            if (link.engine.held_length == link.reported_held) { ret STEP_BLOCKED; }
-            link.reported_held = link.engine.held_length;
-        }
-        ret STEP_PROGRESS;
-    }
-    if (link.state == DONE || link.state == TUNNEL) { ret STEP_DONE; }
-    ret STEP_BLOCKED;
+    val taken: Step = link.carrier.step(link, now);
+    if (link.state == FAILED) { ret STEP_OVER; }
+    ret taken;
 }
 
-# take whatever response body bytes the engine is holding
-pub fun take_body(link: *Link, output: *u8, capacity: usize, produced: *usize,
-    complete: *bool) bool {
-    if (link == nil || produced == nil || complete == nil) { ret false; }
-    @produced = 0;
-    @complete = link.inbound_complete;
-    if (!link.initialized || link.slot == engine_h1.NO_SLOT) { ret false; }
-    if (link.engine.held_slot != link.slot || link.engine.held_length == 0) {
-        link.reported_held = 0;
-        ret true;
-    }
-    var count: usize = link.engine.held_length;
-    if (count > capacity) { count = capacity; }
-    var i: usize = 0;
-    for (i < count) {
-        output[i] = link.engine.held_body[i];
-        i         = i + 1;
-    }
-    if (!engine_h1.consume_body(?link.engine, link.slot, count)) { ret false; }
-    link.reported_held = link.engine.held_length;
-    @produced          = count;
-    @complete          = link.inbound_complete && link.engine.held_length == 0;
-    ret true;
-}
-
+# take the connection down
+# ---
+# ret: true once nothing of it is left and all of it came down cleanly. it is FREE when
+#      nothing is left either way, and is to be closed again until then
 pub fun close(link: *Link) bool {
-    if (link == nil || link.state == FREE) { ret false; }
+    if (link.state == FREE) { ret false; }
     if (!link.close_started) {
         link.close_started = true;
         link.state         = CLOSING;
         if (link.connect_pending) { transition_ok(cancel.cancel(?link.operation_root)); }
-        if (link.initialized) {
-            link.engine_close_owned = link.engine_close_owned
-                || link.engine.state == engine_h1.CLOSED
-                || link.engine.close_pending;
-            if (!engine_h1.cancel_connection(?link.engine)
-                && link.engine.state != engine_h1.CLOSED) {
-                link.close_failed = true;
-            }
-            link.engine_close_owned = link.engine_close_owned
-                || link.engine.state == engine_h1.CLOSED
-                || link.engine.close_pending;
-        }
     }
     if (link.connect_pending) { ret false; }
-    if (link.initialized) {
-        if (link.slot != engine_h1.NO_SLOT
-            && link.engine_slots[link.slot].state != engine_h1.SLOT_FREE
-            && !link.engine_slots[link.slot].released) {
-            val sequence: u64 = link.engine_slots[link.slot].sequence;
-            if (sequence == 0
-                || !engine_h1.abandon(?link.engine, link.slot, sequence)) {
-                link.close_failed = true;
-            }
-        }
-        # what a tunnel left in flight settles before the engine's storage goes
-        if (link.runner != nil
-            && transport.snapshot(?link.channel).lifecycle.outstanding != 0) { ret false; }
-        if (!engine_h1.destroy(?link.engine)) { ret false; }
-        link.initialized = false;
-        if (link.engine_close_owned) { link.has_stream = false; }
+    if (link.carried) {
+        if (!link.carrier.close(link)) { ret false; }
+        link.carried = false;
+        if (link.socket_gone) { link.has_stream = false; }
     }
     if (link.has_stream) {
         val closed: err[io_error.Error] = tcp.stream_close(?link.stream);
@@ -843,23 +878,17 @@ pub fun close(link: *Link) bool {
             || !operation_ok(cancel.dnit(?link.operation_root))) { link.close_failed = true; }
         link.scopes_live = false;
     }
-    link.leased = false;
-    link.state  = FREE;
+    link.state = FREE;
     ret !link.close_failed;
 }
 
-# the earliest engine deadline of a live link, as monotonic nanoseconds
+# the earliest deadline a live link has, as monotonic nanoseconds
 pub fun deadline(link: *Link, at_ns: *u64) bool {
-    # a link that ended or comes down waits for nothing its engine would time out
-    if (link == nil || !link.initialized || link.state == FAILED || link.state == DONE
-        || link.state == CLOSING) { ret false; }
-    var next: engine_h1.Deadline = engine_h1.next_deadline(?link.engine);
-    if (link.state == IDLE) { next = http_deadline.earlier(next, link.retire); }
-    if (!next.active)       { ret false; }
+    # a link that ended or comes down waits for nothing its carrier would time out
+    if (link.state != OPEN) { ret false; }
+    var next: http_deadline.Deadline = link.carrier.due(link);
+    if (link.count == 0) { next = http_deadline.earlier(next, link.retire); }
+    if (!next.active)    { ret false; }
     @at_ns = time.instant_to_nsec(next.at);
     ret true;
-}
-
-pub fun teardown_failed(link: *Link) bool {
-    ret link != nil && link.close_failed;
 }

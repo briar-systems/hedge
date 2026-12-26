@@ -1,0 +1,639 @@
+# HTTP/2 on a link, in the clear and by prior knowledge: many exchanges at a time
+#
+# mach-http's engine is the protocol and a session its host. It lends the engine its
+# memory, moves its bytes, and turns its events into what became of each exchange, which
+# has a stream of its own.
+#
+# The part of an answer whose client is slow stays in the engine, in memory that stream's
+# own window bounds, and the engine reads on for the others. The connection's window holds
+# every stream's at once, so no client ever stops another.
+
+use hedge.clock;
+use hedge.config.lanes;
+use hedge.config.schema;
+use hedge.dispatch.call;
+use hedge.memory;
+use served: hedge.protocol.h2;
+use hedge.protocol.pseudo;
+use hedge.protocol.requests;
+use hedge.proxy.fault;
+use hedge.proxy.link;
+use hedge.testing;
+use http_deadline: http.core.deadline;
+use http.core.field;
+use http.core.message;
+use http.core.transport;
+use engine_h2: http.h2.connection;
+use http.h2.hpack;
+use std.chrono.time;
+use std.memory.buffers;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view;
+
+# how much of one answer may arrive before its client takes it
+val STREAM_WINDOW: usize = 65535;
+# frames put together for one write, at most
+val WRITE_FRAMES: usize = 64;
+# the exchanges put on a connection before its upstream has said how many it takes. most
+# say a hundred or more, and one that takes fewer refuses the rest unseen
+pub val ASSUMED: usize = 100;
+# what a request has beside the fields a client sent, hedge's own and the pseudo-fields:
+# how long its body is, and that trailers are taken
+val FRAMING_FIELDS: usize = 2;
+
+# what the connections to every HTTP/2 upstream run with
+# ---
+# configured: the engine, but for the idle timeout, which is a route's
+# budgets:    what a connection may borrow
+pub rec Settings {
+    configured: engine_h2.Config;
+    budgets:    memory.Budgets;
+}
+
+# ---
+# configured:  what the engine runs with
+# streams:     the exchanges on the connection, by stream
+# full:        the connection's memory held no more streams, and none has gone since
+# closing:     the connection is being taken down
+# engine_live: the engine holds something
+pub rec Session {
+    configured:  engine_h2.Config;
+    engine:      engine_h2.Engine;
+    streams:     requests.Table[link.Exchange];
+    full:        bool;
+    closing:     bool;
+    engine_live: bool;
+
+    # decodes a header block of a stream that is gone, so HPACK stays in step
+    refused_encoded:  [served.STREAM_ENCODED_BYTES]u8;
+    refused_fields:   [served.STREAM_FIELD_SLOTS]field.Field;
+    refused_strings:  [served.STREAM_STRING_BYTES]u8;
+    refused_pending:  [served.STREAM_PENDING_ENTRIES]hpack.Entry;
+    read_buffer:      [served.READ_BYTES]u8;
+    controls:         [served.CONTROL_SLOTS]engine_h2.Control;
+    inbound_entries:  [served.INBOUND_ENTRIES]hpack.Entry;
+    inbound_storage:  [served.TABLE_STORAGE_BYTES]u8;
+    outbound_entries: [served.OUTBOUND_ENTRIES]hpack.Entry;
+    outbound_storage: [served.TABLE_STORAGE_BYTES]u8;
+}
+
+# the engine of a connection that carries up to `streams` exchanges
+#
+# It is what a served connection runs with the two directions changed over: what comes in
+# is held to what an upstream may answer, and what goes out to what a client may ask with
+# hedge's own fields beside.
+# ---
+# request_ns: the most time a request has, zero for no limit. a header block, a write and
+#             an upstream that takes no more of a body are held to it
+fun engine_config(limits: *schema.Limits, streams: usize, request_ns: u64) engine_h2.Config {
+    var bounds:   message.Limits = message.limits_default();
+    val answered: usize          = limits.max_response_header_bytes;
+    val asked:    field.Limits   = lanes.request_fields(limits);
+    val bytes:    usize          = asked.max_bytes + call.OWN_FIELD_BYTES
+        + lanes.h1_limits(limits).max_target_bytes;
+    bounds.request_fields = field.limits(limits.max_response_header_count, answered, answered,
+        answered);
+    bounds.response_fields = field.limits(asked.max_count + call.OWN_FIELDS
+        + pseudo.REQUEST_PSEUDO_FIELDS + FRAMING_FIELDS, bytes, bytes, bytes);
+
+    var allowed_ns: u64 = request_ns;
+    if (allowed_ns == 0) { allowed_ns = clock.UNBOUNDED_NS; }
+    var configured: engine_h2.Config = served.config_from(bounds, streams, served.Timeouts{
+        header_ns: allowed_ns, idle_ns: clock.UNBOUNDED_NS, write_ns: request_ns,
+    });
+    configured.report_oversized             = false;
+    configured.local.max_concurrent_streams = 0;
+    configured.local.initial_window_size    = STREAM_WINDOW::u32;
+    configured.connection_window_size       = (streams * STREAM_WINDOW)::u32;
+    ret configured;
+}
+
+# what a connection with `streams` exchanges may borrow: the engine's buffers, what every
+# stream may have sent and nobody taken, with the ends of the buffers it is kept in, and
+# the rest for the streams themselves
+fun split(configured: engine_h2.Config, total: usize) memory.Budgets {
+    var source: buffers.Source = memory.measurement_source();
+    val window: usize          = configured.connection_window_size::usize;
+    var io:     usize          = engine_h2.connection_footprint(?source, configured);
+    if (io < lanes.IO_BUDGET) { io = lanes.IO_BUDGET; }
+    ret memory.connection_budgets(total, 0, io, 0, window + window / 4, lanes.RESERVE);
+}
+
+# whether the budgets fund every stream there may be, one of them with the longest heads
+fun funded(configured: engine_h2.Config, budgets: memory.Budgets) bool {
+    var source: buffers.Source = memory.measurement_source();
+    ret budgets.lanes[memory.LANE_REQUEST::usize]
+        >= configured.max_streams * engine_h2.stream_footprint(?source, configured)
+        + engine_h2.wide_footprint(?source, configured);
+}
+
+# how the memory a connection may have is spent on one to an upstream: on as many
+# exchanges at once as a client may have on one, as far as it funds them
+# ---
+# request_ns: the most time a request has, zero for no limit
+pub fun settings(limits: *schema.Limits, request_ns: u64) Settings {
+    val total: usize = lanes.connection_bytes(limits);
+    var least: usize = 1;
+    var most:  usize = limits.max_concurrent_streams;
+    for (least < most) {
+        val middle:     usize            = least + (most - least + 1) / 2;
+        val configured: engine_h2.Config = engine_config(limits, middle, request_ns);
+        if (funded(configured, split(configured, total))) { least = middle; }
+        or                                                { most = middle - 1; }
+    }
+    val chosen: engine_h2.Config = engine_config(limits, least, request_ns);
+    ret Settings{configured: chosen, budgets: split(chosen, total)};
+}
+
+# ready a session for a new link
+# ---
+# idle_ns: how long the connection waits with no exchange on it
+pub fun prepare(session: *Session, configured: engine_h2.Config, idle_ns: u64) {
+    session.configured                 = configured;
+    session.configured.idle_timeout_ns = idle_ns;
+    session.engine.initialized         = false;
+    session.full                       = false;
+    session.closing                    = false;
+    session.engine_live                = false;
+    requests.reset[link.Exchange](?session.streams);
+}
+
+fun of(owner: *link.Link) *Session {
+    ret owner.session::*Session;
+}
+
+fun open(owner: *link.Link, now: time.Instant) bool {
+    val session: *Session               = of(owner);
+    val refused: engine_h2.StreamMemory = engine_h2.StreamMemory{
+        encoded:          ?session.refused_encoded[0],
+        encoded_capacity: served.STREAM_ENCODED_BYTES,
+        fields:           ?session.refused_fields[0],
+        field_capacity:   served.STREAM_FIELD_SLOTS,
+        strings:          ?session.refused_strings[0],
+        string_capacity:  served.STREAM_STRING_BYTES,
+        pending:          ?session.refused_pending[0],
+        pending_capacity: served.STREAM_PENDING_ENTRIES,
+    };
+    session.engine_live = engine_h2.init(?session.engine, engine_h2.CLIENT, ?owner.channel,
+        ?owner.engine_scope, ?owner.source, ?owner.account,
+        ?session.read_buffer[0], served.READ_BYTES,
+        ?session.controls[0], served.CONTROL_SLOTS,
+        ?session.inbound_entries[0], served.INBOUND_ENTRIES,
+        ?session.inbound_storage[0], served.TABLE_STORAGE_BYTES,
+        ?session.outbound_entries[0], served.OUTBOUND_ENTRIES,
+        ?session.outbound_storage[0], served.TABLE_STORAGE_BYTES,
+        refused, session.configured, now);
+    ret session.engine_live;
+}
+
+# how many exchanges the upstream takes at once, as far as this side can carry them
+fun most_streams(session: *Session) usize {
+    val granted: usize = session.engine.peer.max_concurrent_streams::usize;
+    if (granted < session.configured.max_streams) { ret granted; }
+    ret session.configured.max_streams;
+}
+
+fun room(owner: *link.Link) bool {
+    val session: *Session          = of(owner);
+    val engine:  *engine_h2.Engine = ?session.engine;
+    ret !session.full && !engine.goaway_received
+        && (engine.state == engine_h2.PREFACE || engine.state == engine_h2.OPEN)
+        && engine.active_streams < most_streams(session);
+}
+
+fun refuse(exchange: *link.Exchange, reason: fault.Reason, detail: str) {
+    link.fail_exchange(exchange, link.Failure{reason: reason, detail: detail,
+        head: call.HEAD_FAULT_NONE, unseen: true});
+}
+
+fun begin(owner: *link.Link, exchange: *link.Exchange, now: time.Instant) {
+    val session: *Session = of(owner);
+    if (!room(owner)) {
+        # the upstream took fewer than were put here before it had said so
+        refuse(exchange, fault.CLOSED_EARLY, "refused_stream");
+        ret;
+    }
+    val id: u32 = engine_h2.open_local(?session.engine, nil);
+    if (id == engine_h2.NO_STREAM) {
+        # there is no memory for it, or this was the last number there is
+        session.full = true;
+        refuse(exchange, fault.OUT_OF_RESOURCES, nil);
+        ret;
+    }
+    exchange.id         = id::u64;
+    exchange.generation = engine_h2.stream_for(?session.engine, id).generation;
+    requests.add[link.Exchange](?session.streams, ?exchange.entry, exchange, id);
+}
+
+# whether a head says that nothing follows it
+fun bare(exchange: *link.Exchange) bool {
+    ret exchange.piece_final && exchange.piece_length == 0;
+}
+
+# send the head of a request, which goes out whole. one that finds another's still leaving
+# waits for its turn
+# ---
+# ret: false when there is no memory for it now
+fun send_head(session: *Session, exchange: *link.Exchange, now: time.Instant) bool {
+    val request: *link.Request  = ?exchange.request;
+    var lead:    [4]field.Field = [4]field.Field{
+        link.own_field(":method", 7, request.method.token),
+        link.own_field(":scheme", 7, view.view("http", 4)),
+        link.own_field(":path", 5, request.target.raw),
+        link.own_field(":authority", 10, request.authority),
+    };
+    var fields: field.Fields = link.head_fields(request, ?lead[0], 4);
+    if (request.body == link.BODY_LENGTH) {
+        field.append(?fields, link.own_field("content-length", 14, request.length_text));
+    }
+    if (request.takes_trailers) {
+        field.append(?fields, link.own_field("te", 2, view.view("trailers", 8)));
+    }
+
+    val ends:  bool            = bare(exchange);
+    val taken: engine_h2.Offer = engine_h2.send_headers(?session.engine, exchange.id::u32,
+        fields.items, fields.len, ends, true);
+    if (taken.status == engine_h2.OFFER_BLOCKED) {
+        requests.park[link.Exchange](?session.streams, ?exchange.entry);
+        ret taken.error != engine_h2.ERROR_MEMORY;
+    }
+    if (taken.status == engine_h2.OFFER_ERROR) {
+        refuse(exchange, fault.OUT_OF_RESOURCES, nil);
+        ret true;
+    }
+    exchange.exposed = true;
+    if (ends) { exchange.sent = true; }
+    or        { offer(session, exchange, now); }
+    ret true;
+}
+
+# have the engine's scheduler give an exchange its share of the connection while it has
+# some of its body to send
+fun offer(session: *Session, exchange: *link.Exchange, now: time.Instant) {
+    if (exchange.piece_offset != exchange.piece_length || exchange.piece_final) {
+        engine_h2.set_writable(?session.engine, exchange.id::u32, true, now);
+    }
+}
+
+fun offered(owner: *link.Link, exchange: *link.Exchange, now: time.Instant) {
+    if (exchange.exposed) { offer(of(owner), exchange, now); }
+}
+
+# whether trailers follow the piece that ends a body
+fun has_trailers(exchange: *link.Exchange) bool {
+    val trailers: *field.Fields = exchange.request.trailers;
+    ret exchange.piece_final && trailers != nil && trailers.len != 0;
+}
+
+# frame the next of an exchange: some of its body, or the trailers that end it
+fun send_piece(session: *Session, exchange: *link.Exchange, now: time.Instant) engine_h2.Offer {
+    val left: usize = exchange.piece_length - exchange.piece_offset;
+    if (left == 0 && has_trailers(exchange)) {
+        val trailers: *field.Fields = exchange.request.trailers;
+        ret engine_h2.send_headers(?session.engine, exchange.id::u32, trailers.items,
+            trailers.len, true, true);
+    }
+    var piece: *u8 = nil;
+    if (left != 0) { piece = ?exchange.piece[exchange.piece_offset]; }
+    ret engine_h2.offer_data(?session.engine, exchange.id::u32, piece, left,
+        exchange.piece_final && !has_trailers(exchange), now);
+}
+
+# frame the next of the body the engine's scheduler chose
+# ---
+# ret: MOVED when some was framed, and WAITS when none can be now
+fun send_next(owner: *link.Link, session: *Session, now: time.Instant) link.Step {
+    for {
+        val id: u32 = engine_h2.writable_stream(?session.engine);
+        if (id == engine_h2.NO_STREAM) { ret link.STEP_WAITS; }
+        val exchange: *link.Exchange = requests.find[link.Exchange](?session.streams, id);
+        if (exchange == nil) {
+            engine_h2.set_writable(?session.engine, id, false, now);
+            cnt;
+        }
+
+        val taken: engine_h2.Offer = send_piece(session, exchange, now);
+        if (taken.status == engine_h2.OFFER_BLOCKED) {
+            owner.starving = owner.starving || taken.error == engine_h2.ERROR_MEMORY;
+            ret link.STEP_WAITS;
+        }
+        if (taken.status == engine_h2.OFFER_ERROR) {
+            engine_h2.set_writable(?session.engine, id, false, now);
+            link.fail_exchange(exchange, link.Failure{reason: fault.CONNECTION_BROKEN,
+                detail: nil, head: call.HEAD_FAULT_NONE, unseen: false});
+            ret link.STEP_MOVED;
+        }
+        exchange.piece_offset = exchange.piece_offset + taken.consumed;
+        if (taken.status == engine_h2.OFFER_DONE) { exchange.sent = true; }
+        or (has_trailers(exchange))               { offer(session, exchange, now); }
+        if (link.wants_body(exchange))            { link.notice(exchange); }
+        ret link.STEP_MOVED;
+    }
+    ret link.STEP_WAITS;
+}
+
+# frame what the exchanges have to send: heads as they came, and then their bodies in turns
+fun send(owner: *link.Link, session: *Session, now: time.Instant) link.Step {
+    # heads wait for each other, and all of them for memory
+    for (!session.engine.header_output_active) {
+        requests.unpark[link.Exchange](?session.streams);
+        val exchange: *link.Exchange = requests.take_ready[link.Exchange](?session.streams);
+        if (exchange == nil)                             { brk; }
+        if (exchange.exposed || exchange.failed)         { cnt; }
+        if (!send_head(session, exchange, now))          { owner.starving = true; }
+        if (exchange.entry.queue != 0 || owner.starving) { brk; }
+        ret link.STEP_MOVED;
+    }
+
+    # the write buffer takes frames of many streams, and one write then carries them
+    var framed: usize = 0;
+    for (framed < WRITE_FRAMES) {
+        if (send_next(owner, session, now) != link.STEP_MOVED) { brk; }
+        framed = framed + 1;
+    }
+    if (framed != 0) { ret link.STEP_MOVED; }
+    ret link.STEP_WAITS;
+}
+
+# the name RFC 9113 gives an error code
+fun code_name(code: u32) str {
+    if (code == engine_h2.H2_NO_ERROR)            { ret "no_error"; }
+    if (code == engine_h2.H2_PROTOCOL_ERROR)      { ret "protocol_error"; }
+    if (code == engine_h2.H2_INTERNAL_ERROR)      { ret "internal_error"; }
+    if (code == engine_h2.H2_FLOW_CONTROL_ERROR)  { ret "flow_control_error"; }
+    if (code == engine_h2.H2_SETTINGS_TIMEOUT)    { ret "settings_timeout"; }
+    if (code == engine_h2.H2_STREAM_CLOSED)       { ret "stream_closed"; }
+    if (code == engine_h2.H2_FRAME_SIZE_ERROR)    { ret "frame_size_error"; }
+    if (code == engine_h2.H2_REFUSED_STREAM)      { ret "refused_stream"; }
+    if (code == engine_h2.H2_CANCEL)              { ret "cancel"; }
+    if (code == engine_h2.H2_COMPRESSION_ERROR)   { ret "compression_error"; }
+    if (code == engine_h2.H2_CONNECT_ERROR)       { ret "connect_error"; }
+    if (code == engine_h2.H2_ENHANCE_YOUR_CALM)   { ret "enhance_your_calm"; }
+    if (code == engine_h2.H2_INADEQUATE_SECURITY) { ret "inadequate_security"; }
+    if (code == engine_h2.H2_HTTP_1_1_REQUIRED)   { ret "http_1_1_required"; }
+    ret "unknown_error";
+}
+
+fun timed_out(error: engine_h2.Error) bool {
+    ret error >= engine_h2.ERROR_HEADER_TIMEOUT && error <= engine_h2.ERROR_TOTAL_TIMEOUT;
+}
+
+# why the connection failed
+fun failure_of(owner: *link.Link, session: *Session) link.Failure {
+    val ended:   engine_h2.Error = session.engine.error;
+    var failure: link.Failure    = link.Failure{reason: fault.RESPONSE_INVALID,
+        detail: link.io_detail(owner), head: call.HEAD_FAULT_NONE, unseen: false};
+    if (owner.io_failed) { failure.reason = fault.CONNECTION_BROKEN; }
+    or (ended == engine_h2.ERROR_NONE || ended == engine_h2.ERROR_TRANSPORT) {
+        failure.reason = fault.CLOSED_EARLY;
+    }
+    or (timed_out(ended))                { failure.reason = fault.RESPONSE_TIMED_OUT; }
+    or (ended == engine_h2.ERROR_MEMORY) { failure.reason = fault.OUT_OF_RESOURCES; }
+    ret failure;
+}
+
+# the regular fields of a header block, which stay the engine's
+fun fields_of(block: engine_h2.HeaderBlock) field.Fields {
+    val count: usize = block.count - block.regular_offset;
+    if (count == 0) { ret field.Fields{valid: true}; }
+    val items:  *field.Field = ?block.fields[block.regular_offset];
+    var fields: field.Fields = field.init(items, count,
+        field.limits(count, (-1)::usize, (-1)::usize, (-1)::usize));
+    var i: usize = 0;
+    for (i < count) {
+        fields.bytes = fields.bytes + items[i].name.len + items[i].value.len;
+        i            = i + 1;
+    }
+    fields.len = count;
+    ret fields;
+}
+
+# end an exchange whose stream is over, and leave the connection to the others
+fun lose(session: *Session, exchange: *link.Exchange, event: engine_h2.Event) {
+    var failure: link.Failure = link.Failure{reason: fault.CLOSED_EARLY,
+        detail: code_name(event.code), head: call.HEAD_FAULT_NONE, unseen: false};
+    if (event.kind == engine_h2.EVENT_STREAM_RETRY) {
+        # the upstream goes away, and says that it has not looked at this one
+        failure.detail = "goaway";
+        failure.unseen = true;
+    }
+    or (event.kind == engine_h2.EVENT_STREAM_RESET) {
+        failure.unseen = event.code == engine_h2.H2_REFUSED_STREAM;
+        if (timed_out(event.error)) {
+            failure.reason = fault.RESPONSE_TIMED_OUT;
+            failure.detail = nil;
+        }
+    }
+    or {
+        # what it sent is no answer, or a head past what hedge takes
+        failure.reason = fault.RESPONSE_INVALID;
+        if (event.code == engine_h2.H2_ENHANCE_YOUR_CALM) {
+            failure.reason = fault.RESPONSE_HEAD_LIMIT;
+            failure.head   = call.HEAD_FAULT_BYTES;
+            failure.detail = nil;
+        }
+    }
+    link.fail_exchange(exchange, failure);
+}
+
+# let go of an event of a stream nobody waits for any more
+fun discard(session: *Session, event: engine_h2.Event, now: time.Instant) {
+    val engine: *engine_h2.Engine = ?session.engine;
+    if (event.kind == engine_h2.EVENT_DATA) { engine_h2.skip_data(engine, event.stream_id); }
+    or                                      { engine_h2.release_event(engine, event.stream_id, event.generation); }
+    engine_h2.cancel_stream(engine, event.stream_id, engine_h2.H2_CANCEL);
+    engine_h2.release_stream(engine, event.stream_id, event.generation, now);
+}
+
+# what an event says of an exchange
+fun apply_stream(session: *Session, event: engine_h2.Event, now: time.Instant) {
+    val exchange: *link.Exchange = requests.find[link.Exchange](?session.streams, event.stream_id);
+    if (exchange == nil) {
+        discard(session, event, now);
+        ret;
+    }
+    if (event.kind == engine_h2.EVENT_STREAM_RESET || event.kind == engine_h2.EVENT_STREAM_RETRY
+        || event.kind == engine_h2.EVENT_STREAM_ERROR) {
+        lose(session, exchange, event);
+        ret;
+    }
+    var trailers: field.Fields = field.Fields{valid: true};
+    if (event.kind == engine_h2.EVENT_RESPONSE_HEADERS) {
+        link.begin_answer(exchange, link.Answer{status: event.headers.status,
+            fields:     fields_of(event.headers),
+            has_length: event.headers.has_content_length,
+            length:     event.headers.content_length});
+    }
+    if (event.kind == engine_h2.EVENT_TRAILERS) { trailers = fields_of(event.headers); }
+    if (event.kind != engine_h2.EVENT_DATA) {
+        engine_h2.release_event(?session.engine, event.stream_id, event.generation);
+    }
+    if (event.end_stream || event.kind == engine_h2.EVENT_STREAM_END
+        || event.kind == engine_h2.EVENT_TRAILERS) { link.end_answer(exchange, trailers); }
+    or (event.kind == engine_h2.EVENT_DATA) { link.notice(exchange); }
+}
+
+fun apply(owner: *link.Link, session: *Session, event: engine_h2.Event,
+    now: time.Instant) link.Step {
+    if (event.kind == engine_h2.EVENT_NEED_READ) {
+        engine_h2.submit_read(?session.engine);
+        ret link.STEP_WAITS;
+    }
+    if (event.kind == engine_h2.EVENT_MEMORY_BLOCKED) {
+        owner.starving = true;
+        ret link.STEP_WAITS;
+    }
+    if (event.kind == engine_h2.EVENT_NONE) { ret link.STEP_WAITS; }
+    # input waits for output to leave, which is the next step or a completion
+    if (event.kind == engine_h2.EVENT_BLOCKED) {
+        if (engine_h2.pending_work(?session.engine)) { ret link.STEP_MOVED; }
+        ret link.STEP_WAITS;
+    }
+    if (event.kind == engine_h2.EVENT_CLOSED || event.kind == engine_h2.EVENT_PEER_CLOSED
+        || event.kind == engine_h2.EVENT_ERROR || event.kind == engine_h2.EVENT_TIMED_OUT
+        || event.kind == engine_h2.EVENT_CANCELLED) {
+        link.fail(owner, failure_of(owner, session));
+        ret link.STEP_OVER;
+    }
+    if (event.kind == engine_h2.EVENT_SETTINGS && session.engine.peer_settings_received) {
+        owner.granted = opt[usize].some{most_streams(session)};
+        ret link.STEP_MOVED;
+    }
+    if (event.kind == engine_h2.EVENT_GOAWAY) {
+        owner.retired = true;
+        ret link.STEP_MOVED;
+    }
+    if (event.stream_id != engine_h2.NO_STREAM && event.generation != 0) {
+        apply_stream(session, event, now);
+    }
+    ret link.STEP_MOVED;
+}
+
+fun settle(owner: *link.Link, settled: *transport.Completion, now: time.Instant) bool {
+    val session: *Session        = of(owner);
+    val event:   engine_h2.Event = engine_h2.complete_io(?session.engine, settled, now);
+    if (owner.state == link.OPEN) { apply(owner, session, event, now); }
+    ret true;
+}
+
+fun step(owner: *link.Link, now: time.Instant) link.Step {
+    val session: *Session          = of(owner);
+    val engine:  *engine_h2.Engine = ?session.engine;
+    val due:     engine_h2.Event   = engine_h2.tick(engine, now);
+    if (due.kind != engine_h2.EVENT_NONE) { ret apply(owner, session, due, now); }
+    # a stream both sides are done with is its exchange's until that is released
+    for (engine_h2.moved_stream(engine) != engine_h2.NO_STREAM) {}
+
+    if (send(owner, session, now) == link.STEP_MOVED) { ret link.STEP_MOVED; }
+    # the engine frames its own preface, settings and window updates, and finds only here
+    # whether there are any
+    if (!engine.write_pending && engine_h2.submit_write(engine, now)) { ret link.STEP_MOVED; }
+
+    # what a client has not taken waits with its stream, and the engine reads on for the
+    # others. with no memory for that the engine waits instead
+    if (engine.held && engine.held_kind == engine_h2.EVENT_DATA
+        && !engine_h2.keep_data(engine, engine.held_stream)) {
+        owner.starving = true;
+        ret link.STEP_WAITS;
+    }
+    ret apply(owner, session, engine_h2.process(engine, now), now);
+}
+
+# what was taken makes room for more, and the upstream is told so
+fun take(owner: *link.Link, exchange: *link.Exchange, output: *u8, capacity: usize) usize {
+    val session: *Session = of(owner);
+    val count:   usize    = engine_h2.read_data(?session.engine, exchange.id::u32, output, capacity);
+    if (count != 0 && engine_h2.pending_work(?session.engine)) { link.stir(owner); }
+    ret count;
+}
+
+fun left(owner: *link.Link, exchange: *link.Exchange) bool {
+    ret engine_h2.arrived_data(?of(owner).engine, exchange.id::u32) != 0;
+}
+
+# the stream goes, and the upstream is told where it was not done with it
+fun release(owner: *link.Link, exchange: *link.Exchange, now: time.Instant) {
+    if (!exchange.entry.linked) { ret; }
+    val session: *Session          = of(owner);
+    val engine:  *engine_h2.Engine = ?session.engine;
+    requests.remove[link.Exchange](?session.streams, ?exchange.entry);
+    engine_h2.cancel_stream(engine, exchange.id::u32, engine_h2.H2_CANCEL);
+    # one the engine has yet to report on is given back with that event
+    engine_h2.release_stream(engine, exchange.id::u32, exchange.generation, now);
+    session.full = false;
+    if (engine_h2.pending_work(engine)) { link.stir(owner); }
+}
+
+fun due(owner: *link.Link) http_deadline.Deadline {
+    ret engine_h2.next_deadline(?of(owner).engine);
+}
+
+# the engine's operations end with its scope, and it then closes the socket itself
+fun close(owner: *link.Link) bool {
+    val session: *Session          = of(owner);
+    val engine:  *engine_h2.Engine = ?session.engine;
+    if (!session.engine_live) { ret true; }
+    if (!session.closing) {
+        session.closing = true;
+        cancel.cancel(?owner.engine_scope);
+    }
+    # the first fails a connection that was whole, and the second closes a failed one
+    engine_h2.tick(engine, clock.instant());
+    engine_h2.tick(engine, clock.instant());
+    owner.socket_gone = owner.socket_gone || engine.close_pending
+        || engine.state == engine_h2.CLOSED;
+    if (engine.held && engine.held_kind == engine_h2.EVENT_DATA) {
+        engine_h2.skip_data(engine, engine.held_stream);
+    }
+    if (!engine_h2.destroy(engine)) { ret false; }
+    session.engine_live = false;
+    ret true;
+}
+
+pub val CARRIER: link.Carrier = link.Carrier{
+    open:    open,
+    settle:  settle,
+    step:    step,
+    room:    room,
+    begin:   begin,
+    offered: offered,
+    take:    take,
+    left:    left,
+    release: release,
+    due:     due,
+    close:   close,
+};
+
+test settings__fund_every_stream_they_offer {
+    val graph: *schema.Graph = testing.heap[schema.Graph](1);
+    schema.reset_graph(graph);
+    val limits: *schema.Limits = ?graph.limits;
+
+    # by default a connection takes as many exchanges as a client may have on one
+    val usual: Settings = settings(limits, 1000000000);
+    if (usual.configured.max_streams != limits.max_concurrent_streams
+        || !funded(usual.configured, usual.budgets)) { ret 1; }
+
+    # less memory takes fewer, each of which still has all of its window
+    limits.connection_memory_bytes = 2097152;
+    val small: Settings = settings(limits, 0);
+    if (small.configured.max_streams < 4
+        || small.configured.max_streams >= usual.configured.max_streams
+        || !funded(small.configured, small.budgets)
+        || small.configured.connection_window_size::usize
+        != small.configured.max_streams * STREAM_WINDOW) { ret 2; }
+    var held: usize = 0;
+    var lane: usize = 0;
+    for (lane < memory.LANES::usize) {
+        held = held + small.budgets.lanes[lane];
+        lane = lane + 1;
+    }
+    if (held != 2097152) { ret 3; }
+    ret 0;
+}

@@ -1,0 +1,408 @@
+# HTTP/1.1 on a link: one exchange at a time
+
+use hedge.clock;
+use hedge.connection;
+use hedge.dispatch.call;
+use hedge.proxy.fault;
+use hedge.proxy.link;
+use http_deadline: http.core.deadline;
+use http.core.field;
+use http.core.message;
+use http.core.status;
+use http.core.transport;
+use engine_h1: http.h1.connection;
+use http.h1.framing;
+use http.h1.parser;
+use std.chrono.time;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.view;
+
+# steps enough for a connection that holds a whole message to reach its end
+val SETTLE_STEPS: usize = 4;
+
+# ---
+# configured:  what the engine runs with
+# exchange:    the one the connection carries, nil between two
+# slot:        the engine's record of it
+# outbound:    its head as it is written
+# reported:    how much held body its owner knows of, since the engine reports what it
+#              holds on every turn until it is taken
+# closing:     the connection is being taken down
+# engine_live: the engine holds something
+pub rec Session {
+    configured:  engine_h1.Config;
+    engine:      engine_h1.Engine;
+    slots:       [1]engine_h1.Slot;
+    exchange:    *link.Exchange;
+    slot:        usize;
+    outbound:    field.Fields;
+    reported:    usize;
+    closing:     bool;
+    engine_live: bool;
+}
+
+# the engine must be configured to the storage a session owns: a pipeline depth or header
+# bound larger than its buffers would have the engine index past them
+#
+# the served configuration's buffers and message bounds carry over, and the route's reuse
+# policy replaces its idle timeout. the engine's whole-life bound is never set, since it
+# would fail an exchange in flight: the lifetime only stops reuse. the served head and
+# write timeouts are what one client is given, and here they would run while a client is
+# still sending its body, so only the request's own bound applies
+# ---
+# idle_ns: how long the connection waits between exchanges
+pub fun configure(base: engine_h1.Config, idle_ns: u64) engine_h1.Config {
+    var configured: engine_h1.Config = base;
+    configured.max_pipeline      = 1;
+    configured.idle_timeout_ns   = idle_ns;
+    configured.total_timeout_ns  = 0;
+    configured.header_timeout_ns = clock.UNBOUNDED_NS;
+    configured.write_timeout_ns  = 0;
+    if (base.request_timeout_ns != 0) {
+        configured.header_timeout_ns = base.request_timeout_ns;
+        configured.write_timeout_ns  = base.request_timeout_ns;
+    }
+    ret configured;
+}
+
+# ready a session for a new link
+pub fun prepare(session: *Session, configured: engine_h1.Config) {
+    session.configured         = configured;
+    session.engine.initialized = false;
+    session.exchange           = nil;
+    session.slot               = engine_h1.NO_SLOT;
+    session.reported           = 0;
+    session.closing            = false;
+    session.engine_live        = false;
+}
+
+fun of(owner: *link.Link) *Session {
+    ret owner.session::*Session;
+}
+
+fun open(owner: *link.Link, now: time.Instant) bool {
+    val session: *Session = of(owner);
+    session.engine_live = engine_h1.init(?session.engine, engine_h1.CLIENT, ?owner.channel,
+        ?owner.engine_scope, ?session.slots[0], 1, ?owner.source, ?owner.account,
+        session.configured, now);
+    ret session.engine_live;
+}
+
+fun room(owner: *link.Link) bool {
+    val session: *Session = of(owner);
+    ret session.exchange == nil && session.engine.state == engine_h1.OPEN;
+}
+
+# the fields that frame the request on this connection, behind its own
+fun frame(request: *link.Request, fields: *field.Fields) bool {
+    if (request.upgrade.len != 0) {
+        ret field.append(fields, link.own_field("upgrade", 7, request.upgrade)) == field.ADD_OK
+            && field.append(fields, link.own_field("connection", 10, view.view("Upgrade", 7))) == field.ADD_OK;
+    }
+    # the upstream is told that trailers are taken, of this connection alone
+    if (request.takes_trailers
+        && (field.append(fields, link.own_field("te", 2, view.view("trailers", 8))) != field.ADD_OK
+        || field.append(fields, link.own_field("connection", 10, view.view("TE", 2))) != field.ADD_OK)) {
+        ret false;
+    }
+    if (request.body == link.BODY_OPEN) {
+        ret field.append(fields, link.own_field("transfer-encoding", 17, view.view("chunked", 7)))
+            == field.ADD_OK;
+    }
+    if (request.body == link.BODY_LENGTH) {
+        ret field.append(fields, link.own_field("content-length", 14, request.length_text)) == field.ADD_OK;
+    }
+    ret true;
+}
+
+fun begin(owner: *link.Link, exchange: *link.Exchange, now: time.Instant) {
+    val session: *Session      = of(owner);
+    val request: *link.Request = ?exchange.request;
+    session.exchange = exchange;
+    session.reported = 0;
+
+    # the next hop's name is the proxy's decision, and goes first
+    var host: field.Field = link.own_field("host", 4, request.authority);
+    session.outbound = link.head_fields(request, ?host, 1);
+    # only a chunked body ends in a place for trailers
+    var trailers: *field.Fields = nil;
+    if (request.body == link.BODY_OPEN) { trailers = request.trailers; }
+    if (frame(request, ?session.outbound)) {
+        session.slot = engine_h1.enqueue_request(?session.engine, message.version_h1(1, 1),
+            request.method, request.target, ?session.outbound, trailers, now);
+    }
+    if (session.slot == engine_h1.NO_SLOT) {
+        link.fail(owner, link.Failure{reason: fault.OUT_OF_RESOURCES, detail: nil,
+            head: call.HEAD_FAULT_NONE, unseen: true});
+    }
+}
+
+# the next step sends it, behind the head where that has yet to go
+fun offered(owner: *link.Link, exchange: *link.Exchange, now: time.Instant) {}
+
+# move the request's head and the piece of body on offer toward the upstream
+fun step_outbound(owner: *link.Link, session: *Session) link.Step {
+    val exchange: *link.Exchange    = session.exchange;
+    val engine:   *engine_h1.Engine = ?session.engine;
+    if (engine.write_pending) { ret link.STEP_WAITS; }
+    if (engine.write_length != 0) {
+        exchange.exposed = true;
+        engine_h1.submit_write(engine);
+        ret link.STEP_MOVED;
+    }
+    if (session.slots[session.slot].outbound_complete) {
+        exchange.sent = true;
+        ret link.STEP_MOVED;
+    }
+
+    val left:  usize = exchange.piece_length - exchange.piece_offset;
+    var piece: *u8   = nil;
+    if (left != 0) { piece = ?exchange.piece[exchange.piece_offset]; }
+    val taken: engine_h1.Offer = engine_h1.offer(engine, session.slot, piece, left,
+        exchange.piece_final);
+    if (taken.status == engine_h1.OFFER_ERROR) {
+        link.fail(owner, failure_of(owner, session));
+        ret link.STEP_OVER;
+    }
+    if (taken.status == engine_h1.OFFER_BLOCKED) {
+        owner.starving = taken.error == engine_h1.ERROR_MEMORY;
+        ret link.STEP_WAITS;
+    }
+    exchange.piece_offset = exchange.piece_offset + taken.consumed;
+    if (engine.write_length != 0) {
+        exchange.exposed = true;
+        engine_h1.submit_write(engine);
+    }
+    if (taken.consumed != 0 && link.wants_body(exchange)) { link.notice(exchange); }
+    # the head is out and the body has yet to continue
+    if (taken.status == engine_h1.OFFER_BODY && taken.consumed == 0) { ret link.STEP_WAITS; }
+    ret link.STEP_MOVED;
+}
+
+# which limit the head of the upstream's answer is past
+fun head_fault(refused: parser.Error) call.HeadFault {
+    if (refused == parser.ERROR_HEADER_COUNT_LIMIT) { ret call.HEAD_FAULT_COUNT; }
+    if (refused == parser.ERROR_HEADER_BYTES_LIMIT || refused == parser.ERROR_HEADER_LINE_LIMIT) {
+        ret call.HEAD_FAULT_BYTES;
+    }
+    ret call.HEAD_FAULT_NONE;
+}
+
+# whether what followed the body of an answer is more than hedge takes
+fun trailers_past_limit(session: *Session, refused: parser.Error) bool {
+    if (refused == parser.ERROR_TRAILER_BYTES_LIMIT) { ret true; }
+    val held: *field.Fields = ?session.slots[session.slot].parser.parsed.trailers;
+    ret refused == parser.ERROR_INVALID_TRAILER && held.len == held.limits.max_count;
+}
+
+fun reason_of(owner: *link.Link, session: *Session, refused: parser.Error) fault.Reason {
+    if (head_fault(refused) != call.HEAD_FAULT_NONE) { ret fault.RESPONSE_HEAD_LIMIT; }
+    if (refused == parser.ERROR_INCOMPLETE)          { ret fault.CLOSED_EARLY; }
+    if (refused != parser.ERROR_NONE && trailers_past_limit(session, refused)) {
+        ret fault.RESPONSE_TRAILER_LIMIT;
+    }
+    if (refused != parser.ERROR_NONE) { ret fault.RESPONSE_INVALID; }
+
+    val ended: engine_h1.Error = session.engine.error;
+    if (owner.io_failed)                 { ret fault.CONNECTION_BROKEN; }
+    if (ended == engine_h1.ERROR_NONE)   { ret fault.CLOSED_EARLY; }
+    if (ended == engine_h1.ERROR_MEMORY) { ret fault.OUT_OF_RESOURCES; }
+    if (ended >= engine_h1.ERROR_HEADER_TIMEOUT && ended <= engine_h1.ERROR_TOTAL_TIMEOUT) {
+        ret fault.RESPONSE_TIMED_OUT;
+    }
+    if (ended == engine_h1.ERROR_PROTOCOL || ended == engine_h1.ERROR_LIMIT
+        || ended == engine_h1.ERROR_NO_PROGRESS) { ret fault.RESPONSE_INVALID; }
+    ret fault.CONNECTION_BROKEN;
+}
+
+# why the connection failed
+fun failure_of(owner: *link.Link, session: *Session) link.Failure {
+    var refused: parser.Error = parser.ERROR_NONE;
+    if (session.slot != engine_h1.NO_SLOT) {
+        refused = session.slots[session.slot].parser.error;
+    }
+    ret link.Failure{reason: reason_of(owner, session, refused), detail: link.io_detail(owner),
+        head: head_fault(refused), unseen: false};
+}
+
+fun answer_of(parsed: *parser.Parsed) link.Answer {
+    var answer: link.Answer = link.Answer{status: parsed.status, fields: parsed.fields};
+    if (parsed.plan.mode == framing.FRAME_LENGTH) {
+        answer.has_length = true;
+        answer.length     = parsed.plan.length;
+    }
+    ret answer;
+}
+
+# take what the engine has to say
+fun absorb(owner: *link.Link, session: *Session, event: engine_h1.Event) {
+    val exchange: *link.Exchange = session.exchange;
+    if (event.kind == engine_h1.EVENT_RESPONSE_HEADERS && exchange != nil) {
+        val parsed: *parser.Parsed = engine_h1.parsed(?session.engine, session.slot);
+        # one that switches the connection is an answer once it has
+        if (parsed.status != status.SWITCHING_PROTOCOLS) {
+            # one that closes behind an error has no use for the rest of the body, and what
+            # is sent to it still could cost the answer (RFC 9112, section 9.5)
+            exchange.refused = parsed.status >= status.BAD_REQUEST && !parsed.plan.keep_alive;
+            link.begin_answer(exchange, answer_of(parsed));
+        }
+        ret;
+    }
+    if (event.kind == engine_h1.EVENT_RESPONSE_COMPLETE && exchange != nil) {
+        val parsed: *parser.Parsed = engine_h1.parsed(?session.engine, session.slot);
+        if (session.engine.state == engine_h1.TUNNEL) {
+            # what the upstream sent past its answer is the engine's to give once
+            val opened: engine_h1.Event = engine_h1.process(?session.engine, clock.instant());
+            exchange.early        = opened.body;
+            exchange.early_length = opened.body_length;
+            exchange.switched     = true;
+        }
+        if (!exchange.answered) { link.begin_answer(exchange, answer_of(parsed)); }
+        link.end_answer(exchange, parsed.trailers);
+        ret;
+    }
+    if (event.kind == engine_h1.EVENT_ERROR || event.kind == engine_h1.EVENT_TIMED_OUT
+        || event.kind == engine_h1.EVENT_CANCELLED || event.kind == engine_h1.EVENT_CLOSED
+        || event.kind == engine_h1.EVENT_PEER_CLOSED) {
+        link.fail(owner, failure_of(owner, session));
+    }
+}
+
+fun settle(owner: *link.Link, settled: *transport.Completion, now: time.Instant) bool {
+    val session: *Session = of(owner);
+    if (!connection.engine_owns(?session.engine, settled.token)) { ret false; }
+    absorb(owner, session, engine_h1.complete_io(?session.engine, settled, now));
+    ret true;
+}
+
+# an upstream may answer before it has the whole body, to refuse it or because it needs no
+# more, so the answer is read while the body is sent
+fun step(owner: *link.Link, now: time.Instant) link.Step {
+    val session:  *Session       = of(owner);
+    val exchange: *link.Exchange = session.exchange;
+    if (exchange == nil) { ret link.STEP_WAITS; }
+    if (!exchange.sent && !exchange.refused) {
+        val sent: link.Step = step_outbound(owner, session);
+        if (sent != link.STEP_WAITS) { ret sent; }
+    }
+    if (exchange.ended) { ret link.STEP_WAITS; }
+
+    val event: engine_h1.Event = engine_h1.process(?session.engine, now);
+    if (event.kind == engine_h1.EVENT_NEED_READ) {
+        engine_h1.submit_read(?session.engine);
+        ret link.STEP_WAITS;
+    }
+    if (event.kind == engine_h1.EVENT_MEMORY_BLOCKED) {
+        owner.starving = true;
+        ret link.STEP_WAITS;
+    }
+    if (event.kind == engine_h1.EVENT_NONE) { ret link.STEP_WAITS; }
+    if (event.kind == engine_h1.EVENT_RESPONSE_BODY) {
+        # the same bytes reported again are backpressure, not progress
+        if (session.engine.held_length == session.reported) { ret link.STEP_WAITS; }
+        session.reported = session.engine.held_length;
+        link.notice(exchange);
+        ret link.STEP_MOVED;
+    }
+    absorb(owner, session, event);
+    ret link.STEP_MOVED;
+}
+
+fun take(owner: *link.Link, exchange: *link.Exchange, output: *u8, capacity: usize) usize {
+    val session: *Session = of(owner);
+    if (!left(owner, exchange)) {
+        session.reported = 0;
+        ret 0;
+    }
+    var count: usize = session.engine.held_length;
+    if (count > capacity) { count = capacity; }
+    var i: usize = 0;
+    for (i < count) {
+        output[i] = session.engine.held_body[i];
+        i         = i + 1;
+    }
+    if (!engine_h1.consume_body(?session.engine, session.slot, count)) { ret 0; }
+    session.reported = session.engine.held_length;
+    ret count;
+}
+
+fun left(owner: *link.Link, exchange: *link.Exchange) bool {
+    val session: *Session = of(owner);
+    ret session.slot != engine_h1.NO_SLOT && session.engine.held_slot == session.slot
+        && session.engine.held_length != 0;
+}
+
+# the connection takes another exchange when both sides were done with this one and
+# neither asked for it to be the last. the end of a message that has arrived may still
+# wait to be read, since its owner can be done in the very turn the last of it came
+fun release(owner: *link.Link, exchange: *link.Exchange, now: time.Instant) {
+    val session: *Session = of(owner);
+    if (session.exchange != exchange) { ret; }
+    var steps: usize = 0;
+    for (steps < SETTLE_STEPS && owner.state == link.OPEN && !(exchange.ended && exchange.sent)) {
+        if (step(owner, now) != link.STEP_MOVED) { brk; }
+        steps = steps + 1;
+    }
+    session.exchange = nil;
+    if (owner.state != link.OPEN || !exchange.ended || session.slots[session.slot].close_after
+        || session.engine.state != engine_h1.OPEN
+        || !engine_h1.release(?session.engine, session.slot, now)) {
+        owner.retired = true;
+        ret;
+    }
+    session.slot = engine_h1.NO_SLOT;
+}
+
+# an exchange whose answer is whole waits for its owner alone
+fun due(owner: *link.Link) http_deadline.Deadline {
+    val session: *Session = of(owner);
+    if (session.exchange != nil && session.exchange.ended) { ret http_deadline.none(); }
+    ret engine_h1.next_deadline(?session.engine);
+}
+
+fun close(owner: *link.Link) bool {
+    val session: *Session          = of(owner);
+    val engine:  *engine_h1.Engine = ?session.engine;
+    if (!session.engine_live) { ret true; }
+    if (!session.closing) {
+        session.closing   = true;
+        owner.socket_gone = engine.state == engine_h1.CLOSED || engine.close_pending;
+        if (!engine_h1.cancel_connection(engine) && engine.state != engine_h1.CLOSED) {
+            owner.close_failed = true;
+        }
+        owner.socket_gone = owner.socket_gone || engine.state == engine_h1.CLOSED
+            || engine.close_pending;
+    }
+
+    # the exchange it carried last, which was not given back for another to follow
+    if (session.slot != engine_h1.NO_SLOT && session.slots[session.slot].state != engine_h1.SLOT_FREE
+        && !session.slots[session.slot].released) {
+        val sequence: u64 = session.slots[session.slot].sequence;
+        if (sequence == 0 || !engine_h1.abandon(engine, session.slot, sequence)) {
+            owner.close_failed = true;
+        }
+    }
+    # what a tunnel left in flight settles before the engine's storage goes
+    if (owner.runner != nil
+        && transport.snapshot(?owner.channel).lifecycle.outstanding != 0) { ret false; }
+    if (!engine_h1.destroy(engine)) { ret false; }
+    session.engine_live = false;
+    ret true;
+}
+
+pub val CARRIER: link.Carrier = link.Carrier{
+    open:    open,
+    settle:  settle,
+    step:    step,
+    room:    room,
+    begin:   begin,
+    offered: offered,
+    take:    take,
+    left:    left,
+    release: release,
+    due:     due,
+    close:   close,
+};
