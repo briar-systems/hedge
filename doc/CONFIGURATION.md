@@ -955,7 +955,9 @@ The counters and the timestamp start over when the process does.
 
 `renew_before` is the lead, in seconds, before expiry at which each certificate
 is renewed. It defaults to thirty days, which suits the ninety-day certificates
-public authorities issue.
+public authorities issue. One that lives for less is renewed with a third of its life
+left, or half where it lives for under ten days, whenever `renew_before` is longer than
+that.
 
 `challenge` selects `http-01` (the default), `dns-01`, or `tls-alpn-01`.
 
