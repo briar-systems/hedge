@@ -11,11 +11,16 @@
 # published whole. Nothing here holds a shard lock across disk I/O or past the
 # return of the function that took it.
 #
+# A recording and a body read off the disk take their memory from the worker's, as long
+# as they last. How many there are is up to the requests there are: one that finds no
+# memory is answered by the service, as if nothing were stored.
+#
 # No serving worker touches the disk either. The layer's store worker runs every
 # disk request, and its completion wakes the worker's plane, which settles it
 # and wakes the call that waits on it (#286).
 
 use hedge.cache.disk;
+use hedge.cache.head;
 use hedge.cache.key;
 use hedge.cache.policy;
 use hedge.cache.store;
@@ -25,6 +30,7 @@ use hedge.dispatch.call;
 use directives: hedge.http.cache_control;
 use hedge.http.range;
 use hedge.http.validator;
+use hedge_memory: hedge.memory;
 use hedge.proxy.forward;
 use hedge.service;
 use http.core.body;
@@ -35,10 +41,13 @@ use http.core.message;
 use http.core.method;
 use http.core.status;
 use std.allocator;
+#[testing]
+use std.allocator.page;
 use std.chrono.time;
 use std.crypto.hash.siphash;
 use std.io.wake;
 use std.memory;
+use std.memory.buffers;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -55,17 +64,13 @@ fun wall_now() time.Time {
     ret time.Time{sec: 0, nsec: 0};
 }
 
-pub val MAX_RECORDERS: usize = 16;
-# the bytes one recording stages for its disk writes
-pub val STAGE_BYTES: usize = 32768;
-# the stored bodies one worker reads off the disk at once, and the bytes each
-# reads ahead of its response
-pub val MAX_READS:  usize = 16;
-pub val READ_BYTES: usize = 16384;
-# the body streams the store worker admits at once across every worker. a
-# stream refused for want of room is a hit served from the origin or a
-# response not stored
-pub val STORE_STREAMS: usize = 64;
+# the most one recording stages of its body for a disk write
+val STAGE_BYTES: usize = 32768;
+# the memory of one stored body being read off the disk, most of it for the piece that is
+# read ahead of the response
+val READ_BYTES: usize = 16384;
+# where a chunk's own record ends and what it is for begins
+val ALIGN: usize = 16;
 
 pub rec Layer {
     backing: store.Store;
@@ -76,14 +81,29 @@ pub rec Layer {
 
 # the recordings one worker has in flight. a worker records into its own set,
 # so a recording is only ever touched by the worker that owns it
+# ---
+# layer:    the layer they record into
+# pool:     the worker's memory
+# borrower: how their account sees it
+# account:  what their memory is charged to
+# opened:   whether the account is open, which it is from the first of them on
+# waker:    wakes the plane that calls `drive`
+# held:     how many recordings and reads there are
+# closing:  the recordings whose response ended before their disk write settled
+# awaiting: the reads whose disk read was queued
+# live:     whether they may be used
 pub rec Recorders {
-    layer:   *Layer;
-    slots:   [MAX_RECORDERS]Recording;
-    reads:   [MAX_READS]ReadSlot;
-    staging: *u8;
-    source:  *allocator.Allocator;
-    waker:   wake.Waker;
-    live:    bool;
+    layer:    *Layer;
+    pool:     *hedge_memory.Memory;
+    borrower: hedge_memory.Borrower;
+    source:   buffers.Source;
+    account:  buffers.Account;
+    opened:   bool;
+    waker:    wake.Waker;
+    held:     usize;
+    closing:  *Recording;
+    awaiting: *ReadSlot;
+    live:     bool;
 }
 
 # one stored body being read off the disk
@@ -91,12 +111,14 @@ pub rec Recorders {
 # it belongs to the worker, not to the call that reads it, so the request and
 # the bytes it reads into outlive a call that ends while the store worker still
 # runs its read: the slot is then `orphaned`, and the plane frees it once the
-# read settles. it holds the entry's pin and one admitted stream for as long as
-# it is busy
+# read settles. it holds the entry's pin for as long as it is there
 rec ReadSlot {
     recorders: *Recorders;
-    busy:      bool;
-    orphaned:  bool;
+    # the memory it is in, which `buffer` is the rest of
+    chunk:    buffers.Chunk;
+    previous: *ReadSlot;
+    next:     *ReadSlot;
+    orphaned: bool;
     # a read was queued and its completion not yet taken by the reader or
     # relayed to it
     awaiting: bool;
@@ -104,6 +126,7 @@ rec ReadSlot {
     pin:      store.Pin;
     request:  disk.Request;
     buffer:   *u8;
+    capacity: usize;
     filled:   usize;
     consumed: usize;
     # the next offset read off the disk, and where the body the reader wants ends
@@ -116,11 +139,14 @@ rec ReadSlot {
 #
 # a disk-bound body is staged here and written by the writer's request, so the
 # bytes a write names stay the recording's until the write settles. a recording
-# whose response ended with a write still in flight is `closing`: it keeps its
-# slot until that write settles and the entry is published or dropped
+# whose response ended with a write still in flight is `closing`: it stays until
+# that write settles and the entry is published or dropped
 rec Recording {
     layer:               *Layer;
     recorders:           *Recorders;
+    chunk:               buffers.Chunk;
+    previous:            *Recording;
+    next:                *Recording;
     active:              bool;
     closing:             bool;
     keep:                bool;
@@ -137,19 +163,11 @@ rec Recording {
     request_field_bytes: usize;
     condition_name:      view.View;
     condition_value:     view.View;
+    staging:             buffers.Chunk;
     stage:               *u8;
+    stage_capacity:      usize;
     stage_filled:        usize;
     stage_inflight:      usize;
-}
-
-rec RefreshedFields {
-    names:         [store.MAX_STORED_FIELDS]usize;
-    name_lengths:  [store.MAX_STORED_FIELDS]usize;
-    values:        [store.MAX_STORED_FIELDS]usize;
-    value_lengths: [store.MAX_STORED_FIELDS]usize;
-    count:         usize;
-    bytes:         [store.MAX_FIELD_BYTES]u8;
-    length:        usize;
 }
 
 # the body reader that serves a hit out of the store
@@ -173,63 +191,16 @@ rec StoredBody {
 
 # the stored fields of an entry or of a snapshot of one, read the same way
 rec Stored {
-    names:         *usize;
-    name_lengths:  *usize;
-    values:        *usize;
-    value_lengths: *usize;
-    count:         usize;
-    bytes:         *u8;
+    items: *field.Field;
+    count: usize;
 }
 
 fun entry_fields(entry: *store.Entry) Stored {
-    ret Stored{names: ?entry.field_names[0], name_lengths: ?entry.field_name_lengths[0],
-        values: ?entry.field_values[0], value_lengths: ?entry.field_value_lengths[0],
-        count:  entry.field_count, bytes: ?entry.field_bytes[0]};
+    ret Stored{items: entry.head.fields, count: entry.head.field_count};
 }
 
 fun snapshot_fields(snap: *store.Snapshot) Stored {
-    ret Stored{names: ?snap.field_names[0], name_lengths: ?snap.field_name_lengths[0],
-        values: ?snap.field_values[0], value_lengths: ?snap.field_value_lengths[0],
-        count:  snap.field_count, bytes: snap.field_bytes};
-}
-
-fun scope_key(identity: *key.Key, generation: u64) bool {
-    val prefix: usize = 9;
-    if (identity == nil || !identity.valid || generation == 0
-        || identity.length + prefix > key.MAX_KEY_BYTES) { ret false; }
-    var i: usize = identity.length;
-    for (i > 0) {
-        i                          = i - 1;
-        identity.bytes[i + prefix] = identity.bytes[i];
-    }
-    i = 0;
-    for (i < 8) {
-        identity.bytes[i] = (generation >> ((7 - i) * 8))::u8;
-        i                 = i + 1;
-    }
-    identity.bytes[8] = 0;
-    identity.length   = identity.length + prefix;
-    ret true;
-}
-
-test scope_key__disjoint_generations {
-    var first: key.Key;
-    first.length   = 3;
-    first.valid    = true;
-    first.bytes[0] = 'G';
-    first.bytes[1] = 'E';
-    first.bytes[2] = 'T';
-    var second: key.Key = first;
-    if (!scope_key(?first, 1) || !scope_key(?second, 2)) { ret 1; }
-    if (key.equal(?first, ?second) || first.length != 12 || second.length != 12) {
-        ret 2;
-    }
-    var i: usize = 9;
-    for (i < first.length) {
-        if (first.bytes[i] != second.bytes[i]) { ret 3; }
-        i = i + 1;
-    }
-    ret 0;
+    ret Stored{items: snap.fields, count: snap.field_count};
 }
 
 # make a layer over an empty store
@@ -255,12 +226,10 @@ pub fun make(layer: *Layer, source: *allocator.Allocator, limits: store.Limits,
 }
 
 # give the layer a disk root, whose requests its store worker runs. removals and
-# the startup purge draw on a reserve beside the admitted streams: one removal
-# per entry at most, and the purge
+# the startup purge are queued behind its reads and writes
 pub fun attach_disk(layer: *Layer, root_path: str, scratch: *allocator.Allocator) bool {
-    if (layer == nil || !layer.live) { ret false; }
-    if (!store_worker.start(?layer.worker, ?layer.backing.disk, STORE_STREAMS,
-        layer.backing.limits.entries + 1)) { ret false; }
+    if (layer == nil || !layer.live)                             { ret false; }
+    if (!store_worker.start(?layer.worker, ?layer.backing.disk)) { ret false; }
     if (!store.attach_disk(?layer.backing, root_path, scratch,
         store_worker.executor(?layer.worker))) {
         store_worker.stop(?layer.worker, 0);
@@ -331,73 +300,56 @@ pub fun report(layer: *Layer) Report {
 
 # --- a worker's recordings ---
 
-# give a worker its recording set. staging for disk writes is drawn from
-# `source` only when the layer has a disk root, so a memory cache stages nothing
-pub fun make_recorders(recorders: *Recorders, layer: *Layer, source: *allocator.Allocator) bool {
+# make a worker's recording set, which takes no memory before the first recording
+pub fun make_recorders(recorders: *Recorders, layer: *Layer) bool {
     if (recorders == nil || !enabled(layer)) { ret false; }
-    recorders.layer   = layer;
-    recorders.staging = nil;
-    recorders.source  = nil;
-    recorders.waker   = wake.no_waker();
-    if (layer.backing.has_root) {
-        if (source == nil) { ret false; }
-        val allocated: res[*u8, allocator.Error] = allocator.allocate[u8](source,
-            staging_bytes());
-        if (sel allocated.err) { ret false; }
-        recorders.staging = allocated.ok;
-        recorders.source  = source;
-    }
-    var r: usize = 0;
-    for (r < MAX_READS) {
-        val slot: *ReadSlot = ?recorders.reads[r];
-        slot.recorders = recorders;
-        slot.busy      = false;
-        slot.orphaned  = false;
-        slot.awaiting  = false;
-        slot.failed    = false;
-        slot.pin       = store.no_pin();
-        slot.request   = disk.idle();
-        slot.buffer    = nil;
-        if (recorders.staging != nil) {
-            slot.buffer = ?recorders.staging[MAX_RECORDERS * STAGE_BYTES + r * READ_BYTES];
-        }
-        slot.filled   = 0;
-        slot.consumed = 0;
-        slot.at       = 0;
-        slot.limit    = 0;
-        slot.waiter   = wake.no_waker();
-        r             = r + 1;
-    }
-    var i: usize = 0;
-    for (i < MAX_RECORDERS) {
-        val state: *Recording = ?recorders.slots[i];
-        state.layer        = layer;
-        state.recorders    = recorders;
-        state.active       = false;
-        state.closing      = false;
-        state.owner        = nil;
-        state.revalidation = store.no_pin();
-        state.revalidating = nil;
-        state.stage        = nil;
-        if (recorders.staging != nil) { state.stage = ?recorders.staging[i * STAGE_BYTES]; }
-        state.stage_filled   = 0;
-        state.stage_inflight = 0;
-        i                    = i + 1;
-    }
-    recorders.live = true;
+    memory.raw_zero(recorders::ptr, $size_of(Recorders));
+    recorders.layer = layer;
+    recorders.waker = wake.no_waker();
+    recorders.live  = true;
     ret true;
 }
 
-# a worker's disk staging: its recordings' writes, then its reads
-fun staging_bytes() usize {
-    ret MAX_RECORDERS * STAGE_BYTES + MAX_READS * READ_BYTES;
-}
-
-# the waker a queued disk request wakes: the worker's plane, which drives `drive`
-pub fun attach_waker(recorders: *Recorders, waker: wake.Waker) bool {
-    if (recorders == nil || !recorders.live) { ret false; }
+# let a worker's recordings take memory
+# ---
+# recorders: the set
+# pool:      the worker's memory
+# waker:     wakes the worker's plane, which drives `drive`, when a disk request is done
+pub fun attach(recorders: *Recorders, pool: *hedge_memory.Memory, waker: wake.Waker) bool {
+    if (recorders == nil || !recorders.live || recorders.held != 0 || recorders.opened) {
+        ret false;
+    }
+    recorders.pool  = pool;
     recorders.waker = waker;
     ret true;
+}
+
+fun open_account(recorders: *Recorders) bool {
+    if (recorders.opened)      { ret true; }
+    if (recorders.pool == nil) { ret false; }
+    var budgets: hedge_memory.Budgets = hedge_memory.no_budgets();
+    # what bounds it is the memory there is, which is asked for each time
+    budgets.lanes[hedge_memory.LANE_REQUEST::usize] = 0 - 1;
+    hedge_memory.borrower(?recorders.borrower, recorders.pool, recorders.waker.owner, 0, budgets);
+    recorders.source = hedge_memory.borrowed_source(?recorders.borrower);
+    recorders.opened = hedge_memory.open(?recorders.borrower, ?recorders.account);
+    ret recorders.opened;
+}
+
+# memory for `bytes`, or none where a new connection would not get it either
+fun acquire(recorders: *Recorders, bytes: usize, output: *buffers.Chunk) bool {
+    if (!open_account(recorders)
+        || !hedge_memory.room(recorders.pool, hedge_memory.charged(bytes))) { ret false; }
+    val got: buffers.Acquired = buffers.source_acquire(?recorders.source, ?recorders.account,
+        buffers.Request{bytes: bytes, align: ALIGN, lane: hedge_memory.LANE_REQUEST,
+        secret: false}, false);
+    if (!sel got.status.ok) { ret false; }
+    @output = got.chunk;
+    ret true;
+}
+
+fun give_back(recorders: *Recorders, chunk: buffers.Chunk) {
+    buffers.source_release(?recorders.source, ?recorders.account, chunk);
 }
 
 # settle what recordings that already ended still have in flight, publishing or
@@ -405,16 +357,16 @@ pub fun attach_waker(recorders: *Recorders, waker: wake.Waker) bool {
 # to the call that waits on it, or free it when that call has gone
 pub fun drive(recorders: *Recorders) bool {
     if (recorders == nil || !recorders.live) { ret true; }
-    var advanced: bool  = true;
-    var i:        usize = 0;
-    for (i < MAX_RECORDERS) {
-        val state: *Recording = ?recorders.slots[i];
-        if (state.closing) { advance_closing(state); }
-        i = i + 1;
+    var advanced: bool       = true;
+    var state:    *Recording = recorders.closing;
+    for (state != nil) {
+        val next: *Recording = state.next;
+        if (advance_closing(state) && state.owner == nil) { free_recording(state); }
+        state = next;
     }
-    i = 0;
-    for (i < MAX_READS) {
-        val slot: *ReadSlot = ?recorders.reads[i];
+    var slot: *ReadSlot = recorders.awaiting;
+    for (slot != nil) {
+        val next: *ReadSlot = slot.next;
         if (slot_settled(slot)) {
             settle_slot(slot);
             if (slot.orphaned) { free_slot(slot); }
@@ -423,7 +375,7 @@ pub fun drive(recorders: *Recorders) bool {
                 if (sel woken.err) { advanced = false; }
             }
         }
-        i = i + 1;
+        slot = next;
     }
     ret advanced;
 }
@@ -431,18 +383,8 @@ pub fun drive(recorders: *Recorders) bool {
 # whether a recording that ended still waits on a disk write, or a read on its
 # disk read
 pub fun settling(recorders: *Recorders) bool {
-    if (recorders == nil || !recorders.live) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_RECORDERS) {
-        if (recorders.slots[i].closing) { ret true; }
-        i = i + 1;
-    }
-    i = 0;
-    for (i < MAX_READS) {
-        if (recorders.reads[i].busy && recorders.reads[i].awaiting) { ret true; }
-        i = i + 1;
-    }
-    ret false;
+    ret recorders != nil && recorders.live
+        && (recorders.closing != nil || recorders.awaiting != nil);
 }
 
 # whether `drive` has work: a disk request that settled and was not yet taken
@@ -450,69 +392,82 @@ pub fun settling(recorders: *Recorders) bool {
 # waits on a wake that already came
 pub fun pending_work(recorders: *Recorders) bool {
     if (recorders == nil || !recorders.live) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_RECORDERS) {
-        val state: *Recording = ?recorders.slots[i];
-        if (state.closing && store.write_pending(?state.writer)
-            && !disk.in_flight(?state.writer.request)) { ret true; }
-        i = i + 1;
+    var state: *Recording = recorders.closing;
+    for (state != nil) {
+        if (store.write_pending(?state.writer) && !disk.in_flight(?state.writer.request)) {
+            ret true;
+        }
+        state = state.next;
     }
-    i = 0;
-    for (i < MAX_READS) {
-        if (slot_settled(?recorders.reads[i])) { ret true; }
-        i = i + 1;
+    var slot: *ReadSlot = recorders.awaiting;
+    for (slot != nil) {
+        if (slot_settled(slot)) { ret true; }
+        slot = slot.next;
     }
     ret false;
 }
 
 fun slot_settled(slot: *ReadSlot) bool {
-    ret slot.busy && slot.awaiting && !disk.in_flight(?slot.request);
+    ret slot.awaiting && !disk.in_flight(?slot.request);
 }
 
 # --- reading a stored body off the disk ---
 
-# a slot for one stored body, holding the pin taken over from `held` and one
-# admitted stream. nil when the worker has no free slot or the store worker no
-# room for another stream: a refusal the caller answers without the disk
+# a slot for one stored body, holding the pin taken over from `held`. nil when there
+# is no memory for it: a refusal the caller answers without the disk
 fun open_slot(recorders: *Recorders, held: *store.Pin, first: usize, limit: usize,
     waiter: wake.Waker) *ReadSlot {
-    if (recorders == nil || !recorders.live || recorders.staging == nil || held == nil
-        || !held.held) { ret nil; }
-    var found: *ReadSlot = nil;
-    var i:     usize     = 0;
-    for (i < MAX_READS && found == nil) {
-        if (!recorders.reads[i].busy) { found = ?recorders.reads[i]; }
-        i = i + 1;
-    }
-    if (found == nil || !disk.admit(?recorders.layer.backing.disk)) { ret nil; }
-    found.busy     = true;
-    found.orphaned = false;
-    found.awaiting = false;
-    found.failed   = false;
-    found.pin      = @held;
+    if (recorders == nil || !recorders.live || held == nil || !held.held) { ret nil; }
+    var chunk: buffers.Chunk;
+    if (!acquire(recorders, READ_BYTES, ?chunk)) { ret nil; }
+    val start: usize     = aligned($size_of(ReadSlot));
+    val slot:  *ReadSlot = chunk.data::*ReadSlot;
+    memory.raw_zero(slot::ptr, $size_of(ReadSlot));
+    slot.recorders = recorders;
+    slot.chunk     = chunk;
+    slot.buffer    = ?chunk.data[start];
+    slot.capacity  = chunk.bytes - start;
+    slot.pin       = @held;
+    slot.request   = disk.idle();
+    slot.at        = first;
+    slot.limit     = limit;
+    slot.waiter    = waiter;
     held.held      = false;
-    found.request  = disk.idle();
-    found.filled   = 0;
-    found.consumed = 0;
-    found.at       = first;
-    found.limit    = limit;
-    found.waiter   = waiter;
-    ret found;
+    recorders.held = recorders.held + 1;
+    ret slot;
+}
+
+fun aligned(bytes: usize) usize {
+    ret (bytes + ALIGN - 1) & ~(ALIGN - 1);
 }
 
 fun free_slot(slot: *ReadSlot) {
+    val recorders: *Recorders = slot.recorders;
     store.unpin(?slot.pin);
-    disk.leave(?slot.recorders.layer.backing.disk);
-    slot.busy     = false;
-    slot.orphaned = false;
+    recorders.held = recorders.held - 1;
+    give_back(recorders, slot.chunk);
+}
+
+# note that the slot's read is queued
+fun await_slot(slot: *ReadSlot) {
+    slot.awaiting = true;
+    slot.previous = nil;
+    slot.next     = slot.recorders.awaiting;
+    if (slot.next != nil) { slot.next.previous = slot; }
+    slot.recorders.awaiting = slot;
+}
+
+fun awaited_slot(slot: *ReadSlot) {
     slot.awaiting = false;
-    slot.waiter   = wake.no_waker();
+    if (slot.previous != nil) { slot.previous.next = slot.next; }
+    or                        { slot.recorders.awaiting = slot.next; }
+    if (slot.next != nil)     { slot.next.previous = slot.previous; }
 }
 
 # the reader is done with the slot. a read the store worker still holds names
 # the slot's buffer, so the slot is left to the plane until it settles
 fun release_slot(slot: *ReadSlot) {
-    if (slot == nil || !slot.busy) { ret; }
+    if (slot == nil) { ret; }
     if (slot.awaiting) {
         slot.orphaned = true;
         slot.waiter   = wake.no_waker();
@@ -526,12 +481,12 @@ fun fill_slot(slot: *ReadSlot) store.ReadStatus {
     if (slot.failed)           { ret store.READ_FAILED; }
     if (slot.at >= slot.limit) { ret store.READ_DONE; }
     var room: usize = slot.limit - slot.at;
-    if (room > READ_BYTES) { room = READ_BYTES; }
+    if (room > slot.capacity) { room = slot.capacity; }
     var produced: usize            = 0;
     val status:   store.ReadStatus = store.read_body(?slot.pin, slot.at, slot.buffer, room,
         ?slot.request, slot.recorders.waker, ?produced);
     if (status == store.READ_PENDING) {
-        slot.awaiting = true;
+        await_slot(slot);
         ret status;
     }
     ret took(slot, status, produced);
@@ -561,7 +516,7 @@ fun ready_slot(slot: *ReadSlot) store.ReadStatus {
 
 # take a queued read's result into the slot once it has settled
 fun settle_slot(slot: *ReadSlot) store.ReadStatus {
-    slot.awaiting = false;
+    awaited_slot(slot);
     var produced: usize            = 0;
     val status:   store.ReadStatus = store.read_settled(?slot.request, ?produced);
     ret took(slot, status, produced);
@@ -582,30 +537,22 @@ fun drain_slot(slot: *ReadSlot, output: *u8, capacity: usize) usize {
     ret count;
 }
 
-# refused while a write is still in flight, since its staged bytes are the
-# executor's until it settles
+# give the memory of a worker's recordings back, before the worker's own goes
+# ---
+# ret: false while a recording or a read is there, or the account would not close
+pub fun let_go(recorders: *Recorders) bool {
+    if (recorders == nil || !recorders.live || !recorders.opened) { ret true; }
+    if (recorders.held != 0)                                      { ret false; }
+    recorders.opened = !hedge_memory.close(recorders.pool, ?recorders.account);
+    ret !recorders.opened;
+}
+
+# end a worker's recording set. refused while a response still records or reads, and
+# while a disk request is in flight, whose bytes are the executor's until it settles
 pub fun close_recorders(recorders: *Recorders) bool {
     if (recorders == nil || !recorders.live) { ret false; }
     drive(recorders);
-    if (settling(recorders)) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_RECORDERS) {
-        val state: *Recording = ?recorders.slots[i];
-        if (state.active) { stop_recording(state, false); }
-        state.owner = nil;
-        i           = i + 1;
-    }
-    if (settling(recorders)) { ret false; }
-    # a read slot a reader still holds is a response still in flight
-    i = 0;
-    for (i < MAX_READS) {
-        if (recorders.reads[i].busy) { ret false; }
-        i = i + 1;
-    }
-    if (recorders.staging != nil) {
-        allocator.deallocate[u8](recorders.source, recorders.staging, staging_bytes());
-        recorders.staging = nil;
-    }
+    if (!let_go(recorders)) { ret false; }
     recorders.live = false;
     ret true;
 }
@@ -693,14 +640,6 @@ fun stored_release(context: ptr) {
     store.unpin(?state.pin);
 }
 
-fun field_name(fields: Stored, index: usize) view.View {
-    ret view.view(?fields.bytes[fields.names[index]], fields.name_lengths[index]);
-}
-
-fun field_value(fields: Stored, index: usize) view.View {
-    ret view.view(?fields.bytes[fields.values[index]], fields.value_lengths[index]);
-}
-
 fun lower(c: u8) u8 {
     if (c >= 'A' && c <= 'Z') { ret c + 32; }
     ret c;
@@ -720,7 +659,7 @@ fun name_is(name: view.View, expected: str) bool {
 fun stored_field(fields: Stored, name: str) view.View {
     var i: usize = 0;
     for (i < fields.count) {
-        if (name_is(field_name(fields, i), name)) { ret field_value(fields, i); }
+        if (name_is(fields.items[i].name, name)) { ret fields.items[i].value; }
         i = i + 1;
     }
     ret view.view(nil, 0);
@@ -766,7 +705,7 @@ fun response_time(entry: *store.Entry) time.Time {
 # selected from: one filed under its key, whose selecting values it carries
 fun selectable_from(from: *store.Entry, request: *message.Request) *store.Entry {
     var candidate: *store.Entry = from;
-    for (candidate != nil && !key.matches(?candidate.dimensions, request)) {
+    for (candidate != nil && !head.matches(candidate.head, request)) {
         candidate = store.next_match(candidate);
     }
     ret candidate;
@@ -840,7 +779,7 @@ fun refresh_targets(shard: *store.Shard, selected: *store.Entry,
     val received: validator.Validators = response_validators(?response.fields);
     val tagged:   bool                 = received.etag.data != nil && received.etag.len != 0;
     val first:    *store.Entry         =
-        selectable_from(store.first_match(shard, ?selected.identity), request);
+        selectable_from(store.first_beside(shard, selected), request);
     if (tagged && !weak_etag(received.etag)) {
         ret strongly_matched(first, selected, request, received);
     }
@@ -869,31 +808,6 @@ fun metadata_field(name: view.View) bool {
         || name_is(name, field.VARY);
 }
 
-fun add_refreshed(fields: *RefreshedFields, name: view.View, value: view.View) bool {
-    if (fields.count >= store.MAX_STORED_FIELDS
-        || name.len > store.MAX_FIELD_BYTES
-        || value.len > store.MAX_FIELD_BYTES - name.len
-        || fields.length > store.MAX_FIELD_BYTES - name.len - value.len) { ret false; }
-    fields.names[fields.count]        = fields.length;
-    fields.name_lengths[fields.count] = name.len;
-    var i: usize = 0;
-    for (i < name.len) {
-        fields.bytes[fields.length + i] = name.data[i];
-        i                               = i + 1;
-    }
-    fields.length                      = fields.length + name.len;
-    fields.values[fields.count]        = fields.length;
-    fields.value_lengths[fields.count] = value.len;
-    i                                  = 0;
-    for (i < value.len) {
-        fields.bytes[fields.length + i] = value.data[i];
-        i                               = i + 1;
-    }
-    fields.length = fields.length + value.len;
-    fields.count  = fields.count + 1;
-    ret true;
-}
-
 fun refresh_candidate(fields: *field.Fields, item: *field.Field) bool {
     ret item != nil && !name_is(item.name, field.CONTENT_LENGTH)
         && forward.forwardable(fields, item.name);
@@ -911,18 +825,23 @@ fun response_replaces(fields: *field.Fields, name: view.View) bool {
     ret false;
 }
 
-fun merge_refreshed(entry: *store.Entry, response_fields: *field.Fields,
-    response_directives: directives.Directives, output: *RefreshedFields) bool {
-    output.count  = 0;
-    output.length = 0;
+# add a field to a head being made, and with a `Vary` what it selects on
+fun keep_field(plan: *head.Draft, request: *message.Request, item: *field.Field) {
+    head.add_field(plan, item.name, item.value);
+    if (head.names_selectors(item.name)) { head.add_selectors(plan, request, item.value); }
+}
+
+# give a draft what an entry holds once a validation response refreshed it
+fun merge_refreshed(entry: *store.Entry, request: *message.Request,
+    response_fields: *field.Fields, response_directives: directives.Directives,
+    plan: *head.Draft) {
     val stored: Stored = entry_fields(entry);
     var i:      usize  = 0;
     for (i < stored.count) {
-        val name: view.View = field_name(stored, i);
-        if (!response_replaces(response_fields, name)
-            && !policy.excluded_field(response_directives, name)
-            && !add_refreshed(output, name, field_value(stored, i))) {
-            ret false;
+        val item: *field.Field = ?stored.items[i];
+        if (!response_replaces(response_fields, item.name)
+            && !policy.excluded_field(response_directives, item.name)) {
+            keep_field(plan, request, item);
         }
         i = i + 1;
     }
@@ -930,26 +849,19 @@ fun merge_refreshed(entry: *store.Entry, response_fields: *field.Fields,
     for (i < response_fields.len) {
         val item: *field.Field = ?response_fields.items[i];
         if (refresh_candidate(response_fields, item)
-            && !policy.excluded_field(response_directives, item.name)
-            && !add_refreshed(output, item.name, item.value)) { ret false; }
+            && !policy.excluded_field(response_directives, item.name)) {
+            keep_field(plan, request, item);
+        }
         i = i + 1;
     }
-    ret true;
 }
 
-fun refreshed_fields(merged: *RefreshedFields, items: *field.Field) field.Fields {
-    var fields: field.Fields = field.init(items, store.MAX_STORED_FIELDS,
-        field.limits(store.MAX_STORED_FIELDS, store.MAX_FIELD_BYTES,
-        store.MAX_FIELD_BYTES, store.MAX_FIELD_BYTES));
-    var i: usize = 0;
-    for (i < merged.count) {
-        field.append(?fields, field.Field{
-            name:      view.view(?merged.bytes[merged.names[i]], merged.name_lengths[i]),
-            value:     view.view(?merged.bytes[merged.values[i]], merged.value_lengths[i]),
-            sensitive: false,
-        });
-        i = i + 1;
-    }
+# the fields of a head as a block of them
+fun fields_of(made: *head.Head) field.Fields {
+    var fields: field.Fields = field.init(made.fields, made.field_count,
+        field.limits(made.field_count, made.field_bytes, made.field_bytes, made.field_bytes));
+    fields.len   = made.field_count;
+    fields.bytes = made.field_bytes;
     ret fields;
 }
 
@@ -957,71 +869,84 @@ def RefreshStatus: u8;
 val REFRESH_UPDATED:     RefreshStatus = 1;
 val REFRESH_INVALIDATED: RefreshStatus = 2;
 val REFRESH_FAILED:      RefreshStatus = 3;
+# the memory budget has no room for the refreshed fields
+val REFRESH_SHORT: RefreshStatus = 4;
 
-fun invalidate_refreshed(state: *Recording, shard: *store.Shard,
-    entry: *store.Entry) RefreshStatus {
-    if (!store.discard_entry(shard, entry)) {
-        ret REFRESH_FAILED;
-    }
-    if (entry == state.revalidating) {
-        state.revalidating = nil;
-    }
-    ret REFRESH_INVALIDATED;
-}
-
-# refresh one stored entry from a validation response, with its shard held
-fun refresh_entry(state: *Recording, shard: *store.Shard, active: *call.Call,
-    now: time.Time, entry: *store.Entry, apply: bool) RefreshStatus {
+# decide what a validation response makes of one stored entry, with its shard held. one
+# it refreshes has the head it is to get, and one it makes unusable has none
+fun plan_refresh(state: *Recording, shard: *store.Shard, active: *call.Call,
+    now: time.Time, entry: *store.Entry) RefreshStatus {
     val response: *message.Response = call.response(active);
     val request:  *message.Request  = call.request(active);
     if (!store.current(entry) || response == nil || request == nil) { ret REFRESH_FAILED; }
     val refresh_directives: directives.Directives = directives.parse(?response.fields);
     if (policy.set_cookie_unsafe(?response.fields, refresh_directives)) {
-        if (!apply) { ret REFRESH_INVALIDATED; }
-        ret invalidate_refreshed(state, shard, entry);
+        ret REFRESH_INVALIDATED;
     }
-    var merged: RefreshedFields;
-    if (!merge_refreshed(entry, ?response.fields, refresh_directives, ?merged)) {
-        ret REFRESH_FAILED;
-    }
-    var items:  [store.MAX_STORED_FIELDS]field.Field;
-    var fields: field.Fields = refreshed_fields(?merged, ?items[0]);
+
+    var plan: head.Draft = head.draft();
+    merge_refreshed(entry, request, ?response.fields, refresh_directives, ?plan);
+    if (plan.any) { ret REFRESH_INVALIDATED; }
+    val begun: store.Renewal = store.begin_renewal(shard, entry, ?plan);
+    if (begun == store.RENEWAL_SHORT) { ret REFRESH_SHORT; }
+    if (begun != store.RENEWAL_READY) { ret REFRESH_FAILED; }
+    merge_refreshed(entry, request, ?response.fields, refresh_directives, ?plan);
+
+    var fields: field.Fields = fields_of(entry.renewal);
     if (!field.validate(?fields, fields.limits, false)) { ret REFRESH_FAILED; }
     val response_directives: directives.Directives = directives.parse(?fields);
     val request_directives:  directives.Directives = directives.parse(?request.fields);
     if (policy.storable(request, ?fields, entry.status, request_directives,
         response_directives, state.layer.limits) != policy.STORE) {
-        if (!apply) { ret REFRESH_INVALIDATED; }
-        ret invalidate_refreshed(state, shard, entry);
+        store.end_renewal(shard, entry);
+        ret REFRESH_INVALIDATED;
     }
-    var dimensions: key.Dimensions;
-    if (!key.select(request, ?fields, ?dimensions) || !dimensions.valid) {
-        ret REFRESH_FAILED;
-    }
-    val metadata: policy.Metadata = policy.describe(?fields, entry.status,
-        response_directives, state.requested_at, now, state.layer.limits);
-    if (!apply) { ret REFRESH_UPDATED; }
-    var i: usize = 0;
-    for (i < merged.count) {
-        entry.field_names[i]         = merged.names[i];
-        entry.field_name_lengths[i]  = merged.name_lengths[i];
-        entry.field_values[i]        = merged.values[i];
-        entry.field_value_lengths[i] = merged.value_lengths[i];
-        i                            = i + 1;
-    }
-    i = 0;
-    for (i < merged.length) {
-        entry.field_bytes[i] = merged.bytes[i];
-        i                    = i + 1;
-    }
-    entry.field_count  = merged.count;
-    entry.field_length = merged.length;
-    entry.dimensions   = dimensions;
-    entry.metadata     = metadata;
-    if (!store.mark_refreshed(shard, entry)) {
-        ret REFRESH_FAILED;
-    }
+    entry.renewed = policy.describe(?fields, entry.status, response_directives,
+        state.requested_at, now, state.layer.limits);
     ret REFRESH_UPDATED;
+}
+
+# do what was planned for an entry
+fun apply_refresh(state: *Recording, shard: *store.Shard, entry: *store.Entry) bool {
+    if (entry.renewal != nil)               { ret store.renew(shard, entry); }
+    if (!store.discard_entry(shard, entry)) { ret false; }
+    if (entry == state.revalidating)        { state.revalidating = nil; }
+    ret true;
+}
+
+# plan every entry a validation response refreshes before any is changed, so a response
+# that one of them cannot take changes none
+# ---
+# state:   the recording of the request that validated
+# shard:   the shard, which is held
+# active:  the call
+# targets: the entries, chained
+# now:     the time
+# ret:     what became of the entry that was validated. REFRESH_FAILED and
+#          REFRESH_SHORT leave every entry as it was
+fun refresh_entries(state: *Recording, shard: *store.Shard, active: *call.Call,
+    targets: *store.Entry, now: time.Time) RefreshStatus {
+    val selected: *store.Entry  = state.revalidating;
+    var outcome:  RefreshStatus = REFRESH_FAILED;
+    var failed:   RefreshStatus = 0;
+    var target:   *store.Entry  = targets;
+    for (target != nil && failed == 0) {
+        val planned: RefreshStatus = plan_refresh(state, shard, active, now, target);
+        if (planned == REFRESH_FAILED || planned == REFRESH_SHORT) { failed = planned; }
+        if (target == selected)                                    { outcome = planned; }
+        target = target.refresh_next;
+    }
+
+    target = targets;
+    for (target != nil) {
+        # applying may let the entry go
+        val next: *store.Entry = target.refresh_next;
+        if (failed != 0)                          { store.end_renewal(shard, target); }
+        or (!apply_refresh(state, shard, target)) { failed = REFRESH_FAILED; }
+        target = next;
+    }
+    if (failed != 0) { ret failed; }
+    ret outcome;
 }
 
 fun copy_stored_fields(snap: *store.Snapshot, active: *call.Call,
@@ -1029,14 +954,14 @@ fun copy_stored_fields(snap: *store.Snapshot, active: *call.Call,
     val stored: Stored = snapshot_fields(snap);
     var i:      usize  = 0;
     for (i < stored.count) {
-        val name:   view.View = field_name(stored, i);
+        val name:   view.View = stored.items[i].name;
         var wanted: bool      = true;
         if (only_metadata)                                      { wanted = metadata_field(name); }
         if (name_is(name, "age"))                               { wanted = false; }
         if (skip_length && name_is(name, field.CONTENT_LENGTH)) { wanted = false; }
         if (wanted && !call.add_field(active, field.Field{
             name:      name,
-            value:     field_value(stored, i),
+            value:     stored.items[i].value,
             sensitive: false,
         })) { ret false; }
         i = i + 1;
@@ -1063,13 +988,8 @@ fun request_header(request: *message.Request, name: str, length: usize) view.Vie
 # uncounted, since a refused read makes it a miss (`counts_later`)
 fun take_hit(shard: *store.Shard, active: *call.Call, entry: *store.Entry,
     snap: *store.Snapshot, held: *store.Pin, defer_disk: bool) bool {
-    if (!store.current(entry)) { ret false; }
-    var fields: *u8 = nil;
-    if (entry.field_length != 0) {
-        fields = service.arena_bytes(active, entry.field_length);
-        if (fields == nil) { ret false; }
-    }
-    if (!store.snapshot(entry, fields, snap)) { ret false; }
+    val a: *allocator.Allocator = call.allocator_of(active);
+    if (!store.current(entry) || a == nil || !store.snapshot(entry, a, snap)) { ret false; }
     @held = store.pin(shard, entry);
     if (!held.held)                         { ret false; }
     if (!defer_disk || !counts_later(snap)) { store.record_hit(shard); }
@@ -1421,14 +1341,42 @@ fun resume_hit(binding: *Binding, active: *call.Call,
 
 # --- recording a response into the store ---
 
-fun free_recording(recorders: *Recorders) *Recording {
-    var i: usize = 0;
-    for (i < MAX_RECORDERS) {
-        val state: *Recording = ?recorders.slots[i];
-        if (state.owner == nil && !state.closing) { ret state; }
-        i = i + 1;
-    }
-    ret nil;
+fun open_recording(recorders: *Recorders) *Recording {
+    var chunk: buffers.Chunk;
+    if (!acquire(recorders, $size_of(Recording), ?chunk)) { ret nil; }
+    val state: *Recording = chunk.data::*Recording;
+    memory.raw_zero(state::ptr, $size_of(Recording));
+    state.layer        = recorders.layer;
+    state.recorders    = recorders;
+    state.chunk        = chunk;
+    state.active       = true;
+    state.revalidation = store.no_pin();
+    state.writer       = store.no_writer();
+    recorders.held     = recorders.held + 1;
+    ret state;
+}
+
+fun free_recording(state: *Recording) {
+    val recorders: *Recorders = state.recorders;
+    free_stage(state);
+    recorders.held = recorders.held - 1;
+    give_back(recorders, state.chunk);
+}
+
+# memory to stage a body of `length` bytes in. false when there is none
+fun open_stage(state: *Recording, length: usize) bool {
+    var bytes: usize = STAGE_BYTES;
+    if (bytes > length)                                   { bytes = length; }
+    if (!acquire(state.recorders, bytes, ?state.staging)) { ret false; }
+    state.stage          = state.staging.data;
+    state.stage_capacity = state.staging.bytes;
+    ret true;
+}
+
+fun free_stage(state: *Recording) {
+    if (state.stage == nil) { ret; }
+    give_back(state.recorders, state.staging);
+    state.stage = nil;
 }
 
 fun restore_request_fields(state: *Recording) bool {
@@ -1564,7 +1512,7 @@ fun stage_body(state: *Recording, data: *u8, length: usize) bool {
     var at: usize = 0;
     for (at < length) {
         if (settle_stage(state) == store.WRITE_FAILED) { ret false; }
-        var take: usize = STAGE_BYTES - state.stage_filled;
+        var take: usize = state.stage_capacity - state.stage_filled;
         if (take == 0)          { ret false; }
         if (take > length - at) { take = length - at; }
         memory.raw_copy((?state.stage[state.stage_filled])::ptr, (?data[at])::ptr, take);
@@ -1601,8 +1549,25 @@ fun advance_closing(state: *Recording) bool {
     }
     state.stage_filled   = 0;
     state.stage_inflight = 0;
-    state.closing        = false;
+    free_stage(state);
+    if (state.closing) { closed_recording(state); }
     ret true;
+}
+
+# note that the recording waits for its last disk write
+fun close_later(state: *Recording) {
+    state.closing  = true;
+    state.previous = nil;
+    state.next     = state.recorders.closing;
+    if (state.next != nil) { state.next.previous = state; }
+    state.recorders.closing = state;
+}
+
+fun closed_recording(state: *Recording) {
+    state.closing = false;
+    if (state.previous != nil) { state.previous.next = state.next; }
+    or                         { state.recorders.closing = state.next; }
+    if (state.next != nil)     { state.next.previous = state.previous; }
 }
 
 fun stop_recording(state: *Recording, keep: bool) {
@@ -1612,14 +1577,15 @@ fun stop_recording(state: *Recording, keep: bool) {
     state.revalidating = nil;
     state.active       = false;
     state.keep         = keep;
-    state.closing      = true;
-    advance_closing(state);
+    if (!advance_closing(state)) { close_later(state); }
 }
 
+# the call is done with its recording, which is there until its writes have settled
 fun release_recording(state: *Recording, keep: bool) {
     if (state == nil) { ret; }
     stop_recording(state, keep);
     state.owner = nil;
+    if (!state.closing) { free_recording(state); }
 }
 
 fun fail_interception(state: *Recording) call.Interception {
@@ -1627,11 +1593,25 @@ fun fail_interception(state: *Recording) call.Interception {
     ret call.INTERCEPT_FAILED;
 }
 
+# what one look at a revalidated entry gave
+# ---
+# snap:  what the response is replaced with
+# held:  the pin on it
+# stop:  the response goes on to the client, and nothing is recorded
+# short: the budget had no room for what the origin refreshed
+# as_is: there will be none, so the entry is used as it is stored
+rec Look {
+    snap:  store.Snapshot;
+    held:  store.Pin;
+    stop:  bool;
+    short: bool;
+    as_is: bool;
+}
+
 # refresh or replace a response to a revalidation, with the shard held. answers
 # the interception, or INTERCEPT_FAILED with nothing left to undo
 fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
-    internal_condition: bool, snap: *store.Snapshot, held: *store.Pin,
-    stop: *bool) call.Interception {
+    internal_condition: bool, look: *Look) call.Interception {
     val response: *message.Response = call.response(active);
     val entry:    *store.Entry      = state.revalidating;
     if (response == nil || !store.current(entry)) { ret call.INTERCEPT_FAILED; }
@@ -1653,34 +1633,21 @@ fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
         val targets: *store.Entry = refresh_targets(shard, entry, call.request(active),
             response);
         if (targets == nil) { ret call.INTERCEPT_FAILED; }
-        # every target is planned before any is changed, so a response that one
-        # of them cannot take changes none
-        var selected_result: RefreshStatus = REFRESH_FAILED;
-        var target:          *store.Entry  = targets;
-        for (target != nil) {
-            val planned: RefreshStatus = refresh_entry(state, shard, active, now, target, false);
-            if (planned == REFRESH_FAILED) { ret call.INTERCEPT_FAILED; }
-            if (target == entry)           { selected_result = planned; }
-            target = target.refresh_next;
+        var selected_result: RefreshStatus = REFRESH_UPDATED;
+        if (!look.as_is) {
+            selected_result = refresh_entries(state, shard, active, targets, now);
         }
-        target = targets;
-        for (target != nil) {
-            # applying may let the entry go
-            val next:    *store.Entry  = target.refresh_next;
-            val applied: RefreshStatus = refresh_entry(state, shard, active, now, target, true);
-            if (applied == REFRESH_FAILED) { ret call.INTERCEPT_FAILED; }
-            target = next;
-        }
+        look.short = selected_result == REFRESH_SHORT;
         # the client's condition still earned this 304 even when its metadata
         # makes the matching stored response unusable. only a synthetic cache
         # condition must consume the 304 rather than forwarding it.
         if (selected_result == REFRESH_INVALIDATED && client_condition) {
-            @stop = true;
+            look.stop = true;
             ret call.INTERCEPT_CONTINUE;
         }
         if (selected_result != REFRESH_UPDATED) { ret call.INTERCEPT_FAILED; }
         if (client_condition) {
-            @stop = true;
+            look.stop = true;
             ret call.INTERCEPT_CONTINUE;
         }
     }
@@ -1690,7 +1657,7 @@ fun intercept_locked(state: *Recording, shard: *store.Shard, active: *call.Call,
     # a response the origin answered in full is recorded, so the recording stays
     # live for it
     if (!replace) { ret call.INTERCEPT_CONTINUE; }
-    if (!take_hit(shard, active, entry, snap, held, false)) {
+    if (!take_hit(shard, active, entry, ?look.snap, ?look.held, false)) {
         ret call.INTERCEPT_FAILED;
     }
     ret call.INTERCEPT_REPLACED;
@@ -1704,43 +1671,71 @@ fun intercept(context: ptr, active: *call.Call) call.Interception {
     val internal_condition: bool = state.conditioned;
     if (!restore_request_fields(state)) { ret fail_interception(state); }
     val shard: *store.Shard = state.revalidation.shard;
-    var snap:  store.Snapshot;
-    var held:  store.Pin    = store.no_pin();
-    var stop:  bool         = false;
-    store.lock(shard);
-    val outcome: call.Interception = intercept_locked(state, shard, active,
-        internal_condition, ?snap, ?held, ?stop);
-    store.release(shard);
+    var look:  Look;
+    look.held  = store.no_pin();
+    look.stop  = false;
+    look.short = false;
+    look.as_is = false;
+    var outcome: call.Interception = 0;
+    for {
+        store.lock(shard);
+        outcome = intercept_locked(state, shard, active, internal_condition, ?look);
+        store.release(shard);
+        if (!look.short) { brk; }
+        # room is made with no shard held, and what was found is looked for again
+        look.as_is = !store.evict_memory(?state.layer.backing);
+    }
     if (outcome == call.INTERCEPT_FAILED) {
-        if (held.held) { store.unpin(?held); }
+        if (look.held.held) { store.unpin(?look.held); }
         ret fail_interception(state);
     }
     if (outcome == call.INTERCEPT_CONTINUE) {
         # a 304 forwarded to the client that conditioned it records nothing
-        if (stop) { stop_recording(state, false); }
+        if (look.stop) { stop_recording(state, false); }
         ret call.INTERCEPT_CONTINUE;
     }
     stop_recording(state, false);
     # the origin has answered, so a stored body the disk refuses cannot go back
     # to it: the exchange fails before anything of the stored answer is sent
-    var plan:  Plan  = plan_snapshot(call.request(active), ?snap);
+    var plan:  Plan  = plan_snapshot(call.request(active), ?look.snap);
     var lease: Lease = no_lease();
-    if (reads_disk(?snap, ?plan)) {
-        lease.slot = open_slot(state.recorders, ?held, plan.first, plan.last_exclusive,
+    if (reads_disk(?look.snap, ?plan)) {
+        lease.slot = open_slot(state.recorders, ?look.held, plan.first, plan.last_exclusive,
             call.waker(active));
         if (lease.slot == nil || fill_slot(lease.slot) == store.READ_FAILED) {
             end_lease(?lease);
-            if (held.held) { store.unpin(?held); }
+            if (look.held.held) { store.unpin(?look.held); }
             ret call.INTERCEPT_FAILED;
         }
     }
     if (!call.reset_response_for_interceptor(active)
-        || !prepare_stored(state.layer, active, ?snap, ?held, ?lease, ?plan, wall_now())) {
-        if (held.held) { store.unpin(?held); }
+        || !prepare_stored(state.layer, active, ?look.snap, ?look.held, ?lease, ?plan, wall_now())) {
+        if (look.held.held) { store.unpin(?look.held); }
         end_lease(?lease);
         ret call.INTERCEPT_FAILED;
     }
     ret call.INTERCEPT_REPLACED;
+}
+
+# give a draft what is stored of a response's head
+fun describe(active: *call.Call, request: *message.Request, fields: *field.Fields,
+    response_directives: directives.Directives, plan: *head.Draft) {
+    var i: usize = 0;
+    for (i < fields.len) {
+        val item: *field.Field = ?fields.items[i];
+        # hop-by-hop fields belong to the connection that carried them, not to the
+        # representation, so a stored entry must not replay them at the next client,
+        # and a field the origin named as one user's own is dropped with them. where
+        # HTTP/3 is served is for each connection to say
+        if (!service.own_alternative(active, item)
+            && forward.forwardable(fields, item.name)
+            && !policy.excluded_field(response_directives, item.name)) {
+            head.add_field(plan, item.name, item.value);
+        }
+        i = i + 1;
+    }
+    # what selects the response is all it says, whether or not that is stored
+    head.select(plan, request, fields);
 }
 
 fun on_head(context: ptr, active: *call.Call) bool {
@@ -1762,42 +1757,27 @@ fun on_head(context: ptr, active: *call.Call) bool {
         declared = response.body_reader.declared_length;
     }
     var identity: key.Key;
-    if (!key.make(request, active.secure, ?identity)
-        || !scope_key(?identity, state.generation)) { ret false; }
-    var dimensions: key.Dimensions;
-    if (!key.select(request, ?response.fields, ?dimensions) || !dimensions.valid) { ret false; }
+    if (!key.make(request, active.secure, state.generation, ?identity)) { ret false; }
+    var plan: head.Draft = head.draft();
+    describe(active, request, ?response.fields, response_directives, ?plan);
+    if (plan.any) { ret false; }
     val now:      time.Time       = wall_now();
     val metadata: policy.Metadata = policy.describe(?response.fields, response.status,
         response_directives, now, now, layer.limits);
-    # a disk entry is written through staging, which a worker without it lacks
+    # a disk entry is written through staging, which there may be no memory for
     var placement: store.Placement = store.IN_MEMORY;
-    if (state.stage != nil && declared::usize > layer.backing.limits.memory_bytes / 4) {
+    if (declared::usize > layer.backing.limits.memory_bytes / 4
+        && store.disk_ready(?layer.backing) && open_stage(state, declared::usize)) {
         placement = store.ON_DISK;
     }
-    state.writer = store.begin(?layer.backing, ?identity, ?dimensions, metadata,
+    state.writer = store.begin(?layer.backing, ?identity, ?plan, metadata,
         response.status, declared::usize, placement);
     if (!state.writer.active) { ret false; }
     state.declared       = declared::usize;
     state.written        = 0;
     state.stage_filled   = 0;
     state.stage_inflight = 0;
-    var i: usize = 0;
-    for (i < response.fields.len) {
-        val item: *field.Field = ?response.fields.items[i];
-        # hop-by-hop fields belong to the connection that carried them, not to the
-        # representation, so a stored entry must not replay them at the next client,
-        # and a field the origin named as one user's own is dropped with them. where
-        # HTTP/3 is served is for each connection to say
-        if (!service.own_alternative(active, item)
-            && forward.forwardable(?response.fields, item.name)
-            && !policy.excluded_field(response_directives, item.name)) {
-            if (!store.add_field(?state.writer, item.name, item.value)) {
-                store.abandon(?state.writer);
-                ret false;
-            }
-        }
-        i = i + 1;
-    }
+    describe(active, request, ?response.fields, response_directives, ?plan);
     ret true;
 }
 
@@ -1896,20 +1876,20 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     }
     val now:      time.Time = wall_now();
     var identity: key.Key;
-    val keyed:    bool      = key.make(request, active.secure, ?identity)
-        && scope_key(?identity, binding.generation);
+    val keyed:    bool      = key.make(request, active.secure, binding.generation,
+        ?identity);
     val request_directives: directives.Directives = directives.parse(?request.fields);
 
     # an unsafe method invalidates what this cache holds for the target, under
     # every method key a stored representation could be filed against
     if (policy.invalidates(request.method.kind, status.OK)) {
         var target_key: key.Key;
-        if (key.make_with_method(request, active.secure, method.GET, ?target_key)
-            && scope_key(?target_key, binding.generation)) {
+        if (key.make_with_method(request, active.secure, method.GET, binding.generation,
+            ?target_key)) {
             store.invalidate(?layer.backing, ?target_key);
         }
-        if (key.make_with_method(request, active.secure, method.HEAD, ?target_key)
-            && scope_key(?target_key, binding.generation)) {
+        if (key.make_with_method(request, active.secure, method.HEAD, binding.generation,
+            ?target_key)) {
             store.invalidate(?layer.backing, ?target_key);
         }
         ret pass(binding, active);
@@ -1956,31 +1936,16 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
     }
     store.record_miss(shard);
     store.release(shard);
-    val state: *Recording = free_recording(recorders);
+    val state: *Recording = open_recording(recorders);
     if (state == nil) {
         if (revalidation.held) { store.end_revalidation(?revalidation); }
         ret pass(binding, active);
     }
-    state.layer        = layer;
-    state.active       = true;
-    state.closing      = false;
-    state.keep         = false;
     state.owner        = active;
     state.generation   = binding.generation;
     state.requested_at = now;
-    state.declared     = 0;
-    state.written      = 0;
     state.revalidation = revalidation;
-    state.revalidating = nil;
     if (revalidation.held) { state.revalidating = revalidation.entry; }
-    state.conditioned         = false;
-    state.request_field_len   = 0;
-    state.request_field_bytes = 0;
-    state.condition_name      = view.view(nil, 0);
-    state.condition_value     = view.view(nil, 0);
-    state.stage_filled        = 0;
-    state.stage_inflight      = 0;
-    state.writer              = store.no_writer();
     if (!call.attach_recorder(active, call.Recorder{
         ctx:     (state)::ptr,
         on_head: on_head,
@@ -2104,4 +2069,34 @@ pub fun from_config(layer: *Layer, configured: *schema.Cache, shards: usize,
         }
     }
     ret true;
+}
+
+# as many recordings and reads as the worker's memory has room for, none of it held
+# once they are gone
+test open_recording__as_many_as_memory_allows {
+    var pages: allocator.Allocator;
+    var pool:  hedge_memory.Memory;
+    page.make(?pages);
+    if (!hedge_memory.make(?pool, 4194304, ?pages)) { ret 1; }
+    var layer:     Layer;
+    var recorders: Recorders;
+    layer.live = true;
+    if (!make_recorders(?recorders, ?layer) || open_recording(?recorders) != nil) { ret 2; }
+    if (!attach(?recorders, ?pool, wake.no_waker()))                              { ret 3; }
+    var states: [256]*Recording;
+    var count:  usize = 0;
+    for (count < 256) {
+        states[count] = open_recording(?recorders);
+        if (states[count] == nil || !open_stage(states[count], 100000)) { brk; }
+        count = count + 1;
+    }
+    if (count <= 64 || count == 256 || let_go(?recorders)) { ret 4; }
+    if (states[count] != nil)                              { free_recording(states[count]); }
+    for (count != 0) {
+        count = count - 1;
+        free_recording(states[count]);
+    }
+    if (recorders.held != 0 || !close_recorders(?recorders))                        { ret 5; }
+    if (hedge_memory.snapshot(?pool).accounts != 0 || !hedge_memory.destroy(?pool)) { ret 6; }
+    ret 0;
 }

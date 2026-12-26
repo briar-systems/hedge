@@ -21,11 +21,19 @@ use crypto.contracts;
 use fetch.client;
 use hedge.clock;
 use hedge.service;
+use hedge.storage;
+use hedge.testing;
 use pki.cert;
+use std.allocator;
+use std.allocator.arena;
 use std.chrono.monotonic;
 use std.chrono.time;
+use std.collections.vector;
 use std.crypto.ct;
-use io_runtime: std.io.runtime;
+use io_error:      std.io.error;
+use io_runtime:    std.io.runtime;
+use raw:           std.memory;
+use secret_memory: std.memory.secret;
 use std.sync.atomic;
 use std.sync.cancel;
 use std.sync.mutex;
@@ -33,31 +41,29 @@ use std.sync.thread;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_len;
 use std.types.view;
 
-pub val MAX_TASKS:          usize = 16;
+# one snapshot readers have and one a run writes
 pub val MIN_SNAPSHOT_SLOTS: usize = 2;
-pub val MAX_SNAPSHOT_SLOTS: usize = 8;
-pub val MAX_NAME_BYTES:     usize = 64;
-pub val MAX_ERROR_BYTES:    usize = 128;
-# the longest secret a borrow hands over
-pub val MAX_SECRET_BYTES: usize = 512;
-# the resolvers registered at once, process-wide
-pub val MAX_RESOLVERS: usize = 8;
+# the room a borrow asks for first, on the stack. a longer secret goes through memory of
+# its own
+val SECRET_ROOM: usize = 4097;
 # what the tasks' requests call themselves unless one carries its own name
 val USER_AGENT: str = "hedge";
-# the outbound exchanges one run may have begun at once
-pub val MAX_RUN_EXCHANGES: usize = 4;
 # how soon a run that answered pending is stepped again when nothing woke it
 pub val STEP_INTERVAL_NS: u64 = 10000000;
 
 pub def Status: u8;
-pub val STATUS_OK:        Status = 1;
-pub val STATUS_INVALID:   Status = 2;
-pub val STATUS_DRAINING:  Status = 3;
+pub val STATUS_OK:       Status = 1;
+pub val STATUS_INVALID:  Status = 2;
+pub val STATUS_DRAINING: Status = 3;
+# there is no memory for the task, or every snapshot slot is in use
 pub val STATUS_FULL:      Status = 4;
 pub val STATUS_EMPTY:     Status = 5;
 pub val STATUS_COALESCED: Status = 6;
@@ -83,6 +89,8 @@ pub val BORROW_OK:      Borrow = 1;
 pub val BORROW_MISSING: Borrow = 2;
 pub val BORROW_REFUSED: Borrow = 3;
 pub val BORROW_INVALID: Borrow = 4;
+# there is no memory to copy the secret into
+pub val BORROW_NO_MEMORY: Borrow = 5;
 
 # the task thread's progress, which only that thread moves
 pub def ThreadState: i64;
@@ -171,8 +179,8 @@ pub rec Report {
     max_duration_ns:  u64;
     # when the last completed run ended, or zero before the first
     last_success_ns: u64;
-    error:           [128]u8;
-    error_len:       usize;
+    # how long the last failure's detail is, which `report_error` reads
+    error_len: usize;
 }
 
 pub rec Drain {
@@ -181,74 +189,86 @@ pub rec Drain {
 }
 
 # copies the named secret into secret `output` and returns its length, or -1
-# when it has no such secret. a length of `capacity` or more is refused as too
-# large
+# when it has no such secret. one of `capacity` bytes or more does not fit: the
+# resolver returns its length all the same, and is asked again with room for it
 pub def ResolveFun: fun(ptr, view.View, *^u8, usize) i64;
 
 # a resolver is secret welded through its callback type, so it never erases to
-# ptr: only this module's table holds it, and the facility holds the public
+# ptr: only this module's list holds it, and the facility holds the public
 # `Secrets` handle `register_secrets` returns for it
+# ---
+# ctx:     what `resolve` is called with
+# resolve: finds a secret
+# id:      hedge's own, what names it while it is registered
+# asked:   hedge's own, how many borrows through it are in flight
+# next:    hedge's own, the resolver registered before it
 pub rec Resolver {
     ctx:     ptr;
     resolve: ResolveFun;
+    id:      u64;
+    asked:   usize;
+    next:    *Resolver;
 }
 
 # an opaque public name for one registered resolver. it holds no pointer
 pub rec Secrets {
-    slot:       u32;
-    generation: u32;
+    id: u64;
 }
 
 pub fun no_secrets() Secrets {
-    ret Secrets{slot: 0, generation: 0};
+    ret Secrets{id: 0};
 }
 
 # the secret is valid only for the call and is cleared after it
 pub def UseFun: fun(ptr, contracts.SecretBytes) bool;
 
-var resolvers:        [MAX_RESOLVERS]*Resolver;
-var resolver_gens:    [MAX_RESOLVERS]u32;
-var resolver_used:    [MAX_RESOLVERS]bool;
-var resolver_borrows: [MAX_RESOLVERS]usize;
-var resolver_lock:    mutex.Mutex = 0;
+# the registered resolvers, the latest first, and the last name given to one
+var resolvers:     *Resolver   = nil;
+var resolver_id:   u64         = 0;
+var resolver_lock: mutex.Mutex = 0;
 
 # registers a resolver the embedding program keeps live and unchanged until it
 # unregisters it, and names it in `output`
 pub fun register_secrets(resolver: *Resolver, output: *Secrets) bool {
     if (resolver == nil || resolver.resolve == nil || output == nil) { ret false; }
     mutex.lock(?resolver_lock);
-    var i: usize = 0;
-    for (i < MAX_RESOLVERS) {
-        if (!resolver_used[i] && resolver_gens[i] != 4294967295) {
-            resolver_gens[i]    = resolver_gens[i] + 1;
-            resolvers[i]        = resolver;
-            resolver_used[i]    = true;
-            resolver_borrows[i] = 0;
-            @output             = Secrets{slot: i::u32, generation: resolver_gens[i]};
+    var other: *Resolver = resolvers;
+    for (other != nil) {
+        if (other == resolver) {
             mutex.unlock(?resolver_lock);
-            ret true;
+            ret false;
         }
-        i = i + 1;
+        other = other.next;
     }
+    resolver_id    = resolver_id + 1;
+    resolver.id    = resolver_id;
+    resolver.asked = 0;
+    resolver.next  = resolvers;
+    resolvers      = resolver;
+    @output        = Secrets{id: resolver_id};
     mutex.unlock(?resolver_lock);
-    ret false;
+    ret true;
 }
 
-fun resolver_live(source: Secrets) bool {
-    if (source.generation == 0 || source.slot::usize >= MAX_RESOLVERS) { ret false; }
-    ret resolver_used[source.slot::usize]
-        && resolver_gens[source.slot::usize] == source.generation;
+# the place of the resolver `source` names, or of nil where none has the name
+fun resolver_place(source: Secrets) **Resolver {
+    var place: **Resolver = ?resolvers;
+    for (@place != nil && (@place).id != source.id) { place = ?(@place).next; }
+    ret place;
 }
 
 # refused while a borrow through it is in flight
 pub fun unregister_secrets(source: Secrets) bool {
     mutex.lock(?resolver_lock);
-    if (!resolver_live(source) || resolver_borrows[source.slot::usize] != 0) {
+    val place: **Resolver = resolver_place(source);
+    val found: *Resolver  = @place;
+    if (found == nil || found.asked != 0) {
         mutex.unlock(?resolver_lock);
         ret false;
     }
-    resolvers[source.slot::usize]     = nil;
-    resolver_used[source.slot::usize] = false;
+    @place     = found.next;
+    found.next = nil;
+    found.id   = 0;
     mutex.unlock(?resolver_lock);
     ret true;
 }
@@ -271,10 +291,19 @@ pub def NotifyFun: fun(ptr);
 
 val NO_SLOT: usize = 18446744073709551615;
 
+# one snapshot slot: how many leases hold it, and what was published in it last
+rec Slot {
+    refs:     u32;
+    len:      usize;
+    sequence: u64;
+}
+
+# one registered task, which never moves
 rec Entry {
-    used:       bool;
     generation: u32;
     spec:       Spec;
+    # the spec's name as text
+    label:      str;
     queued:     bool;
     cause:      Cause;
     running:    bool;
@@ -288,17 +317,21 @@ rec Entry {
     current:    usize;
     drafting:   usize;
     published:  u64;
-    refs:       [8]u32;
-    lens:       [8]usize;
-    sequences:  [8]u64;
-    exchanges:  [4]*client.Exchange;
+    slots:      *Slot;
+    exchanges:  vector.Vector[*client.Exchange];
+    # the last failure's detail, in `error_room` bytes, or in what is always there
+    error:      *u8;
+    error_room: usize;
     report:     Report;
 }
 
 # caller-owned facility state. it stays where it is made from `make` until
 # `close` has returned
 pub rec Tasks {
-    entries:  [16]Entry;
+    # every task in the order they were registered, and the memory of them all
+    entries:  vector.Vector[*Entry];
+    region:   arena.Arena;
+    memory:   allocator.Allocator;
     root:     cancel.Scope;
     options:  Options;
     lock:     mutex.Mutex;
@@ -348,11 +381,11 @@ fun live(tasks: *Tasks) bool {
 }
 
 fun entry_of(tasks: *Tasks, handle: Handle) *Entry {
-    if (tasks.stopped || handle.generation == 0 || handle.slot::usize >= MAX_TASKS) {
+    if (tasks.stopped || handle.generation == 0 || handle.slot::usize >= tasks.entries.len) {
         ret nil;
     }
-    val entry: *Entry = ?tasks.entries[handle.slot::usize];
-    if (!entry.used || entry.generation != handle.generation) { ret nil; }
+    val entry: *Entry = tasks.entries.data[handle.slot::usize];
+    if (entry.generation != handle.generation) { ret nil; }
     ret entry;
 }
 
@@ -371,7 +404,7 @@ fun slot_data(entry: *Entry, slot: usize) *u8 {
 }
 
 pub fun name_valid(name: view.View) bool {
-    if (name.len == 0 || name.len > MAX_NAME_BYTES || name.data == nil) { ret false; }
+    if (name.len == 0 || name.data == nil) { ret false; }
     var i: usize = 0;
     for (i < name.len) {
         val byte: u8 = name.data[i];
@@ -384,7 +417,7 @@ pub fun name_valid(name: view.View) bool {
 pub fun spec_valid(spec: *Spec) bool {
     if (spec == nil || !name_valid(spec.name) || spec.step == nil) { ret false; }
     if (spec.slot_count == 0)                                      { ret true; }
-    ret spec.slot_count >= MIN_SNAPSHOT_SLOTS && spec.slot_count <= MAX_SNAPSHOT_SLOTS
+    ret spec.slot_count >= MIN_SNAPSHOT_SLOTS && spec.slot_count <= 0xffffffff
         && spec.slots != nil && spec.slot_bytes > 0
         && spec.slot_bytes <= 18446744073709551615 / spec.slot_count;
 }
@@ -395,14 +428,10 @@ pub fun make(tasks: *Tasks, options: Options) bool {
     if (tasks == nil) { ret false; }
     tasks.valid = false;
     if (!operation_ok(cancel.make_root(?tasks.root, opt[time.Instant].none{}))) { ret false; }
-    var i: usize = 0;
-    for (i < MAX_TASKS) {
-        tasks.entries[i].used       = false;
-        tasks.entries[i].generation = 0;
-        tasks.entries[i].running    = false;
-        tasks.entries[i].scope_live = false;
-        i                           = i + 1;
-    }
+    tasks.region = storage.no_region();
+    storage.renew_region(?tasks.region);
+    arena.allocator(?tasks.memory, ?tasks.region);
+    tasks.entries    = vector.init[*Entry](?tasks.memory);
     tasks.options    = options;
     tasks.lock       = mutex.make();
     tasks.polling    = false;
@@ -423,54 +452,27 @@ pub fun make(tasks: *Tasks, options: Options) bool {
 }
 
 fun register_locked(tasks: *Tasks, spec: *Spec, output: *Handle) Status {
-    if (tasks.stopped)  { ret STATUS_INVALID; }
-    if (tasks.draining) { ret STATUS_DRAINING; }
-    var i: usize = 0;
-    for (i < MAX_TASKS) {
-        val entry: *Entry = ?tasks.entries[i];
-        if (!entry.used && entry.generation != 4294967295) {
-            entry.generation = entry.generation + 1;
-            entry.used       = true;
-            entry.spec       = @spec;
-            entry.queued     = false;
-            entry.cause      = CAUSE_PERIOD;
-            entry.running    = false;
-            entry.scheduled  = false;
-            entry.runs       = 0;
-            entry.current    = NO_SLOT;
-            entry.drafting   = NO_SLOT;
-            entry.published  = 0;
-            var slot: usize = 0;
-            for (slot < MAX_SNAPSHOT_SLOTS) {
-                entry.refs[slot]      = 0;
-                entry.lens[slot]      = 0;
-                entry.sequences[slot] = 0;
-                slot                  = slot + 1;
-            }
-            slot = 0;
-            for (slot < MAX_RUN_EXCHANGES) {
-                entry.exchanges[slot] = nil;
-                slot                  = slot + 1;
-            }
-            entry.report.runs             = 0;
-            entry.report.completed        = 0;
-            entry.report.failed           = 0;
-            entry.report.abandoned        = 0;
-            entry.report.coalesced        = 0;
-            entry.report.last             = OUTCOME_NONE;
-            entry.report.last_duration_ns = 0;
-            entry.report.max_duration_ns  = 0;
-            entry.report.last_success_ns  = 0;
-            entry.report.error_len        = 0;
-            @output                       = Handle{slot: i::u32, generation: entry.generation};
-            ret STATUS_OK;
-        }
-        i = i + 1;
-    }
-    ret STATUS_FULL;
+    if (tasks.stopped)                   { ret STATUS_INVALID; }
+    if (tasks.draining)                  { ret STATUS_DRAINING; }
+    if (tasks.entries.len == 0xffffffff) { ret STATUS_FULL; }
+    var entry: *Entry = nil;
+    var slots: *Slot  = nil;
+    var label: *u8    = nil;
+    if (!storage.region_table[Entry](?tasks.region, 1, ?entry)
+        || !storage.region_table[Slot](?tasks.region, spec.slot_count, ?slots)
+        || !storage.region_table[u8](?tasks.region, spec.name.len + 1, ?label)) { ret STATUS_FULL; }
+    raw.raw_copy(label::ptr, spec.name.data::ptr, spec.name.len);
+    @entry = Entry{generation: 1, spec: @spec, label: label::str, cause: CAUSE_PERIOD, current: NO_SLOT,
+        drafting:  NO_SLOT, slots: slots,
+        exchanges: vector.init[*client.Exchange](?tasks.memory),
+        report:    Report{last: OUTCOME_NONE}};
+    val pushed: res[usize, allocator.Error] = vector.push[*Entry](?tasks.entries, entry);
+    if (sel pushed.err) { ret STATUS_FULL; }
+    @output = Handle{slot: (tasks.entries.len - 1)::u32, generation: entry.generation};
+    ret STATUS_OK;
 }
 
-# registers a task, refused once drain has begun and full at MAX_TASKS. the
+# registers a task, refused once drain has begun and full with no memory for it. the
 # facility borrows the spec's name, state and slots until `close`
 pub fun register(tasks: *Tasks, spec: *Spec, output: *Handle) Status {
     if (!live(tasks) || !spec_valid(spec) || output == nil) { ret STATUS_INVALID; }
@@ -513,10 +515,10 @@ fun read_locked(tasks: *Tasks, handle: Handle, output: *Lease) Status {
     if (entry == nil)             { ret STATUS_INVALID; }
     if (entry.current == NO_SLOT) { ret STATUS_EMPTY; }
     val slot: usize = entry.current;
-    if (entry.refs[slot] == 4294967295) { ret STATUS_FULL; }
-    entry.refs[slot] = entry.refs[slot] + 1;
-    @output          = Lease{task: handle, slot: slot::u32, sequence: entry.sequences[slot],
-        data: slot_data(entry, slot), len: entry.lens[slot]};
+    if (entry.slots[slot].refs == 0xffffffff) { ret STATUS_FULL; }
+    entry.slots[slot].refs = entry.slots[slot].refs + 1;
+    @output                = Lease{task: handle, slot: slot::u32, sequence: entry.slots[slot].sequence,
+        data: slot_data(entry, slot), len: entry.slots[slot].len};
     ret STATUS_OK;
 }
 
@@ -535,12 +537,12 @@ fun release_locked(tasks: *Tasks, lease: *Lease) Status {
     val entry: *Entry = entry_of(tasks, lease.task);
     if (entry == nil || lease.slot::usize >= entry.spec.slot_count) { ret STATUS_INVALID; }
     val slot: usize = lease.slot::usize;
-    if (entry.refs[slot] == 0 || entry.sequences[slot] != lease.sequence) {
+    if (entry.slots[slot].refs == 0 || entry.slots[slot].sequence != lease.sequence) {
         ret STATUS_INVALID;
     }
-    entry.refs[slot] = entry.refs[slot] - 1;
-    lease.data       = nil;
-    lease.len        = 0;
+    entry.slots[slot].refs = entry.slots[slot].refs - 1;
+    lease.data             = nil;
+    lease.len              = 0;
     ret STATUS_OK;
 }
 
@@ -563,7 +565,7 @@ fun draft_locked(tasks: *Tasks, run: *Run, output: *Draft) Status {
     if (entry.drafting != NO_SLOT)                  { ret STATUS_BUSY; }
     var slot: usize = 0;
     for (slot < entry.spec.slot_count) {
-        if (slot != entry.current && entry.refs[slot] == 0) {
+        if (slot != entry.current && entry.slots[slot].refs == 0) {
             entry.drafting = slot;
             @output        = Draft{task: run.task, slot: slot::u32, sequence: run.sequence,
                 data: slot_data(entry, slot), capacity: entry.spec.slot_bytes};
@@ -596,13 +598,13 @@ fun commit_locked(tasks: *Tasks, run: *Run, pending: *Draft, len: usize) Status 
         ret STATUS_INVALID;
     }
     val slot: usize = entry.drafting;
-    entry.published       = entry.published + 1;
-    entry.lens[slot]      = len;
-    entry.sequences[slot] = entry.published;
-    entry.current         = slot;
-    entry.drafting        = NO_SLOT;
-    pending.data          = nil;
-    pending.capacity      = 0;
+    entry.published            = entry.published + 1;
+    entry.slots[slot].len      = len;
+    entry.slots[slot].sequence = entry.published;
+    entry.current              = slot;
+    entry.drafting             = NO_SLOT;
+    pending.data               = nil;
+    pending.capacity           = 0;
     ret STATUS_OK;
 }
 
@@ -671,34 +673,37 @@ pub fun report(tasks: *Tasks, handle: Handle, output: *Report) Status {
     ret STATUS_OK;
 }
 
-# the report of the task registered in `slot`, below MAX_TASKS, and its name,
-# which the spec lends until `close`. STATUS_EMPTY when no task holds the slot.
+# the report of the task registered in `slot` and its name, which is good until `close`. STATUS_INVALID past the last task.
 # hedge's own, for telemetry that walks every task without its handle
-pub fun report_at(tasks: *Tasks, slot: usize, output: *Report, name: *view.View) Status {
-    if (!live(tasks) || output == nil || name == nil || slot >= MAX_TASKS) {
-        ret STATUS_INVALID;
-    }
+pub fun report_at(tasks: *Tasks, slot: usize, output: *Report, name: *str) Status {
+    if (!live(tasks) || output == nil || name == nil) { ret STATUS_INVALID; }
     lock(tasks);
-    if (tasks.stopped) {
+    if (tasks.stopped || slot >= tasks.entries.len) {
         unlock(tasks);
         ret STATUS_INVALID;
     }
-    val entry: *Entry = ?tasks.entries[slot];
-    if (!entry.used) {
-        unlock(tasks);
-        ret STATUS_EMPTY;
-    }
+    val entry: *Entry = tasks.entries.data[slot];
     report_locked(entry, output);
-    @name = entry.spec.name;
+    @name = entry.label;
     unlock(tasks);
     ret STATUS_OK;
 }
 
-pub fun report_error(value: *Report) view.View {
-    if (value == nil || value.error_len == 0 || value.error_len > MAX_ERROR_BYTES) {
-        ret view.view(nil, 0);
-    }
-    ret view.view(?value.error[0], value.error_len);
+# the detail of a task's last failure, as much as `capacity` holds of it, and none once a
+# later run has completed
+# ---
+# ret: how long the whole detail is, which is more than was written where it did not fit
+pub fun report_error(tasks: *Tasks, handle: Handle, output: *u8, capacity: usize) usize {
+    if (!live(tasks) || (output == nil && capacity != 0)) { ret 0; }
+    lock(tasks);
+    fin { unlock(tasks); }
+    val entry: *Entry = entry_of(tasks, handle);
+    if (entry == nil) { ret 0; }
+    val length:  usize = entry.report.error_len;
+    var written: usize = length;
+    if (written > capacity) { written = capacity; }
+    raw.raw_copy(output::ptr, entry.error::ptr, written);
+    ret length;
 }
 
 # how long ago the last completed run ended, at monotonic `now_ns`, or none
@@ -725,49 +730,65 @@ pub fun borrow(run: *Run, name: view.View, use: UseFun, use_ctx: ptr) Borrow {
     unlock(tasks);
     if (entry == nil) { ret BORROW_INVALID; }
     mutex.lock(?resolver_lock);
-    if (!resolver_live(source)) {
+    val resolver: *Resolver = @resolver_place(source);
+    if (resolver == nil) {
         mutex.unlock(?resolver_lock);
         ret BORROW_INVALID;
     }
-    val slot:     usize     = source.slot::usize;
-    val resolver: *Resolver = resolvers[slot];
-    resolver_borrows[slot] = resolver_borrows[slot] + 1;
+    resolver.asked = resolver.asked + 1;
     mutex.unlock(?resolver_lock);
-    var scratch: [MAX_SECRET_BYTES]^u8;
-    val length:  i64    = resolver.resolve(resolver.ctx, name, ?scratch[0], MAX_SECRET_BYTES);
-    var status:  Borrow = BORROW_OK;
-    if (length < 0)                           { status = BORROW_MISSING; }
-    or (length::u64 >= MAX_SECRET_BYTES::u64) { status = BORROW_INVALID; }
-    or (!use(use_ctx, contracts.SecretBytes{data: ?scratch[0], len: length::usize})) {
-        status = BORROW_REFUSED;
-    }
-    ct.zeroize(?scratch[0], MAX_SECRET_BYTES);
+    val status: Borrow = lend(resolver, name, use, use_ctx);
     mutex.lock(?resolver_lock);
-    resolver_borrows[slot] = resolver_borrows[slot] - 1;
+    resolver.asked = resolver.asked - 1;
     mutex.unlock(?resolver_lock);
     ret status;
+}
+
+fun lend(resolver: *Resolver, name: view.View, use: UseFun, use_ctx: ptr) Borrow {
+    var scratch: [SECRET_ROOM]^u8;
+    val length:  i64    = resolver.resolve(resolver.ctx, name, ?scratch[0], SECRET_ROOM);
+    var status:  Borrow = BORROW_MISSING;
+    if (length >= 0 && length < SECRET_ROOM::i64) {
+        status = used(?scratch[0], length::usize, use, use_ctx);
+    }
+    ct.zeroize(?scratch[0], SECRET_ROOM);
+    if (length < SECRET_ROOM::i64) { ret status; }
+
+    # a longer one, whole in memory of its own
+    val room: usize               = length::usize + 1;
+    var wide: *^u8                = nil;
+    val made: err[io_error.Error] = secret_memory.allocate(room, ?wide);
+    if (sel made.err) { ret BORROW_NO_MEMORY; }
+    val whole: i64 = resolver.resolve(resolver.ctx, name, wide, room);
+    if (whole >= room::i64) { status = BORROW_INVALID; }
+    or (whole >= 0)         { status = used(wide, whole::usize, use, use_ctx); }
+    secret_memory.deallocate(wide, room);
+    ret status;
+}
+
+fun used(data: *^u8, length: usize, use: UseFun, use_ctx: ptr) Borrow {
+    if (!use(use_ctx, contracts.SecretBytes{data: data, len: length})) { ret BORROW_REFUSED; }
+    ret BORROW_OK;
 }
 
 fun track_locked(tasks: *Tasks, run: *Run, exchange: *client.Exchange) bool {
     val entry: *Entry = live_run(tasks, run);
     if (entry == nil) { ret false; }
-    var free: usize = MAX_RUN_EXCHANGES;
-    var i:    usize = 0;
-    for (i < MAX_RUN_EXCHANGES) {
-        if (entry.exchanges[i] == exchange)                         { ret true; }
-        if (entry.exchanges[i] == nil && free == MAX_RUN_EXCHANGES) { free = i; }
+    var i: usize = 0;
+    for (i < entry.exchanges.len) {
+        if (entry.exchanges.data[i] == exchange) { ret true; }
         i = i + 1;
     }
-    if (free == MAX_RUN_EXCHANGES) { ret false; }
-    entry.exchanges[free] = exchange;
-    ret true;
+    val pushed: res[usize, allocator.Error] = vector.push[*client.Exchange](?entry.exchanges,
+        exchange);
+    ret sel pushed.ok;
 }
 
 # begins `request` on the task thread's outbound loop for this run. its
 # timeout is cut to the run's deadline, and the facility finishes the exchange
 # when the run ends however it ended, so a run that is abandoned cannot hold a
 # connection open. the step polls it with `client.poll` and reads it with
-# `client.response` as usual. at most MAX_RUN_EXCHANGES per run
+# `client.response` as usual. a run has as many as it begins
 pub fun begin(run: *Run, exchange: *client.Exchange, request: client.Request) client.Status {
     if (run == nil || !live(run.tasks) || exchange == nil || run.loop == nil) {
         ret client.INVALID;
@@ -788,8 +809,8 @@ pub fun begin(run: *Run, exchange: *client.Exchange, request: client.Request) cl
 fun running_count(tasks: *Tasks) usize {
     var count: usize = 0;
     var i:     usize = 0;
-    for (i < MAX_TASKS) {
-        if (tasks.entries[i].used && tasks.entries[i].running) { count = count + 1; }
+    for (i < tasks.entries.len) {
+        if (tasks.entries.data[i].running) { count = count + 1; }
         i = i + 1;
     }
     ret count;
@@ -798,11 +819,9 @@ fun running_count(tasks: *Tasks) usize {
 fun abandoned_count(tasks: *Tasks) usize {
     var count: usize = 0;
     var i:     usize = 0;
-    for (i < MAX_TASKS) {
-        if (tasks.entries[i].used) {
-            count = count + tasks.entries[i].report.abandoned::usize;
-        }
-        i = i + 1;
+    for (i < tasks.entries.len) {
+        count = count + tasks.entries.data[i].report.abandoned::usize;
+        i     = i + 1;
     }
     ret count;
 }
@@ -814,9 +833,9 @@ fun drain_locked(tasks: *Tasks, deadline: time.Instant) Drain {
         tasks.deadline = deadline;
         cancel.cancel(?tasks.root);
         var i: usize = 0;
-        for (i < MAX_TASKS) {
-            tasks.entries[i].queued = false;
-            i                       = i + 1;
+        for (i < tasks.entries.len) {
+            tasks.entries.data[i].queued = false;
+            i                            = i + 1;
         }
         wake_locked(tasks);
     }
@@ -849,13 +868,12 @@ pub fun draining(tasks: *Tasks) bool {
 
 fun leased(tasks: *Tasks) bool {
     var i: usize = 0;
-    for (i < MAX_TASKS) {
-        if (tasks.entries[i].used) {
-            var slot: usize = 0;
-            for (slot < MAX_SNAPSHOT_SLOTS) {
-                if (tasks.entries[i].refs[slot] != 0) { ret true; }
-                slot = slot + 1;
-            }
+    for (i < tasks.entries.len) {
+        val entry: *Entry = tasks.entries.data[i];
+        var slot:  usize  = 0;
+        for (slot < entry.spec.slot_count) {
+            if (entry.slots[slot].refs != 0) { ret true; }
+            slot = slot + 1;
         }
         i = i + 1;
     }
@@ -882,8 +900,8 @@ pub fun stop(tasks: *Tasks) Status {
         ret STATUS_BUSY;
     }
     var i: usize = 0;
-    for (i < MAX_TASKS) {
-        close_scope(?tasks.entries[i]);
+    for (i < tasks.entries.len) {
+        close_scope(tasks.entries.data[i]);
         i = i + 1;
     }
     tasks.stopped = true;
@@ -891,28 +909,38 @@ pub fun stop(tasks: *Tasks) Status {
     ret STATUS_OK;
 }
 
-fun copy_error(entry: *Entry, error: view.View) {
-    var len: usize = error.len;
-    if (len > MAX_ERROR_BYTES) { len = MAX_ERROR_BYTES; }
-    if (error.data == nil)     { len = 0; }
-    var i: usize = 0;
-    for (i < len) {
-        entry.report.error[i] = error.data[i];
-        i                     = i + 1;
+# what a failure's detail reads as where there is no memory for it
+val UNKEPT: str = "the run failed, and there was no memory for its detail";
+
+fun keep_error(tasks: *Tasks, entry: *Entry, error: view.View) {
+    entry.report.error_len = 0;
+    if (error.data == nil || error.len == 0) { ret; }
+    if (error.len > entry.error_room) {
+        val made: res[*u8, allocator.Error] = allocator.allocate[u8](?tasks.memory, error.len * 2);
+        if (sel made.err) {
+            entry.error            = UNKEPT::*u8;
+            entry.error_room       = 0;
+            entry.report.error_len = str_len(UNKEPT);
+            ret;
+        }
+        if (entry.error_room != 0) {
+            allocator.deallocate[u8](?tasks.memory, entry.error, entry.error_room);
+        }
+        entry.error      = made.ok;
+        entry.error_room = error.len * 2;
     }
-    entry.report.error_len = len;
+    raw.raw_copy(entry.error::ptr, error.data::ptr, error.len);
+    entry.report.error_len = error.len;
 }
 
 # every exchange the run began is finished, on the thread its loop belongs to
 fun finish_exchanges(entry: *Entry) {
     var i: usize = 0;
-    for (i < MAX_RUN_EXCHANGES) {
-        if (entry.exchanges[i] != nil) {
-            client.finish(entry.exchanges[i]);
-            entry.exchanges[i] = nil;
-        }
+    for (i < entry.exchanges.len) {
+        client.finish(entry.exchanges.data[i]);
         i = i + 1;
     }
+    vector.clear[*client.Exchange](?entry.exchanges);
 }
 
 fun finish_run(entry: *Entry, outcome: Outcome, now: time.Instant) {
@@ -963,24 +991,24 @@ fun start_run(tasks: *Tasks, index: usize, entry: *Entry, now: time.Instant) boo
 
 # the step's answer, applied with the lock held. a run still pending once its
 # own deadline has passed fails
-fun settle_step(entry: *Entry, step: service.Step, now: time.Instant) {
+fun settle_step(tasks: *Tasks, entry: *Entry, step: service.Step, now: time.Instant) {
     if (step.status == service.STEP_DONE) {
         finish_run(entry, OUTCOME_COMPLETED, now);
         ret;
     }
     if (step.status == service.STEP_FAILED) {
-        copy_error(entry, step.detail);
+        keep_error(tasks, entry, step.detail);
         finish_run(entry, OUTCOME_FAILED, now);
         ret;
     }
     if (step.status != service.STEP_PENDING) {
-        copy_error(entry, view.view("invalid step result", 19));
+        keep_error(tasks, entry, view.view("invalid step result", 19));
         finish_run(entry, OUTCOME_FAILED, now);
         ret;
     }
     if (sel entry.run.deadline.some) {
         if (past(entry.run.deadline.some, now)) {
-            copy_error(entry, view.view("run overran its timeout", 23));
+            keep_error(tasks, entry, view.view("run overran its timeout", 23));
             finish_run(entry, OUTCOME_FAILED, now);
         }
     }
@@ -1012,35 +1040,31 @@ pub fun poll(tasks: *Tasks, now: time.Instant) usize {
     tasks.polling = true;
     var steps: usize = 0;
     var i:     usize = 0;
-    for (i < MAX_TASKS) {
-        val entry: *Entry = ?tasks.entries[i];
-        if (entry.used) {
-            if (!entry.scheduled && entry.spec.period_ns != 0) {
-                entry.scheduled = true;
-                entry.due       = clock.after(now, entry.spec.period_ns);
-            }
-            if (!tasks.draining && !entry.running && entry.scheduled && past(entry.due, now)) {
-                entry.queued = true;
-            }
-            if (!tasks.draining && !entry.running && entry.queued) {
-                start_run(tasks, i, entry, now);
-            }
-            if (entry.running) {
-                if (tasks.draining && past(tasks.deadline, now)) {
-                    finish_run(entry, OUTCOME_ABANDONED, now);
-                }
-                or {
-                    cancel.expire(?entry.scope, now);
-                    val step:  StepFun = entry.spec.step;
-                    val state: ptr     = entry.spec.state;
-                    val run:   *Run    = ?entry.run;
-                    unlock(tasks);
-                    val answer: service.Step = step(state, run);
-                    lock(tasks);
-                    settle_step(entry, answer, now);
-                    steps = steps + 1;
-                }
-            }
+    for (i < tasks.entries.len) {
+        val entry: *Entry = tasks.entries.data[i];
+        if (!entry.scheduled && entry.spec.period_ns != 0) {
+            entry.scheduled = true;
+            entry.due       = clock.after(now, entry.spec.period_ns);
+        }
+        if (!tasks.draining && !entry.running && entry.scheduled && past(entry.due, now)) {
+            entry.queued = true;
+        }
+        if (!tasks.draining && !entry.running && entry.queued) {
+            start_run(tasks, i, entry, now);
+        }
+        if (entry.running && tasks.draining && past(tasks.deadline, now)) {
+            finish_run(entry, OUTCOME_ABANDONED, now);
+        }
+        or (entry.running) {
+            cancel.expire(?entry.scope, now);
+            val step:  StepFun = entry.spec.step;
+            val state: ptr     = entry.spec.state;
+            val run:   *Run    = ?entry.run;
+            unlock(tasks);
+            val answer: service.Step = step(state, run);
+            lock(tasks);
+            settle_step(tasks, entry, answer, now);
+            steps = steps + 1;
         }
         i = i + 1;
     }
@@ -1061,24 +1085,22 @@ pub fun next_due(tasks: *Tasks, now: time.Instant) opt[time.Instant] {
     var at:    time.Instant = now;
     if (!tasks.stopped) {
         var i: usize = 0;
-        for (i < MAX_TASKS) {
-            val entry:     *Entry            = ?tasks.entries[i];
+        for (i < tasks.entries.len) {
+            val entry:     *Entry            = tasks.entries.data[i];
             var candidate: opt[time.Instant] = opt[time.Instant].none{};
-            if (entry.used) {
-                if (entry.running) {
-                    var step: time.Instant = clock.after(now, STEP_INTERVAL_NS);
-                    if (tasks.draining && time.instant_before(tasks.deadline, step)) {
-                        step = tasks.deadline;
-                    }
-                    candidate = opt[time.Instant].some{step};
+            if (entry.running) {
+                var step: time.Instant = clock.after(now, STEP_INTERVAL_NS);
+                if (tasks.draining && time.instant_before(tasks.deadline, step)) {
+                    step = tasks.deadline;
                 }
-                or (!tasks.draining && (entry.queued
-                    || (!entry.scheduled && entry.spec.period_ns != 0))) {
-                    candidate = opt[time.Instant].some{now};
-                }
-                or (!tasks.draining && entry.scheduled) {
-                    candidate = opt[time.Instant].some{entry.due};
-                }
+                candidate = opt[time.Instant].some{step};
+            }
+            or (!tasks.draining && (entry.queued
+                || (!entry.scheduled && entry.spec.period_ns != 0))) {
+                candidate = opt[time.Instant].some{now};
+            }
+            or (!tasks.draining && entry.scheduled) {
+                candidate = opt[time.Instant].some{entry.due};
             }
             if (sel candidate.some) {
                 if (!found || time.instant_before(candidate.some, at)) { at = candidate.some; }
@@ -1130,8 +1152,8 @@ fun thread_main(arg: *u8) {
     lock(tasks);
     tasks.wakeable = false;
     var i: usize = 0;
-    for (i < MAX_TASKS) {
-        finish_exchanges(?tasks.entries[i]);
+    for (i < tasks.entries.len) {
+        finish_exchanges(tasks.entries.data[i]);
         i = i + 1;
     }
     unlock(tasks);
@@ -1190,15 +1212,18 @@ pub fun close(tasks: *Tasks, deadline_ns: u64) bool {
     lock(tasks);
     tasks.stopped = true;
     var i: usize = 0;
-    for (i < MAX_TASKS) {
-        close_scope(?tasks.entries[i]);
-        if (tasks.entries[i].scope_live) { ok = false; }
+    for (i < tasks.entries.len) {
+        close_scope(tasks.entries.data[i]);
+        if (tasks.entries.data[i].scope_live) { ok = false; }
         i = i + 1;
     }
     unlock(tasks);
     if (!operation_ok(cancel.dnit(?tasks.root))) { ok = false; }
     tasks.valid = false;
-    ret ok;
+    # what did not close may still point here
+    if (!ok) { ret false; }
+    val freed: err[allocator.Error] = arena.dnit(?tasks.region);
+    ret sel freed.ok;
 }
 
 #[testing]
@@ -1319,5 +1344,163 @@ test publish__refused_when_every_slot_held {
     if (drain(?tasks, at(4)).status != DRAIN_DONE || stop(?tasks) != STATUS_BUSY) { ret 9; }
     if (release(?tasks, ?first) != STATUS_OK || release(?tasks, ?first) != STATUS_INVALID
         || stop(?tasks) != STATUS_OK || !close(?tasks, 0)) { ret 10; }
+    ret 0;
+}
+
+#[testing]
+rec Bounds {
+    exchanges: *client.Exchange;
+    kept:      usize;
+    detail:    [600]u8;
+}
+
+#[testing]
+fun failing_step(context: ptr, run: *Run) service.Step {
+    val bounds: *Bounds = context::*Bounds;
+    var i:      usize   = 0;
+    for (i < 10) {
+        lock(run.tasks);
+        val tracked: bool = track_locked(run.tasks, run, ?bounds.exchanges[i])
+            && track_locked(run.tasks, run, ?bounds.exchanges[i]);
+        unlock(run.tasks);
+        if (tracked) { bounds.kept = bounds.kept + 1; }
+        i = i + 1;
+    }
+    ret service.Step{status: service.STEP_FAILED, detail: view.view(?bounds.detail[0], 600)};
+}
+
+# as many tasks as are registered, a run with as many exchanges as it begins, and a
+# failure's detail kept whole
+test register__any_number {
+    var tasks: Tasks;
+    if (!make(?tasks, default_options())) { ret 1; }
+    var bounds: Bounds;
+    bounds.exchanges = testing.heap[client.Exchange](10);
+    var i: usize = 0;
+    for (i < 600) {
+        bounds.detail[i] = 'a' + (i % 26)::u8;
+        i                = i + 1;
+    }
+    val long:    view.View = view.view(?bounds.detail[0], 300);
+    var spec:    Spec      = Spec{name: long, state: (?bounds)::ptr, step: failing_step};
+    var handles: [300]Handle;
+    i = 0;
+    for (i < 300) {
+        if (register(?tasks, ?spec, ?handles[i]) != STATUS_OK) { ret 2; }
+        i = i + 1;
+    }
+    if (trigger(?tasks, handles[299]) != STATUS_OK || poll(?tasks, at(1)) != 1
+        || bounds.kept != 10 || tasks.entries.data[299].exchanges.len != 0) { ret 3; }
+    var outcome: Report;
+    var text:    [600]u8;
+    if (report(?tasks, handles[299], ?outcome) != STATUS_OK || outcome.failed != 1
+        || outcome.error_len != 600 || report_error(?tasks, handles[299], ?text[0], 600) != 600
+        || text[599] != bounds.detail[599] || report_error(?tasks, handles[0], ?text[0], 600) != 0
+        || report_error(?tasks, handles[299], ?text[0], 10) != 600) { ret 4; }
+    var name: str = nil;
+    if (report_at(?tasks, 299, ?outcome, ?name) != STATUS_OK || str_len(name) != 300
+        || report_at(?tasks, 300, ?outcome, ?name) != STATUS_INVALID) { ret 5; }
+    if (drain(?tasks, at(2)).status != DRAIN_DONE || stop(?tasks) != STATUS_OK
+        || !close(?tasks, 0)) { ret 6; }
+    ret 0;
+}
+
+# a task has as many snapshot slots as it brings
+test publish__any_number_of_slots {
+    var tasks: Tasks;
+    if (!make(?tasks, default_options())) { ret 1; }
+    var probe:  Probe;
+    var slots:  [40][5]u8;
+    var spec:   Spec = probe_spec(?probe, ?slots[0][0]);
+    var handle: Handle;
+    spec.slot_count = 40;
+    if (register(?tasks, ?spec, ?handle) != STATUS_OK) { ret 2; }
+    var leases: [40]Lease;
+    var i:      usize = 0;
+    for (i < 40) {
+        if (trigger(?tasks, handle) != STATUS_OK || poll(?tasks, at(1)) != 1
+            || probe.published != STATUS_OK || read(?tasks, handle, ?leases[i]) != STATUS_OK) { ret 3; }
+        i = i + 1;
+    }
+    if (trigger(?tasks, handle) != STATUS_OK || poll(?tasks, at(1)) != 1
+        || probe.published != STATUS_FULL || lease_view(?leases[7]).data[4] != '8') { ret 4; }
+    i = 0;
+    for (i < 40) {
+        if (release(?tasks, ?leases[i]) != STATUS_OK) { ret 5; }
+        i = i + 1;
+    }
+    if (drain(?tasks, at(2)).status != DRAIN_DONE || stop(?tasks) != STATUS_OK
+        || !close(?tasks, 0)) { ret 6; }
+    ret 0;
+}
+
+#[testing]
+val LONG_SECRET: usize = 10000;
+
+#[testing]
+fun test_resolve(context: ptr, name: view.View, output: *^u8, capacity: usize) i64 {
+    var length: usize = LONG_SECRET;
+    if (view.view_eq_str(name, "growing")) { length = capacity; }
+    if (view.view_eq_str(name, "missing")) { ret -1; }
+    if (length >= capacity)                { ret length::i64; }
+    var i: usize = 0;
+    for (i < length) {
+        output[i] = 's';
+        i         = i + 1;
+    }
+    ret length::i64;
+}
+
+#[testing]
+fun test_use(context: ptr, value: contracts.SecretBytes) bool {
+    val seen: *usize = context::*usize;
+    @seen = value.len;
+    ret value.data[value.len - 1]:>u8 == 's';
+}
+
+#[testing]
+rec Borrowed {
+    long:    Borrow;
+    growing: Borrow;
+    missing: Borrow;
+    length:  usize;
+}
+
+#[testing]
+fun borrowing_step(context: ptr, run: *Run) service.Step {
+    val held: *Borrowed = context::*Borrowed;
+    held.long    = borrow(run, view.view("long", 4), test_use, (?held.length)::ptr);
+    held.growing = borrow(run, view.view("growing", 7), test_use, (?held.length)::ptr);
+    held.missing = borrow(run, view.view("missing", 7), test_use, (?held.length)::ptr);
+    ret service.Step{status: service.STEP_DONE, detail: view.view(nil, 0)};
+}
+
+# a secret of any length, through one of any number of resolvers
+test borrow__any_length {
+    var several: [40]Resolver;
+    var named:   [40]Secrets;
+    var i:       usize = 0;
+    for (i < 40) {
+        several[i] = Resolver{ctx: nil, resolve: test_resolve};
+        if (!register_secrets(?several[i], ?named[i])
+            || register_secrets(?several[i], ?named[i])) { ret 1; }
+        i = i + 1;
+    }
+    var tasks:  Tasks;
+    var held:   Borrowed;
+    var spec:   Spec = Spec{name: view.view("borrows", 7), state: (?held)::ptr, step: borrowing_step};
+    var handle: Handle;
+    if (!make(?tasks, Options{trust: nil, secrets: named[3]})
+        || register(?tasks, ?spec, ?handle) != STATUS_OK || trigger(?tasks, handle) != STATUS_OK
+        || poll(?tasks, at(1)) != 1) { ret 2; }
+    if (held.long != BORROW_OK || held.length != LONG_SECRET || held.growing != BORROW_INVALID
+        || held.missing != BORROW_MISSING) { ret 3; }
+    i = 0;
+    for (i < 40) {
+        if (!unregister_secrets(named[i]) || unregister_secrets(named[i])) { ret 4; }
+        i = i + 1;
+    }
+    if (drain(?tasks, at(2)).status != DRAIN_DONE || stop(?tasks) != STATUS_OK
+        || !close(?tasks, 0)) { ret 5; }
     ret 0;
 }

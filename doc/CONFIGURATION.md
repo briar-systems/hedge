@@ -8,7 +8,7 @@ The primary document is TOML. A deployment may provide explicit environment subs
 
 Configuration accepts no arbitrary code. Application modules are build-time dependencies selected by the site artifact.
 
-Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Includes may be 16 deep, and each document may have 16 MiB. Missing sources and include cycles are configuration errors.
+Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Missing sources and include cycles are configuration errors.
 
 General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. A missing value fails validation. `${ENV:NAME:-default}` takes the text after the first `:-` when `NAME` is unset or empty, so `address = "${ENV:LISTEN:-127.0.0.1:8000}"` serves where the platform sets `LISTEN` and on a plain local run alike. The default is literal text, and it may itself hold `:`. Secret values use the typed secret provider model below and are never interpolated into the general graph.
 
@@ -239,7 +239,7 @@ listener trusts no peer, so HTTP/3 requests always have their forwarding fields
 dropped. A listener that only fronts an HTTP proxy can name it in
 `trusted_peers` with `proxy_protocol` left `off`.
 
-Each listener configures a native `backlog` and a pre-submitted `accept_depth`. Defaults are 256 and 8. Backlog is limited to the native signed 32-bit range. Accept depth is limited to 64 per listener. Process-wide connection and per-peer limits come from `server.limits` and are reloadable.
+Each listener configures a native `backlog` and a pre-submitted `accept_depth`. Defaults are 256 and 8. Backlog is limited to the native signed 32-bit range. Each worker keeps `accept_depth` accepts pending on a listener it accepts from, and each takes about 200 bytes. Process-wide connection and per-peer limits come from `server.limits` and are reloadable.
 
 A QUIC listener sizes its UDP socket's buffers with `receive_buffer_bytes` and `send_buffer_bytes`. When they are absent it asks for 4 MiB to receive and 1 MiB to send, because the kernel default (212 KiB on Linux, about 166 full-size datagrams) overflows under a burst of handshakes, and every dropped Initial costs a client a retransmission timeout. The kernel decides what it grants: Linux doubles the request and caps it at `net.core.rmem_max` and `net.core.wmem_max`. So hedge reads the size back and logs both at startup, as `hedge: socket buffers <listener> receive <granted> (asked <requested>) send <granted> (asked <requested>)`. If the granted size is well below the request, raise those sysctls. Either key on a TCP or local listener is a configuration error, as are zero and sizes past the native signed 32-bit range. Changing either needs a restart, like `backlog`, because the size is applied when the socket is bound.
 
@@ -266,7 +266,7 @@ token_previous <generation> <64 hex>
 
 - A codepoint is 0 to 6 (QUIC-LB's config rotation bits, with 7 reserved as unroutable). Each has a CID key, a stateless reset key, and the length of the host ID its connection IDs carry, 0 to 2 octets. `current` names the codepoint new connection IDs are minted under.
 - `token` is the Retry and NEW_TOKEN key, and `token_previous` is the one before it, which still opens tokens. Each carries its generation, because the generation is sealed into every token. Generations are positive, and `token`'s is greater than `token_previous`'s. `token_previous` may be left out.
-- `quic_host_id` must fit the host ID length of every codepoint in the file, so it is 0 when every length is 0. The QUIC-LB server ID is the host ID followed by the worker.
+- `quic_host_id` must fit the host ID length of every codepoint in the file, so it is 0 when every length is 0. The QUIC-LB server ID is the host ID followed by the worker, which takes one octet, and two in a process of more than 256 workers.
 - To rotate, add a codepoint and make it `current`, then drop the old one on a later reload. A codepoint that leaves the file keeps decoding until no connection holds it and its Retries have expired, as a rotation without a file does. To rotate the token key, move `token` to `token_previous` and add a new `token` with a higher generation.
 - The file is refused if it is malformed, defines a codepoint twice, names a `current` it does not define, orders its token generations wrongly, or can be read by group or other. A reload also refuses a file that changes the keys of a codepoint still keyed, or the key of a token generation still held, because that would orphan every connection ID or token minted under it. To re-key, move to a retired codepoint or a new generation.
 - At start a refused file is a configuration error. On reload the listener keeps its keys, and hedge logs `hedge: reload kept the QUIC keys of listener <name>, <reason>`.
@@ -380,12 +380,11 @@ those opened, and `hedge_tunnels_abandoned_total` those hedge cut while their
 owner still ran them: at `tunnel_ms`, at a drain deadline, or when the
 connection failed.
 
-`server.limits.max_pipeline_depth` bounds HTTP/1 requests admitted into one
-connection before earlier responses release their slots. The default and fixed
-storage maximum are both 2. A value above 2 is rejected during validation rather
-than accepted and silently clamped. When both slots are occupied, the HTTP/1
-engine reports saturation and leaves later bytes in its bounded read buffer
-until a slot is released.
+`server.limits.max_pipeline_depth` is how many HTTP/1.1 requests hedge reads from one
+connection before it has answered the first, 2 by default. A client may send any number
+at once: hedge answers one at a time, and what it has not read waits. So a higher value
+gains little. Each request read takes its memory, and past 2 a connection also holds
+about 1 KiB for each it may read.
 
 `server.limits.max_body_bytes` is the longest request body a service may read, 16 MiB
 by default. A service may have its own, higher or lower, and 0 is none:
@@ -414,7 +413,7 @@ many there may be, 128 by default. They hold for HTTP/1.1, HTTP/2 and HTTP/3 ali
 and one field may take all of the bytes. Over HTTP/2 and HTTP/3 the request line
 counts as well, and each field counts as 32 bytes more than it is, which is how both
 protocols measure a head. A request past a limit is answered with 431, or with 414
-when its target is longer than 8192 bytes. HTTP/1.1 then closes the connection, and
+when its target is longer than `server.limits.max_target_bytes`, 8192 by default. HTTP/1.1 then closes the connection, and
 HTTP/2 and HTTP/3 keep it. A head more than about twice as long as the limit ends an
 HTTP/2 connection, and resets its stream over HTTP/3.
 
@@ -425,9 +424,7 @@ comes from anyone, and a response from an upstream you chose. The fields hedge a
 itself, such as `date`, are not held against them. A request whose upstream answers with
 a head past either limit gets 502 and the connection stays open. The failure counts
 against the upstream, and the log says which limit it was: an error with
-`code = "response_head_refused"`, the route and the `limit`. A response the
-cache has no room for, which is one of more than 32 fields or 4096 bytes of them, is
-passed on whole and not stored.
+`code = "response_head_refused"`, the route and the `limit`.
 
 Most heads are short, so an HTTP/2 or HTTP/3 stream starts with room for a request's of
 4 KiB, and a request over any version with room for a response's of 4 KiB or more. A
@@ -455,7 +452,7 @@ What bounds a request is how many bytes of chunk it may hold:
 - `service.<name>.memory_bytes` overrides both, for a service whose needs depend
   on how it is configured.
 
-Every bound must be between 16384 (16 KiB) and 268435456 (256 MiB). A request
+Every bound must be at least 16384 (16 KiB), the smallest chunk. A request
 budget's `memory_bytes` is charged this bound, not what the request goes on to use,
 because the charge is taken before the handler runs.
 
@@ -491,11 +488,12 @@ room the others leave.
   protocol that needs most for one. The cap bounds what a client that takes all it
   is offered keeps from the others.
 - `server.limits.max_concurrent_streams` is how many HTTP/2 or HTTP/3 requests a
-  client may have at once on one connection, 100 by default and at most 1024. It
-  is a limit and not a reservation: a connection borrows a stream's memory when
-  the stream opens and returns it when it ends. hedge never offers more streams
-  than the connection's memory funds, about 44 KiB for each over HTTP/2 and
-  77 KiB over HTTP/3, the transport's part included.
+  client may have at once on one connection, 100 by default. It is a limit and not a
+  reservation: a connection borrows a stream's memory when the stream opens and
+  returns it when it ends. hedge never offers more streams than the connection's
+  memory funds, about 44 KiB for each over HTTP/2 and 77 KiB over HTTP/3, the
+  transport's part included, so set `connection_memory_bytes` with a much higher
+  value. The HTTP/2 library keeps at most 131072, and the QUIC library 1018.
 
 A connection that may hold 2 MiB funds about 33 requests over HTTP/2 and 11 over
 HTTP/3.
@@ -516,12 +514,13 @@ A connection's budget is split into lanes:
   offered leave room for one of them to have the longest head allowed.
 - the receive lane holds what has arrived and is not yet read, up to a 16th of the
   connection's memory: stream data on a QUIC connection, and request bodies over
-  HTTP/2. It covers between 64 KiB and 1 MiB of data. A TCP connection too small
+  HTTP/2. It covers at least 64 KiB of data, and 1 MiB by default. A TCP connection too small
   for that has less, or none, and then one slow upload over HTTP/2 holds up the
   connection's other requests.
 - a QUIC connection also has a send lane, for what is sent and not yet
-  acknowledged, up to an eighth of the connection's memory and between the same
-  bounds. Both of its lanes have room to keep track of every stream offered.
+  acknowledged, up to an eighth of the connection's memory and at least 64 KiB.
+  The transfers of a connection have no more than that on their way at once, 2 MiB by
+  default. The QUIC library allows about 8 MiB, and 512 KiB for each request. Both of its lanes have room to keep track of every stream offered.
 
 A service that compresses its responses needs about 320 KiB for each one it is compressing
 at the moment, which is more than a request's own memory. That comes from the same
@@ -777,8 +776,12 @@ that way.
   reaches the upstream, and so does `Trailer`.
 - HTTP/1.1 has a place for trailers only behind a chunked body, and HTTP/1.0 has
   none. Where there is no place the message goes on without them.
-- A message may have 16 trailers of 8 KiB together. An answer with more breaks off
-  and is logged with `response_trailer_limit`.
+- Trailers have the limits of the head they follow: `max_header_bytes` and
+  `max_header_count` of `server.limits` behind a request, `max_response_header_bytes`
+  and `max_response_header_count` behind an answer. Over HTTP/1.1 the head and the
+  trailers of one message share those bytes. Over HTTP/2 and HTTP/3 a message has 32
+  trailers of 4 KiB together at most. An answer with more breaks off and is logged with
+  `response_trailer_limit`.
 - An answer served from the cache has none.
 
 ### Upstream connections
@@ -973,7 +976,7 @@ challenge = "tls-alpn-01"
 names = ["shop.example"]
 ```
 
-An id is 1 to 48 of `a-z`, `0-9`, `-` and `_`. A
+An id is 1 to 255 of `a-z`, `0-9`, `-` and `_`. A
 configuration that names the same domain in two certificates is refused at load.
 
 All of them are one ACME account, whose key is `account.key` at the storage
@@ -1109,17 +1112,17 @@ A record is one line, as logfmt or, with `log_format = "json"`, as a JSON object
 
 Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy, so a record that finds the queue full is lost. At 165,000 requests a second, all the test machine could answer, the default of 512 slots lost up to 0.2% of the records, 256 lost 1% to 2% and 1024 lost none. A slot is 8 KiB, and takes memory from the first time a record uses it: about 2 MiB more for every 256 slots. `log_record_bytes` is at most 8192, and at least 15 for logfmt or 19 for JSON. A longer record keeps the leading fields that fit and ends with `truncated` set to true.
 
-Metric storage is caller-owned and fixed at `metric_series`, which must cover at least the 53 built-in series. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, at most 64 each (see [Telemetry](HOSTING.md#telemetry)). A metric has at most eight sorted labels. Label names and values, histogram buckets and counters are bounded. Registration fails when the series budget is exhausted and exposes the rejection count.
+`metric_series` is how many series the process holds, which must cover at least the 53 built-in series. A series takes memory when it is registered, about 200 bytes, its name and its labels. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, and one past it is refused (see [Telemetry](HOSTING.md#telemetry)). A series has as many labels, of any length, and as many histogram buckets as its application gives it.
 
 Each background task (see [Background tasks](HOSTING.md#background-tasks)) is reported under a `task` label naming it, read from its report as `/metrics` streams, so these series take nothing from `metric_series`: `hedge_task_runs_total{outcome,task}` (`completed`, `failed`, `abandoned`, the last counting runs cut at the drain deadline), `hedge_task_coalesced_total` (triggers that joined a run already queued), `hedge_task_running` and `hedge_task_queued` (1 or 0), `hedge_task_last_duration_ns` and `hedge_task_max_duration_ns`, `hedge_task_last_success_age_ns` (how long ago the last completed run ended, absent until one has), and `hedge_task_snapshots_published_total` (the sequence of the task's current snapshot).
 
 Trace propagation accepts strict W3C `traceparent` version 00 and bounded `tracestate`. An invalid or oversized `tracestate` is discarded without breaking a valid `traceparent`, as required by the W3C processing model. Trace IDs and span IDs use operating-system entropy. `trace_state_bytes` cannot exceed 512. Export is an application integration and is not configured by Hedge.
 
-The administration listener cannot be referenced by a public virtual host. Authentication runs after listener identity is checked and before endpoint dispatch. The `env` and `file` secret providers resolve in the binary. Embedded deployments may supply `os` and `application` providers through the typed resolver contract. Resolved administration credentials are limited to 512 bytes, reject line breaks, remain in one production owner, and are cleared at shutdown.
+The administration listener cannot be referenced by a public virtual host. Authentication runs after listener identity is checked and before endpoint dispatch. The `env` and `file` secret providers resolve in the binary. Embedded deployments may supply `os` and `application` providers through the typed resolver contract. A resolved administration credential may be of any length that a request head has room for and holds no line breaks. It is kept in secret memory and cleared at shutdown.
 
 The administration service exposes `GET /live`, `/ready`, `/metrics`, and `/state`. Liveness reports fatal process health. Readiness additionally requires accepting state, no active drain, and every required health check. `/state` reports liveness, readiness and every registered health check by name, required or not.
 
-`/metrics` is streamed as it is sent, a line at a time, chunked to an HTTP/1.1 client, so it renders every series whatever their number, in a fixed amount of memory per request. `admin.max_response_bytes` bounds the other administration responses.
+`/metrics` is streamed as it is sent, a line at a time, chunked to an HTTP/1.1 client, so it renders every series whatever their number, in a fixed amount of memory per request. `admin.max_response_bytes` bounds the other administration responses, 8192 by default and at most `server.limits.call_memory_bytes`, which they are made in.
 
 ## Static files
 
@@ -1205,13 +1208,13 @@ Caching is off by default and is opted into twice: once for the process with `ca
 
 `memory_bytes` and `disk_bytes` are exact bounds, not targets. Admission reserves an entry's whole declared length before a byte is written and evicts least-recently-used entries until it fits, so the budget holds at every instant rather than on average. An entry longer than `max_entry_bytes` is refused outright. `entries` bounds the entry count independently of the byte budgets. All three belong to the one cache every worker shares, so none of them changes with the number of workers. An entry that is being sent is not evicted, since that would free nothing until it has been sent.
 
-Memory is handed out in pieces of 1 KiB, so a body in memory counts as its length rounded up to the next KiB. `memory_bytes` covers bodies. Beside it each entry in use takes up to about 9 KiB for its key, its fields and the values it was selected by.
+Memory for bodies is handed out in pieces of 1 KiB, so a body in memory counts as its length rounded up to the next KiB. `memory_bytes` also covers what an entry keeps beside its body, whether that is in memory or on disk: its key, its fields and the values it was selected by, each as long as it is. That is a few hundred bytes for most responses. A cache that is mostly on disk needs `memory_bytes` for it, or it holds fewer entries than `disk_bytes` has room for.
 
 Size `entries` against the authorities clients actually use, not against the number of routes. A cache key includes the scheme and the authority the request carried, so one representation is stored once per name it is reached by. A host declaring three names holds three entries for the same file if clients use all three, and a `*.example.com` host holds one entry per distinct subdomain requested rather than one for the wildcard. `Vary` multiplies again on top of that, once per distinct combination of selecting values. None of this is visible from the route count, and running out of entries evicts rather than fails, so an undersized `entries` shows up as a hit rate that quietly falls instead of an error.
 
 A representation larger than a quarter of the memory budget goes to disk when `disk_bytes` and `disk_root` are set. Cache file names come from an internal counter and never from request data. A graceful shutdown removes every file the store wrote; starting up removes any file a killed process left behind, so the disk bound holds across a crash. Only names the store's own counter could have produced are removed.
 
-Every worker serves from the one cache. With a disk root the process starts one store thread that runs every disk read, write and removal for all of them, so no serving worker waits on the disk. A worker hands a request to it and serves other connections until the answer comes back. The store thread's queue is bounded at 64 bodies read or written at once. When it is full, a request that would be a disk hit goes to the origin as a miss, and a response that would be written to disk is served without being stored. A disk hit reads its first 16 KiB before the response starts, so a slow or full disk never cuts a response short. Shutdown waits for the queue to drain, giving up once `timeouts.stop_ms` passes with no request completing, and then names every request still outstanding.
+Every worker serves from the one cache. With a disk root the process starts one store thread that runs every disk read, write and removal for all of them, so no serving worker waits on the disk. A worker hands a request to it and serves other connections until the answer comes back. A body being read or written takes up to 32 KiB of its worker's connection memory for as long as that lasts, and there may be as many as that allows. When it is short, a request that would be a disk hit goes to the origin as a miss, and a response is served without being stored. A disk hit reads its first piece before the response starts, so a slow or full disk never cuts a response short. Shutdown waits for the queue to drain, giving up once `timeouts.stop_ms` passes with no request completing, and then names every request still outstanding.
 
 `heuristic_percent` is the fraction of a representation's age at its `Last-Modified` that a response with no explicit freshness may be assumed fresh for, capped at one day. It defaults to zero, which means a response that states no freshness of its own is not stored.
 
@@ -1219,7 +1222,7 @@ A cache key has at most one fill in flight, whichever `Vary` representation it i
 
 Hedge is a shared cache. `private`, `no-store`, `Vary: *`, an authorized request without an explicit invitation, and a `206 Partial Content` are all refused. A response carrying `Set-Cookie` is refused unless the origin named that field in a qualified `private="set-cookie"` or `no-cache="set-cookie"`, in which case the field is dropped and the rest of the representation is stored. Fields a qualified directive names are never stored, and hop-by-hop fields never cross into an entry.
 
-A stored entry answers a request only when every field named by the response's `Vary` holds the same value it held for the request that produced the entry. A conditional request and a single byte range are both answered out of the store without reaching the service.
+A stored entry answers a request only when every field named by the response's `Vary` holds the same value it held for the request that produced the entry. A field sent in several lines counts as all of them. A conditional request and a single byte range are both answered out of the store without reaching the service.
 
 ## Validation
 
@@ -1270,7 +1273,7 @@ key = "/run/secrets/db"
 database = "db-password"
 ```
 
-`[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, from 1 to 64 printable characters without spaces, and each value names a `[secret]` declaration. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
+`[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, printable characters without spaces, and each value names a `[secret]` declaration. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
 
 Every generation resolves the secrets it grants before it is published, into secret-welded memory, and a secret that cannot be resolved refuses the generation.
 
@@ -1300,7 +1303,7 @@ pool = 8
 password = "${SECRET:database}"
 ```
 
-hedge does not interpret the table. It checks that every key can be addressed, as one of up to 128 bytes of dotted segments that are each printable and hold no space or dot, and flattens it: an array's elements sit under their indices (`peers.0`), a table's members under its key (`database.pool`), and a value may be a string, an integer, a float, a boolean, an array or a table. `${ENV:...}` is not expanded inside it. A string that is exactly `${SECRET:name}` refers to the grant `name` in the same application's `secrets` table, and one that names no grant of that application refuses the configuration. A reload hands the application its new settings with its new generation.
+hedge does not interpret the table. It checks that every key can be addressed, as dotted segments that are each printable and hold no space or dot, and flattens it: an array's elements sit under their indices (`peers.0`), a table's members under its key (`database.pool`), and a value may be a string, an integer, a float, a boolean, an array or a table. `${ENV:...}` is not expanded inside it. A string that is exactly `${SECRET:name}` refers to the grant `name` in the same application's `secrets` table, and one that names no grant of that application refuses the configuration. A reload hands the application its new settings with its new generation.
 ## Lightweight behavior
 
 Disabled sections create no worker, timer, cache, or background task. Default configuration does not enable proxying, caching, ACME, admin networking, templates, or application sessions.

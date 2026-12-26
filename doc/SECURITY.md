@@ -96,7 +96,7 @@ public memory, so the value is copied out of it and the public copy is cleared.
 The administration credential is resolved once, when the process starts. A
 reload that would change which secret it names, or that secret's provider or
 key, is not reload-compatible, so a credential rotated at its source takes
-effect at the next start. hedge holds it in a bounded table of
+effect at the next start. hedge holds it in a table of
 welded slots, and the admin handler refers to it by a public handle, a slot
 and generation that is not an address. The handler checks the public `Bearer `
 scheme, then compares the presented token against every byte of the credential

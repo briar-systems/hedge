@@ -477,11 +477,14 @@ check "the log names each upstream that failed and why" "6 6" \
         | grep 'upstream="127.0.0.1:' | grep -c 'retried=true') $(
         grep 'code="upstream_failed"' "$work/server.log" | grep 'reason="response_head_limit"' \
         | grep 'upstream="127.0.0.1:' | grep -c 'retried=false')"
-# a method longer than any may be
+# a method is the upstream's to judge, up to what a target may have
+long_method="$(printf 'A%.0s' $(seq 8193))"
 for version in http1.1 http2 http3-only; do
     opened=1
     if [ "$version" = http1.1 ]; then opened=2; fi
     check "$version answers a method past the limit with 400" "$opened 400 200" \
+        "$(pair $version -X "$long_method")"
+    check "$version passes a method of any name on" "1 200 200" \
         "$(pair $version -X AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDD)"
 done
 

@@ -6,8 +6,9 @@
 # and each ordered pair of workers has a bounded single-producer,
 # single-consumer ring of slot indices: the sender copies the datagram into a
 # free slot of its own slab and publishes the index, and the owner processes
-# the datagram in place and gives the slot back by clearing it. the bytes are
-# O(workers) and only the rings are O(workers squared).
+# the datagram in place and gives the slot back by clearing it. a slab and a ring
+# take memory when they are first used, so a pair of workers that never forwards
+# costs one pointer.
 #
 # nothing blocks. a full ring, a slab with no free slot or an owner that has
 # stopped drops the datagram, the sender counts it by reason, and the client's
@@ -33,6 +34,8 @@ use std.types.bool.true;
 use std.types.result.res;
 use std.types.size.usize;
 
+# the datagrams on their way from one worker, and to one from another. one that finds no
+# room is dropped and counted, as a network does
 pub val SLAB_SLOTS:   usize = 1024;
 pub val RING_ENTRIES: usize = 256;
 # how far a sender looks for a free slot before it counts the slab as full
@@ -82,7 +85,8 @@ rec Lane {
     # each touched only by the lane's own worker
     next_slot:   usize;
     next_source: usize;
-    slab:        *Datagram;
+    # allocated by the lane's own worker at its first forward
+    slab: *Datagram;
 }
 
 pub rec Board {
@@ -90,8 +94,9 @@ pub rec Board {
     heap:   *A.Allocator;
     wakers: *allowance.Wakers;
     lanes:  *Lane;
-    # ring source * count + target
-    rings: *Ring;
+    # the ring from `source` to `target` is at source * count + target, zero until the
+    # source first forwards there
+    rings: *i64;
 }
 
 # one datagram an owner took, until it is released
@@ -117,7 +122,7 @@ pub fun make_board(board: *Board, heap: *A.Allocator, wakers: *allowance.Wakers,
     if (heap == nil) { ret false; }
     val lanes: res[*Lane, A.Error] = A.allocate[Lane](heap, count);
     if (sel lanes.err) { ret false; }
-    val rings: res[*Ring, A.Error] = A.allocate[Ring](heap, count * count);
+    val rings: res[*i64, A.Error] = A.allocate[i64](heap, count * count);
     if (sel rings.err) {
         A.deallocate[Lane](heap, lanes.ok, count);
         ret false;
@@ -126,8 +131,7 @@ pub fun make_board(board: *Board, heap: *A.Allocator, wakers: *allowance.Wakers,
     board.rings = rings.ok;
     var i: usize = 0;
     for (i < count * count) {
-        atomic.store(?board.rings[i].head.value, 0);
-        atomic.store(?board.rings[i].tail.value, 0);
+        atomic.store(?board.rings[i], 0);
         i = i + 1;
     }
     i = 0;
@@ -139,21 +143,6 @@ pub fun make_board(board: *Board, heap: *A.Allocator, wakers: *allowance.Wakers,
         lane.next_source = 0;
         lane.slab        = nil;
         i                = i + 1;
-    }
-    i = 0;
-    for (i < count) {
-        val slab: res[*Datagram, A.Error] = A.allocate[Datagram](heap, SLAB_SLOTS);
-        if (sel slab.err) {
-            destroy_board(board);
-            ret false;
-        }
-        board.lanes[i].slab = slab.ok;
-        var j: usize = 0;
-        for (j < SLAB_SLOTS) {
-            atomic.store(?slab.ok[j].busy, 0);
-            j = j + 1;
-        }
-        i = i + 1;
     }
     ret true;
 }
@@ -169,7 +158,13 @@ pub fun destroy_board(board: *Board) {
         }
         i = i + 1;
     }
-    A.deallocate[Ring](board.heap, board.rings, board.count * board.count);
+    i = 0;
+    for (i < board.count * board.count) {
+        val pair: *Ring = atomic.load(?board.rings[i])::usize::*Ring;
+        if (pair != nil) { A.deallocate[Ring](board.heap, pair, 1); }
+        i = i + 1;
+    }
+    A.deallocate[i64](board.heap, board.rings, board.count * board.count);
     A.deallocate[Lane](board.heap, board.lanes, board.count);
     reset(board);
 }
@@ -199,8 +194,36 @@ pub fun close(board: *Board, worker: usize) {
     for (take(board, worker, ?taken)) { release(?taken); }
 }
 
+# nil until `source` first forwards to `target`
 fun ring(board: *Board, source: usize, target: usize) *Ring {
-    ret ?board.rings[source * board.count + target];
+    ret atomic.load(?board.rings[source * board.count + target])::usize::*Ring;
+}
+
+# the ring `source` publishes to `target` in, made at the first datagram. only
+# `source` calls it. nil without memory for it
+fun sending_ring(board: *Board, source: usize, target: usize) *Ring {
+    val there: *Ring = ring(board, source, target);
+    if (there != nil) { ret there; }
+    val made: res[*Ring, A.Error] = A.allocate[Ring](board.heap, 1);
+    if (sel made.err) { ret nil; }
+    atomic.store(?made.ok.head.value, 0);
+    atomic.store(?made.ok.tail.value, 0);
+    atomic.store(?board.rings[source * board.count + target], (made.ok)::usize::i64);
+    ret made.ok;
+}
+
+# whether `lane` has its slab, which its worker makes at the first forward
+fun stocked(board: *Board, lane: *Lane) bool {
+    if (lane.slab != nil) { ret true; }
+    val made: res[*Datagram, A.Error] = A.allocate[Datagram](board.heap, SLAB_SLOTS);
+    if (sel made.err) { ret false; }
+    var i: usize = 0;
+    for (i < SLAB_SLOTS) {
+        atomic.store(?made.ok[i].busy, 0);
+        i = i + 1;
+    }
+    lane.slab = made.ok;
+    ret true;
 }
 
 # owners release slots roughly in the order they were claimed, so the search
@@ -219,7 +242,8 @@ fun claim_slot(lane: *Lane) usize {
     ret SLAB_SLOTS;
 }
 
-# copy `received` into a slot of `source`'s slab and hand it to `target`
+# copy `received` into a slot of `source`'s slab and hand it to `target`. without
+# memory for the slab or the ring it is SLAB_FULL
 pub fun forward(board: *Board, source: usize, target: usize, listener: usize,
     received: *net_types.Packet, arrival_ns: u64) Outcome {
     if (!routes(board) || source >= board.count || target >= board.count
@@ -227,8 +251,9 @@ pub fun forward(board: *Board, source: usize, target: usize, listener: usize,
         || received.length > assembly.MAX_UDP_PAYLOAD) { ret STOPPED; }
     if (atomic.load(?board.lanes[target].open.value) == 0) { ret STOPPED; }
     val lane: *Lane = ?board.lanes[source];
-    val pair: *Ring = ring(board, source, target);
-    val tail: i64   = atomic.load(?pair.tail.value);
+    val pair: *Ring = sending_ring(board, source, target);
+    if (pair == nil || !stocked(board, lane)) { ret SLAB_FULL; }
+    val tail: i64 = atomic.load(?pair.tail.value);
     if (tail - atomic.load(?pair.head.value) >= RING_ENTRIES::i64) { ret RING_FULL; }
     val index: usize = claim_slot(lane);
     if (index == SLAB_SLOTS) { ret SLAB_FULL; }
@@ -279,7 +304,8 @@ pub fun take(board: *Board, worker: usize, output: *Taken) bool {
         step = step + 1;
         if (source == worker) { cnt; }
         val pair: *Ring = ring(board, source, worker);
-        val head: i64   = atomic.load(?pair.head.value);
+        if (pair == nil) { cnt; }
+        val head: i64 = atomic.load(?pair.head.value);
         if (atomic.load(?pair.tail.value) == head) { cnt; }
         val index: u32 = pair.entries[(head::usize) % RING_ENTRIES];
         atomic.store(?pair.head.value, head + 1);
@@ -404,6 +430,26 @@ test forward__slab_full_until_released {
     release(?taken);
     if (forward(?board, 0, 1, 0, ?sent_packet, 1) != FORWARDED) { ret 4; }
     destroy_board(?board);
+    ret 0;
+}
+
+# a board of a thousand workers takes memory only for the pair that forwards
+test make_board__a_thousand_workers {
+    var pages: A.Allocator;
+    page.make(?pages);
+    var board: Board;
+    if (!make_board(?board, ?pages, nil, 1000)) { ret 1; }
+    fin { destroy_board(?board); }
+    var bytes:       [1]u8            = [1]u8{7};
+    var sent_packet: net_types.Packet = test_packet(?bytes[0], 1, 1);
+    open(?board, 999);
+    if (ring(?board, 700, 999) != nil || board.lanes[700].slab != nil) { ret 2; }
+    if (forward(?board, 700, 999, 0, ?sent_packet, 1) != FORWARDED)    { ret 3; }
+    if (ring(?board, 700, 999) == nil || ring(?board, 999, 700) != nil
+        || board.lanes[700].slab == nil || board.lanes[999].slab != nil) { ret 4; }
+    var taken: Taken;
+    if (!take(?board, 999, ?taken) || taken.source != 700 || taken.datagram.data[0] != 7) { ret 5; }
+    release(?taken);
     ret 0;
 }
 
