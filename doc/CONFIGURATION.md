@@ -637,6 +637,8 @@ A host names itself with either `server_name` for a single name or `names` for s
 
 Precedence between names is by specificity and never by the order they are written: an exact name beats a wildcard suffix, a longer suffix beats a shorter one, and a pattern naming a port beats one that does not. Two hosts that claim the same name for the same path are refused at configuration time rather than one shadowing the other.
 
+Precedence between the paths of one host is by specificity too, so a `/**` route may come first or last. A route's `path` matches that path alone, or with a closing `/**` that path and everything below it: `/api/**` matches `/api`, `/api/` and `/api/users`, and not `/apix`. The longest match wins, and at the same place an exact segment beats a `/**`. Two routes of one host with the same path are refused.
+
 Services support `static`, `proxy`, `application`, `fixed`, `redirect`, and `native` kinds. Secret providers support `env`, `file`, `os`, and `application`. Availability is supplied as a target and build capability set, so unsupported providers and transports are rejected before construction.
 
 Two of those kinds answer without touching a filesystem or an upstream. `fixed` returns one body to every request, and `redirect` returns a location.

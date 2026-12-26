@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `/**` route may be written before the other routes of its host (#638).** The configuration was refused with "route is shadowed by an earlier route", though the most specific path wins whatever the order. Two routes of one host with the same path are still refused.
+
 ## [0.34.3] - 2026-12-25
 
 ### Fixed
