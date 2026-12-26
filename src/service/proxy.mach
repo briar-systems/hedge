@@ -30,9 +30,11 @@ use http.core.target;
 use engine_h1: http.h1.connection;
 use http.h1.parser;
 use std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.time;
-use io_wake:   std.io.wake;
+use io_wake: std.io.wake;
+use std.memory;
 use net_async: std.net.async;
 use std.net.ip;
 use std.sync.cancel;
@@ -50,8 +52,6 @@ use std.types.view;
 val LINK_SETTLE_STEPS: usize = 4;
 # steps one link takes in a turn before the others have theirs
 val LINK_TURN_STEPS: usize = 16;
-# the services a worker builds for one generation, any of which may be a proxy
-pub val MAX_ROUTES: usize = 32;
 # the fields hedge writes itself into a request it passes on: host, traceparent,
 # tracestate, forwarded, via, the one that frames the body, and the two that upgrade
 val ADDED_FIELDS: usize = 8;
@@ -144,21 +144,22 @@ rec ResponseBody {
 pub rec Route {
     name:         str;
     pool:         upstream.Pool;
-    items:        [upstream.MAX_UPSTREAMS]upstream.Upstream;
-    authorities:  [upstream.MAX_UPSTREAMS][64]u8;
     max_attempts: usize;
     # the connections to each of its upstreams
-    shelves: [upstream.MAX_UPSTREAMS]links.Shelf;
+    shelves: *links.Shelf;
     reuse:   link.Reuse;
     live:    bool;
 }
 
 # route state owned by one service generation
 # ---
+# memory:   where its routes and what they hold are kept, which goes with the generation
 # attempts: the requests on its routes that have yet to settle
 # relays:   the upgraded connections to its upstreams
 pub rec Registry {
-    routes:     [MAX_ROUTES]Route;
+    memory:     *arena.Arena;
+    routes:     *Route;
+    capacity:   usize;
     len:        usize;
     attempts:   usize;
     relays:     usize;
@@ -249,8 +250,16 @@ pub fun quiesce(runtime: *Runtime, now: time.Instant) QuiesceStatus {
     ret QUIESCED;
 }
 
-pub fun make_registry(registry: *Registry, generation: u64) bool {
-    if (registry == nil || generation == 0) { ret false; }
+# an empty registry
+# ---
+# region:   takes the routes and what they hold, and outlives the registry
+# capacity: the proxy services of the configuration
+pub fun make_registry(registry: *Registry, region: *arena.Arena, capacity: usize,
+    generation: u64) bool {
+    if (registry == nil || region == nil || generation == 0
+        || !storage.region_table[Route](region, capacity, ?registry.routes)) { ret false; }
+    registry.memory     = region;
+    registry.capacity   = capacity;
     registry.len        = 0;
     registry.attempts   = 0;
     registry.relays     = 0;
@@ -908,7 +917,7 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         attempt.attempts          = 0;
         attempt.held              = nil;
         attempt.selection         = upstream.Selection{
-            admission: upstream.NO_UPSTREAM, index: upstream.MAX_UPSTREAMS,
+            admission: upstream.NO_UPSTREAM, index: upstream.NO_INDEX,
         };
         attempt.replay        = forward.classify_replay(call.request(active), false);
         attempt.framing       = framing;
@@ -1199,24 +1208,34 @@ pub rec Binding {
     route:    *Route;
 }
 
+# the bindings of a registry's routes, one each
 pub rec Bindings {
     items:    *Binding;
-    capacity: usize;
-    len:      usize;
     runtime:  *Runtime;
     registry: *Registry;
 }
 
-pub fun make_bindings(bindings: *Bindings, items: *Binding, capacity: usize,
-    runtime: *Runtime, registry: *Registry) bool {
-    if (bindings == nil || (capacity != 0 && items == nil) || runtime == nil
-        || registry == nil || registry.generation == 0) { ret false; }
-    bindings.items    = items;
-    bindings.capacity = capacity;
-    bindings.len      = 0;
+pub fun make_bindings(bindings: *Bindings, runtime: *Runtime, registry: *Registry) bool {
+    if (bindings == nil || runtime == nil || registry == nil || registry.generation == 0
+        || !storage.region_table[Binding](registry.memory, registry.capacity,
+        ?bindings.items)) { ret false; }
     bindings.runtime  = runtime;
     bindings.registry = registry;
     ret true;
+}
+
+# the next of the upstreams `target` names, without the spaces around it
+# ---
+# start: where to look, moved past what was found. it stops past the target's end
+# ret:   empty for a member that names nothing
+fun next_upstream(target: *schema.Text, start: *usize) view.View {
+    var from: usize = @start;
+    var to:   usize = from;
+    for (to < target.len && target.data[to] != ',') { to = to + 1; }
+    @start = to + 1;
+    for (from < to && target.data[from] == ' ') { from = from + 1; }
+    for (to > from && target.data[to - 1] == ' ') { to = to - 1; }
+    ret view.view(?target.data[from], to - from);
 }
 
 # `upstream = "127.0.0.1:8081, 127.0.0.1:8082"` names one or more upstreams
@@ -1224,47 +1243,43 @@ pub fun make_bindings(bindings: *Bindings, items: *Binding, capacity: usize,
 # every member must parse into a literal endpoint. a name that needs resolution is
 # refused here rather than resolved later, so a configuration that this build
 # cannot reach fails before any listener is ready.
-fun add_configured_upstreams(route: *Route, configured: str) bool {
-    if (configured == nil) { ret false; }
-    val length: usize = str_len(configured);
-    var start:  usize = 0;
-    var i:      usize = 0;
-    for (i <= length) {
-        if (i == length || configured[i] == ',') {
-            var from: usize = start;
-            var to:   usize = i;
-            for (from < to && configured[from] == ' ') { from = from + 1; }
-            for (to > from && configured[to - 1] == ' ') { to = to - 1; }
-            if (to > from) {
-                if (route.pool.len >= upstream.MAX_UPSTREAMS || to - from >= 64) { ret false; }
-                val slot: usize = route.pool.len;
-                var j:    usize = 0;
-                for (j < to - from) {
-                    route.authorities[slot][j] = configured[from + j];
-                    j                          = j + 1;
-                }
-                route.authorities[slot][to - from] = 0;
-                val authority: str                             = (?route.authorities[slot][0])::str;
-                val parsed:    res[ip.Endpoint, ip.ParseError] = ip.endpoint_parse(authority);
-                if (sel parsed.err) { ret false; }
-                if (!upstream.add_upstream(?route.pool, authority, authority,
-                    parsed.ok, true)) { ret false; }
-            }
-            start = i + 1;
-        }
-        i = i + 1;
+fun add_configured_upstreams(route: *Route, region: *arena.Arena, target: *schema.Text,
+    limits: upstream.Limits) bool {
+    var count: usize = 0;
+    var at:    usize = 0;
+    for (at < target.len) {
+        if (next_upstream(target, ?at).len != 0) { count = count + 1; }
+    }
+    var items: *upstream.Upstream = nil;
+    if (count == 0 || !storage.region_table[upstream.Upstream](region, count, ?items)
+        || !storage.region_table[links.Shelf](region, count, ?route.shelves)
+        || !upstream.make_pool(?route.pool, items, count, upstream.ROUND_ROBIN, limits)) {
+        ret false;
+    }
+
+    at = 0;
+    for (at < target.len) {
+        val named: view.View = next_upstream(target, ?at);
+        if (named.len == 0) { cnt; }
+        var authority: *u8 = nil;
+        if (!storage.region_table[u8](region, named.len + 1, ?authority)) { ret false; }
+        memory.copy[u8](authority, named.data, named.len);
+        val parsed: res[ip.Endpoint, ip.ParseError] = ip.endpoint_parse(authority::str);
+        if (sel parsed.err) { ret false; }
+        route.shelves[route.pool.len] = links.no_shelf();
+        if (!upstream.add_upstream(?route.pool, authority::str, authority::str, parsed.ok,
+            true)) { ret false; }
     }
     ret true;
 }
 
 pub fun factory(context: ptr, configured: *schema.Service, handler: *service.Handler) bool {
     val bindings: *Bindings = context::*Bindings;
-    if (bindings == nil || configured == nil || handler == nil
-        || bindings.len >= bindings.capacity) { ret false; }
+    if (bindings == nil || configured == nil || handler == nil) { ret false; }
     val runtime:  *Runtime  = bindings.runtime;
     val registry: *Registry = bindings.registry;
     if (runtime == nil || registry == nil || registry.generation == 0
-        || registry.len >= MAX_ROUTES) { ret false; }
+        || registry.len >= registry.capacity) { ret false; }
     val route: *Route = ?registry.routes[registry.len];
     route.name         = schema.text(?configured.name);
     route.max_attempts = 2;
@@ -1275,19 +1290,11 @@ pub fun factory(context: ptr, configured: *schema.Service, handler: *service.Han
     if (sel configured.upstream_lifetime_ms.some) {
         route.reuse.lifetime_ns = opt[u64].some{configured.upstream_lifetime_ms.some * 1000000};
     }
-    var shelf: usize = 0;
-    for (shelf < upstream.MAX_UPSTREAMS) {
-        route.shelves[shelf] = links.no_shelf();
-        shelf                = shelf + 1;
-    }
     route.live = true;
-    if (!upstream.make_pool(?route.pool, ?route.items[0], upstream.MAX_UPSTREAMS,
-        upstream.ROUND_ROBIN, runtime.limits)) { ret false; }
-    if (!add_configured_upstreams(route, schema.text(?configured.target))) { ret false; }
-    if (route.pool.len == 0)                                               { ret false; }
-    registry.len = registry.len + 1;
-    val binding: *Binding = ?bindings.items[bindings.len];
-    bindings.len     = bindings.len + 1;
+    if (!add_configured_upstreams(route, registry.memory, ?configured.target,
+        runtime.limits)) { ret false; }
+    val binding: *Binding = ?bindings.items[registry.len];
+    registry.len     = registry.len + 1;
     binding.runtime  = runtime;
     binding.registry = registry;
     binding.route    = route;
@@ -1310,15 +1317,17 @@ fun configured_proxy(graph: *schema.Graph, target: str) *schema.Service {
 test close_registry__waits_for_drain {
     var runtime: Runtime;
     if (!make_runtime(?runtime, nil, "hedge-test", upstream.default_limits())) { ret 1; }
+    var region: arena.Arena;
+    storage.renew_region(?region);
     var first:  Registry;
     var second: Registry;
-    if (!make_registry(?first, 1) || !make_registry(?second, 2)) { ret 2; }
+    if (!make_registry(?first, ?region, 1, 1) || !make_registry(?second, ?region, 1, 2)) {
+        ret 2;
+    }
     var first_bindings:  Bindings;
     var second_bindings: Bindings;
-    var first_storage:   [2]Binding;
-    var second_storage:  [2]Binding;
-    if (!make_bindings(?first_bindings, ?first_storage[0], 2, ?runtime, ?first)
-        || !make_bindings(?second_bindings, ?second_storage[0], 2, ?runtime, ?second)) {
+    if (!make_bindings(?first_bindings, ?runtime, ?first)
+        || !make_bindings(?second_bindings, ?runtime, ?second)) {
         ret 3;
     }
     val graph:         *schema.Graph = testing.heap[schema.Graph](1);
@@ -1338,8 +1347,8 @@ test close_registry__waits_for_drain {
 
     var generation: u64 = 3;
     for (generation < 35) {
-        if (!make_registry(?first, generation)
-            || !make_bindings(?first_bindings, ?first_storage[0], 2, ?runtime, ?first)
+        if (!make_registry(?first, ?region, 1, generation)
+            || !make_bindings(?first_bindings, ?runtime, ?first)
             || !factory((?first_bindings)::ptr,
             configured_proxy(graph, "127.0.0.1:8001"), ?first_handler)
             || route_count(?first) != 1
