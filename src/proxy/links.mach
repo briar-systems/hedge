@@ -16,6 +16,7 @@ use hedge.config.schema;
 use hedge.connection;
 use hedge.memory;
 use hedge.proxy.h1;
+use hedge.proxy.h2;
 use hedge.proxy.link;
 use hedge.storage;
 use hedge.testing;
@@ -38,18 +39,15 @@ val FIRE_BATCH: usize = 64;
 # steps one connection takes in a turn before the others have theirs
 val TURN_STEPS: usize = 16;
 
-# the protocol an upstream is spoken to in
-pub def Protocol: u8;
-pub val HTTP1: Protocol = 1;
-pub val HTTP2: Protocol = 2;
-
 # what the worker's connections run with
 # ---
 # h1:         the engine of one that speaks HTTP/1.1
 # h1_budgets: what that may borrow from the worker's memory
+# h2:         what one that speaks HTTP/2 runs with
 pub rec Settings {
     h1:         engine_h1.Config;
     h1_budgets: memory.Budgets;
+    h2:         h2.Settings;
 }
 
 # what the connections of a worker run with
@@ -59,7 +57,8 @@ pub rec Settings {
 # ---
 # served: what the worker serves its clients with
 pub fun settings(limits: *schema.Limits, served: *connection.Config) Settings {
-    var chosen: Settings = Settings{h1: served.engine, h1_budgets: served.memory_budgets};
+    var chosen: Settings = Settings{h1: served.engine, h1_budgets: served.memory_budgets,
+        h2: h2.settings(limits, served.request_timeout_ns)};
     chosen.h1.parser             = lanes.upstream_limits(limits);
     chosen.h1.slot_storage_bytes = lanes.h1_storage_bytes(chosen.h1.parser);
     ret chosen;
@@ -67,7 +66,7 @@ pub fun settings(limits: *schema.Limits, served: *connection.Config) Settings {
 
 # the connections to one upstream of one route
 # ---
-# protocol: what they speak
+# protocol: what they speak, as the schema names it
 # reuse:    how long they are kept
 # newest:   the one with room put there last
 # oldest:   the one with room put there first
@@ -75,7 +74,7 @@ pub fun settings(limits: *schema.Limits, served: *connection.Config) Settings {
 # held:     how many connections there are, closing ones included
 # failed:   how many did not come down cleanly
 pub rec Shelf {
-    protocol: Protocol;
+    protocol: u8;
     reuse:    link.Reuse;
     newest:   *Entry;
     oldest:   *Entry;
@@ -117,9 +116,11 @@ pub rec Entry {
 # settings:   what the connections run with
 # entries:    every connection's record
 # h1:         the state of those that speak HTTP/1.1
+# h2:         the state of those that speak HTTP/2
 # wheel:      their deadlines
 # moved:      the ones with something to do on the next turn
 # starved:    the ones that wait for memory, which only a turn's own wake tells
+# told_ns:    the deadline the plane waits for. one that comes to be sooner wakes it
 # last:       the one opened last, of every live one
 # generation: counts the connections opened, so no two share a number
 # failed:     how many did not come down cleanly
@@ -129,9 +130,11 @@ pub rec Links {
     settings:   Settings;
     entries:    storage.Table[Entry];
     h1:         storage.Table[h1.Session];
+    h2:         storage.Table[h2.Session];
     wheel:      timer.Wheel;
     moved:      link.Queue;
     starved:    link.Queue;
+    told_ns:    u64;
     last:       *Entry;
     generation: u64;
     failed:     usize;
@@ -141,6 +144,7 @@ pub fun make(links: *Links, a: *allocator.Allocator, now_ns: u64) bool {
     if (links == nil || a == nil) { ret false; }
     links.moved      = link.no_queue();
     links.starved    = link.no_queue();
+    links.told_ns    = 0;
     links.last       = nil;
     links.generation = 0;
     links.failed     = 0;
@@ -149,7 +153,13 @@ pub fun make(links: *Links, a: *allocator.Allocator, now_ns: u64) bool {
         storage.destroy_table[Entry](?links.entries);
         ret false;
     }
+    if (!storage.make_table[h2.Session](?links.h2, a)) {
+        storage.destroy_table[h1.Session](?links.h1);
+        storage.destroy_table[Entry](?links.entries);
+        ret false;
+    }
     if (!timer.make(?links.wheel, a, now_ns)) {
+        storage.destroy_table[h2.Session](?links.h2);
         storage.destroy_table[h1.Session](?links.h1);
         storage.destroy_table[Entry](?links.entries);
         ret false;
@@ -162,7 +172,8 @@ pub fun destroy(links: *Links) bool {
     if (links == nil || count(links) != 0) { ret false; }
     val wheel_freed: bool = timer.destroy(?links.wheel);
     val h1_freed:    bool = storage.destroy_table[h1.Session](?links.h1);
-    ret storage.destroy_table[Entry](?links.entries) && wheel_freed && h1_freed;
+    val h2_freed:    bool = storage.destroy_table[h2.Session](?links.h2);
+    ret storage.destroy_table[Entry](?links.entries) && wheel_freed && h1_freed && h2_freed;
 }
 
 # what the connections need of the worker, before any is opened
@@ -177,7 +188,7 @@ pub fun attach(links: *Links, driver: *net_async.Driver, pool: *memory.Memory,
 }
 
 # a shelf nothing stands on
-pub fun make_shelf(protocol: Protocol, reuse: link.Reuse) Shelf {
+pub fun make_shelf(protocol: u8, reuse: link.Reuse) Shelf {
     ret Shelf{protocol: protocol, reuse: reuse, newest: nil, oldest: nil,
         granted: opt[usize].none{}, held: 0, failed: 0};
 }
@@ -248,15 +259,28 @@ fun find(links: *Links, shelf: *Shelf, now: time.Instant) *Entry {
 
 # give a link its carrier and that one's state
 fun equip(links: *Links, entry: *Entry) bool {
+    val idle_ns: u64 = entry.shelf.reuse.idle_ns;
+    if (entry.shelf.protocol == schema.PROTOCOL_HTTP2) {
+        entry.session = storage.table_claim[h2.Session](?links.h2);
+        if (entry.session == storage.NO_INDEX) { ret false; }
+        val many: *h2.Session = storage.table_at[h2.Session](?links.h2, entry.session);
+        h2.prepare(many, links.settings.h2.configured, idle_ns);
+        link.reset(?entry.link, ?links.moved, links.generation, ?h2.CARRIER, (many)::ptr);
+        ret true;
+    }
     entry.session = storage.table_claim[h1.Session](?links.h1);
     if (entry.session == storage.NO_INDEX) { ret false; }
     val session: *h1.Session = storage.table_at[h1.Session](?links.h1, entry.session);
-    h1.prepare(session, h1.configure(links.settings.h1, entry.shelf.reuse.idle_ns));
+    h1.prepare(session, h1.configure(links.settings.h1, idle_ns));
     link.reset(?entry.link, ?links.moved, links.generation, ?h1.CARRIER, (session)::ptr);
     ret true;
 }
 
 fun unequip(links: *Links, entry: *Entry) {
+    if (entry.shelf.protocol == schema.PROTOCOL_HTTP2) {
+        storage.table_release[h2.Session](?links.h2, entry.session);
+        ret;
+    }
     storage.table_release[h1.Session](?links.h1, entry.session);
 }
 
@@ -292,10 +316,18 @@ fun claim(links: *Links, shelf: *Shelf) *Entry {
 }
 
 # how many exchanges to put on a connection whose upstream has yet to say how many it
-# takes: as many as another one to it was granted, or one
+# takes: as many as another one to it was granted, or what its protocol leads to expect
 fun assumed(links: *Links, shelf: *Shelf) usize {
-    if (sel shelf.granted.some) { ret shelf.granted.some; }
-    ret 1;
+    if (shelf.protocol != schema.PROTOCOL_HTTP2) { ret 1; }
+    if (sel shelf.granted.some)                  { ret shelf.granted.some; }
+    val most: usize = links.settings.h2.configured.max_streams;
+    if (most < h2.ASSUMED) { ret most; }
+    ret h2.ASSUMED;
+}
+
+fun budgets(links: *Links, shelf: *Shelf) memory.Budgets {
+    if (shelf.protocol == schema.PROTOCOL_HTTP2) { ret links.settings.h2.budgets; }
+    ret links.settings.h1_budgets;
 }
 
 # put an exchange on a connection to the upstream a shelf belongs to: one there with room,
@@ -318,7 +350,7 @@ pub fun carry(links: *Links, shelf: *Shelf, exchange: *link.Exchange, endpoint: 
     if (entry == nil) { ret link.MADE_EXHAUSTED; }
     link.carry(?entry.link, exchange, now);
     val made: link.Made = link.connect(?entry.link, links.driver, links.pool,
-        links.settings.h1_budgets, endpoint, assumed(links, shelf), shelf.reuse.lifetime_ns);
+        budgets(links, shelf), endpoint, assumed(links, shelf), shelf.reuse.lifetime_ns);
     place(links, entry, now);
     ret made;
 }
@@ -415,6 +447,10 @@ fun touch(links: *Links, entry: *Entry) {
     var at_ns: u64 = 0;
     if (link.deadline(?entry.link, ?at_ns)) {
         timer.arm(?links.wheel, entry.timer, at_ns);
+        if (at_ns < links.told_ns) {
+            links.told_ns = at_ns;
+            wake.wake(?links.moved.plane);
+        }
         ret;
     }
     timer.disarm(?links.wheel, entry.timer);
@@ -468,6 +504,8 @@ fun settle(links: *Links, entry: *Entry) bool {
 # begin a turn: the connections whose deadline passed or that wait for memory join
 # the ones that moved. returns how many there are to visit with `next`
 pub fun begin_turn(links: *Links, now: time.Instant) usize {
+    # the plane asks for the next deadline once its turn is over
+    links.told_ns = 0;
     var due: [FIRE_BATCH]u64;
     for {
         val fired: usize = timer.advance(?links.wheel, time.instant_to_nsec(now),
@@ -494,7 +532,12 @@ pub fun next(links: *Links) *Entry {
 
 # when the next deadline passes, false when no connection has one
 pub fun deadline(links: *Links, at_ns: *u64) bool {
-    ret timer.next_deadline(?links.wheel, at_ns);
+    if (!timer.next_deadline(?links.wheel, at_ns)) {
+        links.told_ns = clock.UNBOUNDED_NS;
+        ret false;
+    }
+    links.told_ns = @at_ns;
+    ret true;
 }
 
 # whether a connection moved that no turn has visited
@@ -521,8 +564,8 @@ test find__own_shelf_newest_first {
     val now:   time.Instant = clock.instant();
     val links: *Links       = testing.heap[Links](1);
     if (!make(links, ?heap, time.instant_to_nsec(now))) { ret 1; }
-    var first:  Shelf  = make_shelf(HTTP1, link.Reuse{idle_ns: 0, lifetime_ns: opt[u64].none{}});
-    var second: Shelf  = make_shelf(HTTP1, link.Reuse{idle_ns: 0, lifetime_ns: opt[u64].none{}});
+    var first:  Shelf  = make_shelf(schema.PROTOCOL_HTTP1, link.Reuse{idle_ns: 0, lifetime_ns: opt[u64].none{}});
+    var second: Shelf  = make_shelf(schema.PROTOCOL_HTTP1, link.Reuse{idle_ns: 0, lifetime_ns: opt[u64].none{}});
     val older:  *Entry = shelved_entry(links, ?first);
     val newer:  *Entry = shelved_entry(links, ?first);
     if (older == nil || newer == nil || count(links) != 2 || idle_count(links) != 2) { ret 2; }
@@ -551,7 +594,7 @@ test close__any_order_keeps_lists_whole {
     page.make(?heap);
     val links: *Links = testing.heap[Links](1);
     if (!make(links, ?heap, clock.monotonic_ns())) { ret 1; }
-    var shelf:   Shelf = make_shelf(HTTP1, link.Reuse{idle_ns: 0, lifetime_ns: opt[u64].none{}});
+    var shelf:   Shelf = make_shelf(schema.PROTOCOL_HTTP1, link.Reuse{idle_ns: 0, lifetime_ns: opt[u64].none{}});
     var entries: [100]*Entry;
     var i:       usize = 0;
     for (i < 100) {

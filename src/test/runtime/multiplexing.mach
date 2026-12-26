@@ -1,0 +1,487 @@
+# requests on the connections of an upstream that speaks HTTP/2
+
+use hedge.config.schema;
+use quic_runtime: hedge.protocol.quic.runtime;
+use hedge.serve;
+use hedge.service.proxy;
+use hedge.test.runtime.h2wire;
+use hedge.test.runtime.proxying;
+use hedge.test.runtime.wire;
+use hedge.testing;
+use io_error: std.io.error;
+use std.net.tcp;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+val ROUNDS:   usize = 600;
+val RECEIVED: usize = 8192;
+
+val GET:    str = ":method: GET\n:scheme: http\n:path: /thing?a=b\n:authority: localhost\n";
+val POST:   str = ":method: POST\n:scheme: http\n:path: /thing\n:authority: localhost\n";
+val ANSWER: str = ":status: 200\ncontent-type: text/plain\n";
+
+# a client and an upstream that both speak HTTP/2, and hedge between them
+# ---
+# plain: a second client, which speaks HTTP/1.1
+rec Rig {
+    edge:      *proxying.Edge;
+    upstream:  *h2wire.Upstream;
+    client:    *h2wire.Line;
+    probe:     proxying.FaultProbe;
+    plain:     tcp.Stream;
+    has_plain: bool;
+    received:  [RECEIVED]u8;
+    length:    usize;
+}
+
+# ---
+# streams: how many exchanges the upstream says it takes at once, zero to say nothing
+#[testing]
+fun make(streams: u32) *Rig {
+    val rig: *Rig = testing.heap[Rig](1);
+    rig.edge     = testing.heap[proxying.Edge](1);
+    rig.upstream = testing.heap[h2wire.Upstream](1);
+    rig.client   = testing.heap[h2wire.Line](1);
+    if (!h2wire.listen(rig.upstream, streams)) { ret nil; }
+    rig.edge.multiplexed = true;
+    rig.edge.faults      = ?rig.probe;
+    ret rig;
+}
+
+# ---
+# window: how much of an answer the client takes before it says so
+fun start_window(rig: *Rig, generation: u64, window: u32) bool {
+    if (rig == nil || !proxying.start_edge_with(rig.edge, generation,
+        (?rig.upstream.address[0])::str, false, schema.PROTOCOL_HTTP1 | schema.PROTOCOL_HTTP2)) {
+        ret false;
+    }
+    var client: tcp.Stream;
+    ret wire.connect(rig.edge.site.endpoint, ?client)
+        && h2wire.begin(rig.client, client, false, 0, window);
+}
+
+fun start(rig: *Rig, generation: u64) bool {
+    ret start_window(rig, generation, 65535);
+}
+
+fun finish(rig: *Rig, code: i32) i32 {
+    h2wire.hang_up(rig.client);
+    if (rig.has_plain) { tcp.stream_close(?rig.plain); }
+    proxying.shutdown_edge(rig.edge, nil);
+    h2wire.close(rig.upstream);
+    ret code;
+}
+
+# let everyone take what has come for them
+fun turn(rig: *Rig) {
+    var controls: quic_runtime.ControlView;
+    serve.poll(?controls, ?rig.edge.site.runtime, 1);
+    h2wire.attend(rig.upstream);
+    h2wire.hear(rig.client);
+    if (!rig.has_plain) { ret; }
+    val read: res[usize, io_error.Error] = tcp.stream_read(?rig.plain,
+        ?rig.received[rig.length], RECEIVED - 1 - rig.length);
+    if (sel read.ok) { rig.length = rig.length + read.ok; }
+}
+
+fun turns(rig: *Rig, count: usize) {
+    var i: usize = 0;
+    for (i < count) {
+        turn(rig);
+        i = i + 1;
+    }
+}
+
+# wait for the head of a request
+# ---
+# line: which of the upstream's connections it comes on
+# ret:  nil when it does not come
+fun request(rig: *Rig, line: usize, id: u32) *h2wire.Heard {
+    var i: usize = 0;
+    for (i < ROUNDS) {
+        val stream: *h2wire.Heard = h2wire.heard(?rig.upstream.lines[line], id);
+        if (stream != nil && stream.head_length != 0) { ret stream; }
+        turn(rig);
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# wait for one side of a stream to be over
+# ---
+# ret: false when it is not, or nothing came on it
+fun over(rig: *Rig, line: *h2wire.Line, id: u32) bool {
+    var i: usize = 0;
+    for (i < ROUNDS) {
+        val stream: *h2wire.Heard = h2wire.heard(line, id);
+        if (stream != nil && (stream.ended || stream.reset)) { ret true; }
+        turn(rig);
+        i = i + 1;
+    }
+    ret false;
+}
+
+# wait for hedge to call a request off
+fun given_up(rig: *Rig, line: usize, id: u32) bool {
+    val stream: *h2wire.Heard = h2wire.heard(?rig.upstream.lines[line], id);
+    var i:      usize         = 0;
+    for (i < ROUNDS && !stream.reset) {
+        turn(rig);
+        i = i + 1;
+    }
+    ret stream.reset && stream.code == 8;
+}
+
+# answer a request in full
+fun answer(rig: *Rig, line: usize, id: u32, body: str) bool {
+    val at: *h2wire.Line = ?rig.upstream.lines[line];
+    ret h2wire.say_head(at, id, ANSWER, false) && h2wire.say_text(at, id, body, true);
+}
+
+# whether the client gets this answer in full
+fun answered(rig: *Rig, id: u32, status: str, body: str) bool {
+    if (!over(rig, rig.client, id)) { ret false; }
+    val stream: *h2wire.Heard = h2wire.heard(rig.client, id);
+    ret stream.ended && !stream.reset && said(stream, status)
+        && stream.length == str_len(body) && str_equals((?stream.body[0])::str, body);
+}
+
+fun said(stream: *h2wire.Heard, line: str) bool {
+    ret wire.contains(?stream.head[0], stream.head_length, line);
+}
+
+fun connect_plain(rig: *Rig, text: str) bool {
+    if (!wire.connect(rig.edge.site.endpoint, ?rig.plain)) { ret false; }
+    rig.has_plain = true;
+    tcp.stream_set_read_timeout(?rig.plain, 1);
+    ret wire.send(?rig.plain, text);
+}
+
+fun plain_gets(rig: *Rig, needle: str) bool {
+    var i: usize = 0;
+    for (i < ROUNDS) {
+        if (wire.contains(?rig.received[0], rig.length, needle)) { ret true; }
+        turn(rig);
+        i = i + 1;
+    }
+    ret false;
+}
+
+test exchange__crosses_both_ways {
+    val rig: *Rig = make(0);
+    if (!start(rig, 601))                             { ret 1; }
+    if (!h2wire.say_head(rig.client, 1, POST, false)) { ret finish(rig, 2); }
+    if (!h2wire.say_text(rig.client, 1, "asked ", false)
+        || !h2wire.say_text(rig.client, 1, "of it", true)) { ret finish(rig, 3); }
+    val asked: *h2wire.Heard = request(rig, 0, 1);
+    if (asked == nil || !over(rig, ?rig.upstream.lines[0], 1)) { ret finish(rig, 4); }
+    if (!wire.starts_with(?asked.head[0], asked.head_length,
+        ":method: POST\n:scheme: http\n:path: /thing\n:authority: 127.0.0.1:")
+        || !said(asked, "via: 2 hedge-test\n") || !said(asked, "forwarded: for=\"127.0.0.1")
+        || said(asked, "host: ")) { ret finish(rig, 5); }
+    if (!str_equals((?asked.body[0])::str, "asked of it")) { ret finish(rig, 6); }
+    if (!answer(rig, 0, 1, "and answered") || !answered(rig, 1, ":status: 200", "and answered")) {
+        ret finish(rig, 7);
+    }
+    if (!said(h2wire.heard(rig.client, 1), "content-type: text/plain\n")) { ret finish(rig, 8); }
+
+    # the connection waits for the next
+    turns(rig, 4);
+    val view: proxy.Snapshot = proxy.snapshot(?rig.edge.proxy_runtime, ?rig.edge.proxy_registry);
+    if (view.idle_links != 1 || view.live_attempts != 0) { ret finish(rig, 9); }
+    ret finish(rig, 0);
+}
+
+test exchange__serves_a_client_that_speaks_http1 {
+    val rig: *Rig = make(0);
+    if (!start(rig, 602)) { ret 1; }
+    if (!connect_plain(rig, "POST http://localhost?q=1 HTTP/1.1\r\nHost: localhost\r\ntransfer-encoding: chunked\r\nconnection: x-hop\r\nx-hop: 1\r\nx-end: 1\r\n\r\n5\r\nhello\r\n0\r\n\r\n")) {
+        ret finish(rig, 2);
+    }
+    val asked: *h2wire.Heard = request(rig, 0, 1);
+    if (asked == nil || !over(rig, ?rig.upstream.lines[0], 1)) { ret finish(rig, 3); }
+    if (!said(asked, ":path: /?q=1\n") || !said(asked, "x-end: 1\n") || said(asked, "x-hop")
+        || said(asked, "connection") || said(asked, "transfer-encoding")
+        || said(asked, "content-length") || !str_equals((?asked.body[0])::str, "hello")) {
+        ret finish(rig, 4);
+    }
+    if (!answer(rig, 0, 1, "of any length") || !plain_gets(rig, "0\r\n\r\n")) { ret finish(rig, 5); }
+    if (!wire.starts_with(?rig.received[0], rig.length, "HTTP/1.1 200 OK\r\n")
+        || !wire.contains(?rig.received[0], rig.length, "transfer-encoding: chunked\r\n")
+        || !wire.contains(?rig.received[0], rig.length, "of any length")) { ret finish(rig, 6); }
+    ret finish(rig, 0);
+}
+
+# an upgrade is the client's connection's own business, and ends at hedge
+test upgrade__passes_as_an_ordinary_request {
+    val rig: *Rig = make(0);
+    if (!start(rig, 603)) { ret 1; }
+    if (!connect_plain(rig, "GET /ws HTTP/1.1\r\nHost: localhost\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")) {
+        ret finish(rig, 2);
+    }
+    val asked: *h2wire.Heard = request(rig, 0, 1);
+    if (asked == nil || said(asked, "upgrade") || said(asked, "connection")) { ret finish(rig, 3); }
+    h2wire.say_head(?rig.upstream.lines[0], 1, ":status: 426\n", true);
+    if (!plain_gets(rig, "\r\n\r\n")
+        || !wire.starts_with(?rig.received[0], rig.length, "HTTP/1.1 426 ")) { ret finish(rig, 4); }
+    ret finish(rig, 0);
+}
+
+test stream_limit__opens_another_connection {
+    val rig: *Rig = make(2);
+    if (!start(rig, 604) || !h2wire.say_head(rig.client, 1, GET, true)
+        || request(rig, 0, 1) == nil) { ret 1; }
+    turns(rig, 4);
+    if (!h2wire.say_head(rig.client, 3, GET, true) || request(rig, 0, 3) == nil) { ret finish(rig, 2); }
+    if (!h2wire.say_head(rig.client, 5, GET, true) || request(rig, 1, 1) == nil) { ret finish(rig, 3); }
+    if (rig.upstream.count != 2 || rig.upstream.lines[0].count != 2)             { ret finish(rig, 4); }
+
+    # one that ends makes room for the next
+    if (!answer(rig, 0, 1, "a") || !answered(rig, 1, ":status: 200", "a")
+        || !answer(rig, 1, 1, "c") || !answered(rig, 5, ":status: 200", "c")) { ret finish(rig, 5); }
+    if (!h2wire.say_head(rig.client, 7, GET, true) || !h2wire.say_head(rig.client, 9, GET, true)
+        || !h2wire.say_head(rig.client, 11, GET, true)) { ret finish(rig, 6); }
+    turns(rig, 20);
+    if (rig.upstream.count != 2
+        || rig.upstream.lines[0].count + rig.upstream.lines[1].count != 6) { ret finish(rig, 7); }
+    if (!answer(rig, 0, 3, "b") || !answered(rig, 3, ":status: 200", "b")) { ret finish(rig, 8); }
+    ret finish(rig, 0);
+}
+
+# an answer that is all head stays one, which a gRPC client tells a call by that failed
+test bare_answer__ends_with_its_head {
+    val rig: *Rig = make(0);
+    if (!start(rig, 616) || !h2wire.say_head(rig.client, 1, POST, true) || request(rig, 0, 1) == nil
+        || !connect_plain(rig, "POST /thing HTTP/1.1\r\nHost: localhost\r\ncontent-length: 0\r\n\r\n")
+        || request(rig, 0, 3) == nil) { ret 1; }
+    h2wire.say_head(?rig.upstream.lines[0], 1, ":status: 200\ngrpc-status: 5\n", true);
+    if (!over(rig, rig.client, 1)) { ret finish(rig, 2); }
+    val got: *h2wire.Heard = h2wire.heard(rig.client, 1);
+    if (!got.ended || got.pieces != 0 || !said(got, "grpc-status: 5\n")
+        || said(got, "content-length")) { ret finish(rig, 3); }
+
+    # HTTP/1.1 states the length instead
+    h2wire.say_head(?rig.upstream.lines[0], 3, ":status: 200\ngrpc-status: 5\n", true);
+    if (!plain_gets(rig, "\r\n\r\n")
+        || !wire.contains(?rig.received[0], rig.length, "content-length: 0\r\n")) { ret finish(rig, 4); }
+    ret finish(rig, 0);
+}
+
+val KEPT: usize = 65536;
+
+test memory__refusal_answers_503 {
+    val rig: *Rig = make(0);
+    if (rig == nil) { ret 1; }
+    rig.edge.memory_bytes = 67108864;
+    if (!start(rig, 617)) { ret 1; }
+    turns(rig, 10);
+    val hog: *wire.Hog = testing.heap[wire.Hog](1);
+    if (!wire.hog_take(hog, ?rig.edge.site.runtime.memory, KEPT))                 { ret finish(rig, 2); }
+    if (!h2wire.say_head(rig.client, 1, POST, true) || !over(rig, rig.client, 1)) { ret finish(rig, 3); }
+    if (!said(h2wire.heard(rig.client, 1), ":status: 50") || rig.probe.count == 0
+        || !str_equals(rig.probe.last.reason, "out_of_resources")) { ret finish(rig, 4); }
+
+    # and the next finds what was given back
+    if (!wire.hog_free(hog) || !h2wire.say_head(rig.client, 3, GET, true)) { ret finish(rig, 5); }
+    var line: usize = 0;
+    if (request(rig, 0, 1) == nil && request(rig, 1, 1) == nil)                 { ret finish(rig, 6); }
+    if (rig.upstream.count == 2)                                                { line = 1; }
+    if (!answer(rig, line, 1, "ok") || !answered(rig, 3, ":status: 200", "ok")) { ret finish(rig, 7); }
+    ret finish(rig, 0);
+}
+
+# the upstream has not looked at a stream it refuses, so not even a POST is done twice
+test refused_stream__is_sent_again_whatever_its_method {
+    val rig: *Rig = make(0);
+    if (!start(rig, 605) || !h2wire.say_head(rig.client, 1, POST, false)
+        || !h2wire.say_text(rig.client, 1, "once", true)
+        || !over(rig, ?rig.upstream.lines[0], 1)) { ret 1; }
+    h2wire.say_reset(?rig.upstream.lines[0], 1, 7);
+    if (request(rig, 0, 3) == nil || !over(rig, ?rig.upstream.lines[0], 3)) { ret finish(rig, 2); }
+    val again: *h2wire.Heard = h2wire.heard(?rig.upstream.lines[0], 3);
+    if (!said(again, ":method: POST") || !str_equals((?again.body[0])::str, "once")) { ret finish(rig, 3); }
+    if (!answer(rig, 0, 3, "done") || !answered(rig, 1, ":status: 200", "done"))     { ret finish(rig, 4); }
+    if (rig.probe.count != 1 || rig.probe.retried != 1
+        || !str_equals(rig.probe.last.reason, "closed_early")
+        || !str_equals(rig.probe.last.detail, "refused_stream")) { ret finish(rig, 5); }
+    ret finish(rig, 0);
+}
+
+# one it had looked at may have done something, and is not sent again
+test reset__costs_only_its_own_request {
+    val rig: *Rig = make(0);
+    if (!start(rig, 606) || !h2wire.say_head(rig.client, 1, GET, true)
+        || !h2wire.say_head(rig.client, 3, GET, true) || !h2wire.say_head(rig.client, 5, POST, true)
+        || request(rig, 0, 5) == nil) { ret 1; }
+    val line: *h2wire.Line = ?rig.upstream.lines[0];
+    h2wire.say_head(line, 1, ANSWER, false);
+    h2wire.say_text(line, 1, "half", false);
+    turns(rig, 10);
+    h2wire.say_reset(line, 1, 2);
+    h2wire.say_reset(line, 5, 2);
+    if (!over(rig, rig.client, 1) || !h2wire.heard(rig.client, 1).reset)                 { ret finish(rig, 2); }
+    if (!over(rig, rig.client, 5) || !said(h2wire.heard(rig.client, 5), ":status: 502")) { ret finish(rig, 3); }
+    if (!answer(rig, 0, 3, "whole") || !answered(rig, 3, ":status: 200", "whole"))       { ret finish(rig, 4); }
+    if (rig.upstream.count != 1 || rig.probe.count != 2 || rig.probe.retried != 0
+        || !str_equals(rig.probe.last.detail, "internal_error")) { ret finish(rig, 5); }
+    ret finish(rig, 0);
+}
+
+test goaway__moves_what_the_upstream_never_saw {
+    val rig: *Rig = make(0);
+    if (!start(rig, 607) || !h2wire.say_head(rig.client, 1, POST, true)
+        || !h2wire.say_head(rig.client, 3, POST, true) || request(rig, 0, 3) == nil) { ret 1; }
+    h2wire.say_goaway(?rig.upstream.lines[0], 1, 0);
+    if (request(rig, 1, 1) == nil) { ret finish(rig, 2); }
+    if (!answer(rig, 0, 1, "stayed") || !answered(rig, 1, ":status: 200", "stayed")
+        || !answer(rig, 1, 1, "moved") || !answered(rig, 3, ":status: 200", "moved")) { ret finish(rig, 3); }
+
+    # the one that went away is closed once nothing is on it
+    var i: usize = 0;
+    for (i < ROUNDS && rig.upstream.lines[0].open) {
+        turn(rig);
+        i = i + 1;
+    }
+    if (rig.upstream.lines[0].open || !rig.upstream.lines[1].open)            { ret finish(rig, 4); }
+    if (rig.probe.count != 1 || !str_equals(rig.probe.last.detail, "goaway")) { ret finish(rig, 5); }
+    ret finish(rig, 0);
+}
+
+test closed__fails_every_request_on_it {
+    val rig: *Rig = make(0);
+    if (!start(rig, 608) || !h2wire.say_head(rig.client, 1, POST, true)
+        || !h2wire.say_head(rig.client, 3, POST, true) || request(rig, 0, 3) == nil) { ret 1; }
+    h2wire.hang_up(?rig.upstream.lines[0]);
+    if (!over(rig, rig.client, 1) || !over(rig, rig.client, 3)) { ret finish(rig, 2); }
+    if (!said(h2wire.heard(rig.client, 1), ":status: 502")
+        || !said(h2wire.heard(rig.client, 3), ":status: 502")) { ret finish(rig, 3); }
+    if (rig.probe.count != 2 || rig.probe.differing
+        || !str_equals(rig.probe.last.reason, "closed_early")) { ret finish(rig, 4); }
+    ret finish(rig, 0);
+}
+
+test foreign__upstream_is_no_http2 {
+    val rig: *Rig = make(0);
+    if (rig == nil) { ret 1; }
+    rig.upstream.foreign = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    if (!start(rig, 609) || !h2wire.say_head(rig.client, 1, POST, true)
+        || !over(rig, rig.client, 1)) { ret 2; }
+    if (!said(h2wire.heard(rig.client, 1), ":status: 502") || rig.probe.count != 1
+        || !str_equals(rig.probe.last.reason, "response_invalid")) { ret finish(rig, 3); }
+    ret finish(rig, 0);
+}
+
+test silent__upstream_runs_out_of_time {
+    val rig: *Rig = make(0);
+    if (rig == nil) { ret 1; }
+    rig.edge.request_ms = 300;
+    if (!start(rig, 610) || !h2wire.say_head(rig.client, 1, GET, true)
+        || !over(rig, rig.client, 1)) { ret 2; }
+    if (!said(h2wire.heard(rig.client, 1), ":status: 504") || rig.probe.count != 1
+        || !str_equals(rig.probe.last.reason, "response_timed_out")) { ret finish(rig, 3); }
+
+    # it is told, and the connection goes on
+    if (!given_up(rig, 0, 1)) { ret finish(rig, 4); }
+    if (!h2wire.say_head(rig.client, 3, GET, true) || request(rig, 0, 3) == nil
+        || !answer(rig, 0, 3, "ok") || !answered(rig, 3, ":status: 200", "ok")) { ret finish(rig, 5); }
+    ret finish(rig, 0);
+}
+
+test client__that_leaves_takes_only_its_stream {
+    val rig: *Rig = make(0);
+    if (!start(rig, 611) || !h2wire.say_head(rig.client, 1, GET, true)
+        || !h2wire.say_head(rig.client, 3, GET, true) || request(rig, 0, 3) == nil) { ret 1; }
+    val line: *h2wire.Line = ?rig.upstream.lines[0];
+    h2wire.say_head(line, 1, ANSWER, false);
+    h2wire.say_text(line, 1, "some", false);
+    turns(rig, 10);
+    h2wire.say_reset(rig.client, 1, 8);
+    if (!given_up(rig, 0, 1))                                                    { ret finish(rig, 2); }
+    if (!answer(rig, 0, 3, "rest") || !answered(rig, 3, ":status: 200", "rest")) { ret finish(rig, 3); }
+    if (rig.upstream.count != 1 || rig.probe.count != 0)                         { ret finish(rig, 4); }
+    ret finish(rig, 0);
+}
+
+# an answer nobody takes waits in its own window, and those beside it go on
+test slow_client__holds_up_no_other {
+    val rig: *Rig = make(0);
+    if (rig == nil)                  { ret 1; }
+    if (!start_window(rig, 612, 10)) { ret 2; }
+    rig.client.stingy = true;
+    if (!h2wire.say_head(rig.client, 1, GET, true) || !h2wire.say_head(rig.client, 3, GET, true)
+        || request(rig, 0, 3) == nil) { ret finish(rig, 3); }
+    val line: *h2wire.Line = ?rig.upstream.lines[0];
+    val much: *u8          = testing.heap[u8](16384);
+    h2wire.say_head(line, 1, ANSWER, false);
+    var i: usize = 0;
+    for (i < 3) {
+        h2wire.say(line, h2wire.DATA, 0, 1, much, 16384);
+        turns(rig, 4);
+        i = i + 1;
+    }
+    if (!answer(rig, 0, 3, "little") || !answered(rig, 3, ":status: 200", "little")) { ret finish(rig, 4); }
+    if (h2wire.heard(rig.client, 1).length != 10)                                    { ret finish(rig, 5); }
+
+    # the rest comes once it is asked for
+    h2wire.say(line, h2wire.DATA, 1, 1, nil, 0);
+    h2wire.grant(rig.client, 1, 60000);
+    if (!over(rig, rig.client, 1) || h2wire.heard(rig.client, 1).length != 49152) { ret finish(rig, 6); }
+    ret finish(rig, 0);
+}
+
+test upload__keeps_to_the_upstream_window {
+    val rig: *Rig = make(0);
+    if (rig == nil) { ret 1; }
+    rig.upstream.window = 700;
+    if (!start(rig, 613) || !h2wire.say_head(rig.client, 1, POST, false)
+        || request(rig, 0, 1) == nil) { ret 2; }
+    rig.upstream.lines[0].stingy = true;
+    val much: *u8 = testing.heap[u8](16384);
+    h2wire.say(rig.client, h2wire.DATA, 0, 1, much, 16384);
+    h2wire.say(rig.client, h2wire.DATA, 1, 1, much, 5000);
+    turns(rig, 30);
+    val asked: *h2wire.Heard = h2wire.heard(?rig.upstream.lines[0], 1);
+    if (asked.length != 700) { ret finish(rig, 3); }
+    h2wire.grant(?rig.upstream.lines[0], 1, 30000);
+    if (!over(rig, ?rig.upstream.lines[0], 1) || asked.length != 21384)              { ret finish(rig, 4); }
+    if (!answer(rig, 0, 1, "got it") || !answered(rig, 1, ":status: 200", "got it")) { ret finish(rig, 5); }
+    ret finish(rig, 0);
+}
+
+test reuse__ends_with_idleness_and_age {
+    val rig: *Rig = make(0);
+    if (rig == nil) { ret 1; }
+    rig.edge.tuned   = true;
+    rig.edge.idle_ms = 100;
+    if (!start(rig, 614) || !h2wire.say_head(rig.client, 1, GET, true) || request(rig, 0, 1) == nil
+        || !answer(rig, 0, 1, "one") || !answered(rig, 1, ":status: 200", "one")) { ret 2; }
+    var i: usize = 0;
+    for (i < ROUNDS && rig.upstream.lines[0].open) {
+        turn(rig);
+        i = i + 1;
+    }
+    if (rig.upstream.lines[0].open) { ret finish(rig, 3); }
+    finish(rig, 0);
+
+    val aged: *Rig = make(0);
+    if (aged == nil) { ret 4; }
+    aged.edge.tuned       = true;
+    aged.edge.idle_ms     = 60000;
+    aged.edge.lifetime_ms = opt[u64].some{30};
+    if (!start(aged, 615) || !h2wire.say_head(aged.client, 1, GET, true)
+        || request(aged, 0, 1) == nil) { ret 5; }
+    turns(aged, 40);
+
+    # past its age it takes no more, and still ends what is on it
+    if (!h2wire.say_head(aged.client, 3, GET, true) || request(aged, 1, 1) == nil
+        || !answer(aged, 0, 1, "old") || !answered(aged, 1, ":status: 200", "old")
+        || !answer(aged, 1, 1, "new") || !answered(aged, 3, ":status: 200", "new")) { ret finish(aged, 6); }
+    ret finish(aged, 0);
+}

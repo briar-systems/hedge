@@ -259,7 +259,9 @@ A body of 64 KiB or more is lent to the HTTP/1.1 engine as a range of its open f
 
 The proxy owns upstream selection, connection pooling, DNS refresh, health checks, retries, circuit breaking, request and response transformation, forwarded metadata, upgrade tunnelling, and backpressure.
 
-Retries are allowed only when request replay safety is known. Body buffering is never silently enabled. Each upstream attempt receives a child deadline within the request deadline.
+A request reaches its upstream as an exchange on a link (`hedge.proxy.link`), a shared connection that carries as many exchanges as its protocol does. What the protocol does for a link is a carrier: `hedge.proxy.h1` carries one exchange at a time and `hedge.proxy.h2` many. The policy in `hedge.service.proxy` sees only the exchange, and so does not know which it is. The connections of a worker stand in `hedge.proxy.links`, on a shelf for each upstream.
+
+Retries are allowed only when request replay safety is known, or when the upstream says it never looked at the request. Body buffering is never silently enabled. Each upstream attempt receives a child deadline within the request deadline.
 
 ## Cache
 

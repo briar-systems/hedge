@@ -681,8 +681,10 @@ reads slowly slows the client down. The upstream is given the body's
 `Content-Length` when the client stated its length, and a chunked body when it
 did not. A request with a transfer coding other than `chunked` is answered 501.
 
-- A request with a body is sent to one upstream only. It is never kept to be
-  sent again, so a failure is answered 502 and not retried.
+- A request with a body that an upstream may have looked at is not sent again,
+  so a failure is answered 502. It goes to another connection only when no
+  upstream has seen it, because none could be reached or an HTTP/2 upstream said
+  so, and no more than 8 KiB of its body has been read.
 - An upstream that answers before it has the whole body is relayed at once. The
   rest of the body is not sent to it, and its connection is not used again.
 - A client that stops sending is answered 408 once half of the request's
@@ -692,8 +694,8 @@ did not. A request with a transfer coding other than `chunked` is answered 501.
 ### Upstream connections
 
 A `proxy` service keeps the connections it opens to its upstreams in a pool and
-sends each later request to the same upstream over an idle one. It opens as many
-as there are requests in flight. To keep fewer in flight, name a budget on the
+sends each later request to the same upstream over an idle one. Over HTTP/1.1 it
+opens as many as there are requests in flight. To keep fewer in flight, name a budget on the
 service and set its `concurrency`. When the host has no memory or no open files
 left for another, the request is answered `503 Service Unavailable` and the idle
 ones are closed. Two settings decide how long a pooled connection is kept:
@@ -724,6 +726,32 @@ serves only the service that opened it, so each service's settings govern its
 own connections, and a reload that changes them applies to the connections
 the new generation opens.
 
+### HTTP/2 upstreams
+
+hedge speaks HTTP/1.1 to an upstream unless the service names HTTP/2, which a gRPC
+server needs:
+
+```toml
+[service.grpc]
+kind = "proxy"
+upstream = "127.0.0.1:50051"
+upstream_protocol = "h2"
+```
+
+- `upstream_protocol` is `"http/1.1"` or `"h2"`, and applies to every upstream of
+  the service. HTTP/2 is spoken in cleartext and from the first byte, so the
+  upstream has to expect it. One that doesn't fails with `response_invalid`.
+- Clients may use any version, whatever the upstream speaks.
+- Requests to one upstream share a connection, up to as many at a time as the
+  upstream takes and `server.limits.max_concurrent_streams` allows. Past that hedge
+  opens another. Each is held to `server.limits.connection_memory_bytes`, and takes
+  fewer requests where that is too little for so many.
+- A request that fails on its own costs no other. A connection the upstream closes
+  or is leaving is replaced, and requests the upstream says it never looked at are
+  sent again whatever their method.
+- A WebSocket can't be opened through such a service. Its request is passed on as
+  an ordinary one, without the upgrade.
+
 ### Failing upstreams
 
 An upstream that fails 5 requests in a row gets no more of them for 5 seconds,
@@ -740,15 +768,16 @@ Every failure is logged with `code = "upstream_failed"`, the `service`, the
 `upstream` and the `reason`. It is a warning with `retried = true` when hedge tries
 the request again, and an error when the client is left with a 502, a 503, a 504 or
 half an answer. `reused` says whether the connection had served an earlier request,
-and `detail` is what the operating system said of it, where it said anything.
+and `detail` is what the operating system said of it, or the error an HTTP/2 upstream
+gave, where either said anything.
 
 | `reason` | What happened |
 | --- | --- |
 | `connect_failed` | No connection could be opened. `detail` is often `connection refused`: nothing listens there. |
 | `connect_timed_out` | None was open in time. |
-| `closed_early` | The upstream closed the connection before its answer was whole. |
+| `closed_early` | The upstream closed the connection before its answer was whole. Over HTTP/2 it may have ended just this request: `detail` is its error, such as `refused_stream`, or `goaway` when it is leaving and never looked at the request. |
 | `connection_broken` | The connection broke off, for instance with `connection reset`. |
-| `response_invalid` | Its answer is not HTTP/1.1, or can't be passed on. |
+| `response_invalid` | Its answer is not in the protocol hedge speaks to it, or can't be passed on. |
 | `response_head_limit` | The head of its answer is past a limit, which a `response_head_refused` record names. |
 | `response_timed_out` | It had not answered in time, or stopped in the middle of its answer. |
 | `upgrade_invalid` | It agreed to a WebSocket with the wrong key. |
@@ -758,9 +787,9 @@ and `detail` is what the operating system said of it, where it said anything.
 
 A `proxy` service passes WebSockets on with nothing to configure, over every
 protocol its listener speaks. When a client asks to open one, hedge sends the
-upstream an HTTP/1.1 request with its upgrade. If the upstream agrees, hedge
-relays the bytes both ways without reading them. Any other answer reaches the
-client as an ordinary response.
+upstream an HTTP/1.1 request with its upgrade, unless the service speaks HTTP/2
+to it. If the upstream agrees, hedge relays the bytes both ways without reading
+them. Any other answer reaches the client as an ordinary response.
 
 - Over HTTP/1.1 the WebSocket takes the client's connection over. Over HTTP/2 and
   HTTP/3 it is one stream of it, opened by an extended `CONNECT` (RFC 8441, RFC

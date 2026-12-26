@@ -103,12 +103,17 @@ pub rec Attempt {
     # answer, zero for none
     stage:         usize;
     request_token: u64;
+    # a piece waits in the stage to be offered, from `staged_at` on
     staged:        bool;
+    staged_at:     usize;
     staged_length: usize;
-    staged_final:  bool;
-    # how many pieces there have been. the stage still holds the whole of the body read
-    # so far until a second one is asked for
-    pieces:           usize;
+    # all of the body has been read
+    drained: bool;
+    # pieces stand in the stage one behind the other for as long as they fit, so what an
+    # upstream never looked at can be sent again: `whole` says that the first `kept` bytes
+    # there are all that was read of the body
+    whole:            bool;
+    kept:             usize;
     body:             ResponseBody;
     owner:            *Runtime;
     registry:         *Registry;
@@ -532,17 +537,50 @@ fun build_outbound(attempt: *Attempt, active: *call.Call, runtime: *Runtime) boo
     ret !attempt.websocket.asked || websocket.ask(?attempt.websocket, ?attempt.outbound);
 }
 
+# what a request asks for, in the form a proxy gives it to an origin server (RFC 9112,
+# section 3.2): a path and query, or the asterisk
+# ---
+# ret: false for a target that has no such form, and where there is no memory for one
+fun origin_target(active: *call.Call, asked: target.Target, output: *target.Target) bool {
+    @output = asked;
+    if (asked.form == target.ORIGIN || asked.form == target.ASTERISK) { ret true; }
+    if (asked.form != target.ABSOLUTE)                                { ret false; }
+
+    # the path and all that follows it stand at the end of what the client wrote
+    if (asked.path.len != 0) {
+        val skipped: usize = asked.path.data::usize - asked.raw.data::usize;
+        @output = target.origin(view.view(asked.path.data, asked.raw.len - skipped), asked.path,
+            asked.query);
+        ret true;
+    }
+    if (asked.query.len == 0) {
+        if (call.request(active).method.kind == method.OPTIONS) { @output = target.asterisk(); }
+        or                                                      { @output = target.origin(view.view("/", 1), view.view("/", 1), view.view(nil, 0)); }
+        ret true;
+    }
+    val length: usize = asked.query.len + 2;
+    val raw:    *u8   = service.arena_bytes(active, length);
+    if (raw == nil) { ret false; }
+    raw[0] = '/';
+    raw[1] = '?';
+    memory.raw_copy(?raw[2], asked.query.data, asked.query.len);
+    @output = target.origin(view.view(raw, length), view.view(raw, 1), asked.query);
+    ret true;
+}
+
 # the request as the upstream is to get it
 # ---
 # authority: the upstream's, which is this proxy's decision and not the client's header
 # ret:       false where there is no memory for it
 fun compose(attempt: *Attempt, active: *call.Call, runtime: *Runtime, authority: str,
     request: *link.Request) bool {
-    if (!build_outbound(attempt, active, runtime)) { ret false; }
     val asked: *message.Request = call.request(active);
+    var line:  target.Target;
+    if (!build_outbound(attempt, active, runtime)
+        || !origin_target(active, asked.target, ?line)) { ret false; }
     @request = link.Request{
         method:    websocket.method_of(?attempt.websocket, asked),
-        target:    target.origin(asked.target.raw, asked.target.path, asked.target.query),
+        target:    line,
         authority: view.view(authority, str_len(authority)),
         fields:    attempt.outbound,
         body:      link.BODY_NONE,
@@ -611,9 +649,11 @@ fun fail_over(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     failed.retried = may_replay(attempt, ?failure);
     call.report_upstream(active, ?failed);
     if (failed.retried) {
-        # the first piece of a body is still in the stage, for the next upstream
-        attempt.staged = attempt.pieces != 0;
-        attempt.phase  = PHASE_SELECT;
+        # what was read of the body is still in the stage, for the next upstream
+        attempt.staged        = attempt.kept != 0 || attempt.drained;
+        attempt.staged_at     = 0;
+        attempt.staged_length = attempt.kept;
+        attempt.phase         = PHASE_SELECT;
         ret begin_attempt(attempt, active, runtime, now);
     }
 
@@ -712,7 +752,14 @@ fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatu
         }
     }
     if (!call.resolve_body(active, call.BODY_DRAIN)) { ret exchange.SERVICE_FAILED; }
-    if (!status.permits_content(call.request(active).method.kind, answer.status)) {
+    val asked: *message.Request = call.request(active);
+    if (!status.permits_content(asked.method.kind, answer.status)
+        || (!answer.has_length && link.answer_taken(?attempt.exchange))) {
+        # an answer that ended with its head does so for the client as well, which HTTP/1.1
+        # can only say with a length
+        if (asked.metadata.version.wire == message.WIRE_H1 && !service.declare_empty(active)) {
+            ret exchange.SERVICE_FAILED;
+        }
         if (service.commit(active) != message.RESPONSE_OK) { ret exchange.SERVICE_FAILED; }
         ret exchange.SERVICE_COMPLETE;
     }
@@ -795,9 +842,8 @@ fun refuse_answer(attempt: *Attempt, active: *call.Call, now: time.Instant) exch
 # only where sending it twice does what sending it once does, since this proxy never buffers
 # a body to replay it
 fun may_replay(attempt: *Attempt, failure: *link.Failure) bool {
-    if (attempt.attempts >= attempt.route.max_attempts) { ret false; }
-    val whole: bool = attempt.pieces == 0 || (attempt.pieces == 1 && attempt.request_token == 0);
-    if (attempt.replay != forward.REPLAY_SAFE && !(failure.unseen && whole)) { ret false; }
+    if (attempt.attempts >= attempt.route.max_attempts)                              { ret false; }
+    if (attempt.replay != forward.REPLAY_SAFE && !(failure.unseen && attempt.whole)) { ret false; }
     ret upstream.healthy_count(?attempt.route.pool, clock.instant()) != 0;
 }
 
@@ -835,7 +881,9 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         attempt.framing       = framing;
         attempt.request_token = 0;
         attempt.staged        = false;
-        attempt.pieces        = 0;
+        attempt.drained       = false;
+        attempt.whole         = true;
+        attempt.kept          = 0;
         arm_deadline(attempt, active, now);
         attempt.owner_call        = active;
         attempt.owner_generation  = active.exchange.generation;
@@ -854,7 +902,7 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
             attempt.phase = PHASE_SETTLED;
             ret bad_gateway(active, status.INTERNAL_SERVER_ERROR);
         }
-        if (framing != forward.FRAMING_CHUNKED) {
+        if (!forward.may_lack_body(call.request(active))) {
             ret begin_attempt(attempt, active, runtime, now);
         }
         attempt.phase = PHASE_ARRIVE;
@@ -894,9 +942,14 @@ fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
         progress = body.complete_reader(reader, attempt.request_token);
     }
     or {
-        val piece: *u8 = stage_of(attempt);
-        if (piece == nil) { ret FEED_FAILED; }
-        progress = body.read(reader, piece, stage.STAGE_BYTES);
+        val room: *u8 = stage_of(attempt);
+        if (room == nil) { ret FEED_FAILED; }
+        # the last piece has left, so the stage is free once it is full
+        if (attempt.kept == stage.STAGE_BYTES) {
+            attempt.whole = false;
+            attempt.kept  = 0;
+        }
+        progress = body.read(reader, ?room[attempt.kept], stage.STAGE_BYTES - attempt.kept);
     }
     attempt.request_token = 0;
     if (progress.status == body.PENDING) {
@@ -905,15 +958,16 @@ fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     }
     if (progress.status == body.LIMIT_REACHED)                            { ret FEED_TOO_LARGE; }
     if (progress.status != body.COMPLETE && progress.status != body.DATA) { ret FEED_FAILED; }
-    attempt.pieces        = attempt.pieces + 1;
     attempt.staged        = true;
     attempt.staged_length = 0;
-    attempt.staged_final  = true;
+    attempt.drained       = true;
     if (progress.status == body.DATA) {
+        attempt.staged_at     = attempt.kept;
+        attempt.staged_length = progress.count;
+        if (attempt.whole) { attempt.kept = attempt.kept + progress.count; }
         # the last byte of a known length ends the message with it, so an answer
         # to the whole of it never finds the request unfinished
-        attempt.staged_length = progress.count;
-        attempt.staged_final  = reader.has_length
+        attempt.drained = reader.has_length
             && reader.transferred == reader.declared_length;
     }
     arm_deadline(attempt, active, now);
@@ -925,14 +979,15 @@ fun feed(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     val gathered: Feed = gather(attempt, active, now);
     if (gathered != FEED_MOVED) { ret gathered; }
     attempt.staged = false;
-    if (!link.offer_body(?attempt.exchange, stage_of(attempt), attempt.staged_length,
-        attempt.staged_final, now)) { ret FEED_FAILED; }
+    val room: *u8 = stage_of(attempt);
+    if (!link.offer_body(?attempt.exchange, ?room[attempt.staged_at], attempt.staged_length,
+        attempt.drained, now)) { ret FEED_FAILED; }
     ret FEED_MOVED;
 }
 
-# a request may state no length and have no body, and only its end tells: HTTP/3
-# reports the end of a stream apart from the head. so the first piece is awaited
-# before an upstream is given a body to expect
+# HTTP/3 reports the end of a stream apart from the head, so only that tells a request
+# that states no length from one that has no body. the first piece of one that may have
+# none is awaited before an upstream is given a body to expect
 fun await_body(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     now: time.Instant) exchange.ServiceStatus {
     if (attempt.has_deadline && clock.between_ns(now, attempt.attempt_deadline) == 0) {
@@ -946,9 +1001,8 @@ fun await_body(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     if (gathered == FEED_FAILED) {
         ret abandon_upload(attempt, active, status.BAD_REQUEST, now);
     }
-    if (attempt.staged_final) {
+    if (attempt.kept == 0) {
         attempt.staged  = false;
-        attempt.pieces  = 0;
         attempt.framing = forward.classify_framing(call.request(active), true);
         attempt.replay  = forward.classify_replay(call.request(active), true);
     }
@@ -1190,7 +1244,7 @@ pub fun factory(context: ptr, configured: *schema.Service, handler: *service.Han
     }
     route.live = true;
     if (!add_configured_upstreams(route, registry.memory, ?configured.target,
-        links.make_shelf(links.HTTP1, reuse), runtime.limits)) { ret false; }
+        links.make_shelf(configured.upstream_protocol, reuse), runtime.limits)) { ret false; }
     val binding: *Binding = ?bindings.items[registry.len];
     registry.len     = registry.len + 1;
     binding.runtime  = runtime;
