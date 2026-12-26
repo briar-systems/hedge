@@ -37,6 +37,7 @@
 - A bearer token for the administration endpoints may be of any length (#672). One over 1017 bytes never matched.
 - **A process runs a worker for every CPU it may use, past 256 as well (#672).** On a larger machine hedge ran 256 and said nothing. `server.workers` takes up to 65536.
 - `accept_depth`, `call_memory_bytes`, a service's `memory_bytes`, a configuration's length and how deep its includes go are no longer limited (#672). They were limited to 64, 256 MiB, 16 MiB and 16.
+- `max_concurrent_streams` and `max_pipeline_depth` may be as high as a connection's memory funds (#672). They were limited to 1024 and 2. Over HTTP/3 a connection has at most 1018 requests, which is what the QUIC library has room for.
 - With QUIC, a worker takes the memory for datagrams it hands to other workers, about 1.6 MB, when it first hands one over (#672). Every worker held it from the start.
 - **Breaking: host contract 4.0 (#672).** The constants for what hosted code was limited to are gone, and with them the limits. See [Moving from version 3](doc/HOSTING.md#moving-from-version-3).
 - A worker stores as many responses at once, and reads as many off the disk, as its memory allows (#672). It was limited to 16 of each, and the process to 64.

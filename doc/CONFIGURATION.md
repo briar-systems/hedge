@@ -380,12 +380,11 @@ those opened, and `hedge_tunnels_abandoned_total` those hedge cut while their
 owner still ran them: at `tunnel_ms`, at a drain deadline, or when the
 connection failed.
 
-`server.limits.max_pipeline_depth` bounds HTTP/1 requests admitted into one
-connection before earlier responses release their slots. The default and fixed
-storage maximum are both 2. A value above 2 is rejected during validation rather
-than accepted and silently clamped. When both slots are occupied, the HTTP/1
-engine reports saturation and leaves later bytes in its bounded read buffer
-until a slot is released.
+`server.limits.max_pipeline_depth` is how many HTTP/1.1 requests hedge reads from one
+connection before it has answered the first, 2 by default. A client may send any number
+at once: hedge answers one at a time, and what it has not read waits. So a higher value
+gains little. Each request read takes its memory, and past 2 a connection also holds
+about 1 KiB for each it may read.
 
 `server.limits.max_body_bytes` is the longest request body a service may read, 16 MiB
 by default. A service may have its own, higher or lower, and 0 is none:
@@ -491,11 +490,12 @@ room the others leave.
   protocol that needs most for one. The cap bounds what a client that takes all it
   is offered keeps from the others.
 - `server.limits.max_concurrent_streams` is how many HTTP/2 or HTTP/3 requests a
-  client may have at once on one connection, 100 by default and at most 1024. It
-  is a limit and not a reservation: a connection borrows a stream's memory when
-  the stream opens and returns it when it ends. hedge never offers more streams
-  than the connection's memory funds, about 44 KiB for each over HTTP/2 and
-  77 KiB over HTTP/3, the transport's part included.
+  client may have at once on one connection, 100 by default. It is a limit and not a
+  reservation: a connection borrows a stream's memory when the stream opens and
+  returns it when it ends. hedge never offers more streams than the connection's
+  memory funds, about 44 KiB for each over HTTP/2 and 77 KiB over HTTP/3, the
+  transport's part included, so set `connection_memory_bytes` with a much higher
+  value. The HTTP/2 library keeps at most 131072, and the QUIC library 1018.
 
 A connection that may hold 2 MiB funds about 33 requests over HTTP/2 and 11 over
 HTTP/3.
