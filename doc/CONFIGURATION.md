@@ -685,8 +685,17 @@ did not. A request with a transfer coding other than `chunked` is answered 501.
   so a failure is answered 502. It goes to another connection only when no
   upstream has seen it, because none could be reached or an HTTP/2 upstream said
   so, and no more than 8 KiB of its body has been read.
-- An upstream that answers before it has the whole body is relayed at once. The
-  rest of the body is not sent to it, and its connection is not used again.
+- An upstream may answer before it has the whole body. Its answer is relayed at
+  once, and the body goes on being sent behind it, neither waiting for the other.
+  A gRPC call where both sides stream works that way.
+- An answer that is complete ends the request. What is left of the body is not
+  sent. An HTTP/1.1 connection is then not used again, and an HTTP/2 upstream is
+  told that the stream is over. An HTTP/1.1 upstream that answers with an error
+  and `Connection: close` gets no more of the body either.
+- When a client breaks its body off, or sends more than
+  `server.limits.max_body_bytes`, after the answer began, the answer breaks off too.
+- The whole exchange, streaming included, has `server.timeouts.request_ms`
+  (default 30000, 30 seconds). A service with long streams needs more.
 - A client that stops sending is answered 408 once half of the request's
   remaining time has passed with no more of the body. That does not count
   against the upstream.

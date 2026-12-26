@@ -3,7 +3,7 @@
 Hedge is a general-purpose web server, in the same role as nginx or Caddy. It serves files from disk, proxies to applications written in any language, and terminates TLS, over HTTP/1.1, HTTP/2 and HTTP/3. It is a single binary with one configuration file.
 
 - static files, with precompressed variants, byte ranges, cache rules and custom 404 pages
-- a reverse proxy with connection pooling, load balancing and WebSockets
+- a reverse proxy with connection pooling, load balancing, WebSockets and gRPC
 - virtual hosts, path routing and redirects
 - TLS certificates from files, or issued and renewed through ACME
 - a response cache in memory and on disk

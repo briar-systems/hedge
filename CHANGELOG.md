@@ -9,6 +9,8 @@
 - **A `proxy` service can speak HTTP/2 to its upstreams, which gRPC servers need (#657).** Set `upstream_protocol = "h2"` on it. It is cleartext HTTP/2 with prior knowledge. Requests share a connection up to as many as the upstream takes at once, and one the upstream says it never looked at is sent again, a POST as well. See [HTTP/2 upstreams](doc/CONFIGURATION.md#http2-upstreams).
 - Trailers pass through a `proxy` service both ways, between any two versions (#658). They were dropped, and `TE: trailers` with them. See [Proxied trailers](doc/CONFIGURATION.md#proxied-trailers).
 
+- A `proxy` service goes on sending the request's body while it relays the answer, so calls where both sides stream work, such as bidirectional gRPC (#659). The rest of the body was dropped once the upstream had begun to answer. See [Proxied request bodies](doc/CONFIGURATION.md#proxied-request-bodies).
+
 ### Changed
 
 - HTTP/3 costs less to send: 14 to 19% fewer instructions for files of 64 KB and 1 MB (#661). A packet is now built and encrypted in the buffer it leaves from.
