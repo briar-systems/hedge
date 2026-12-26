@@ -4,7 +4,8 @@
 
 ### Changed
 
-- **A configuration may have as many hosts, names, routes, services, trusted proxies and secrets as there is memory for, and values of any length (#662).** They were limited to 64 hosts with 16 names each, 64 routes and 32 services, among others, and a value to 255 bytes. A document may have 16 MiB instead of 64 KiB. A small configuration takes less memory than before, and a reload gives back all that the old one had.
+- **A configuration may have as many listeners, TLS policies, identities, hosts, names, routes, services, budgets, trusted proxies, secrets, applications and managed certificates as there is memory for, and values of any length (#662).** They were limited to 16 listeners, 64 hosts with 16 names each, 64 routes and 32 services, among others, and a value to 255 bytes. A document may have 16 MiB instead of 64 KiB. A small configuration takes less memory than before, and a reload gives back all that the old one had. A managed certificate still covers at most eight names.
+- **Breaking for a program that embeds hedge:** `service.MAX_APPLICATIONS` is gone (#662). A registry holds as many applications as the storage it is given.
 
 ### Fixed
 

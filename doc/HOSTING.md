@@ -21,7 +21,7 @@ These are the items of the host contract, by module. Types and constants from ma
 
 - `Handler`, `ServeFun`, `no_handler`, `has_handler`
 - `Lifecycle` (its optional `reload` step since 1.6), `StepFun`, `DrainFun`, `Step`, `StepStatus`, `STEP_DONE`, `STEP_PENDING`, `STEP_FAILED`, `no_lifecycle`, `has_lifecycle`
-- `Application`, `Applications`, `MAX_APPLICATIONS`, `make_applications`, `register_hosted`, `register_application`, `find_application`
+- `Application`, `Applications`, `make_applications`, `register_hosted`, `register_application`, `find_application`
 - the response helpers: `commit`, `commit_bodyless`, `respond`, `respond_with_bytes`, `respond_with_text`, `add_field`, `arena_bytes`, `arena_number`, `text_view`
 
 **`hedge.dispatch.call`: one request, as a handler sees it**
@@ -203,7 +203,7 @@ service.make_applications(?registry, ?slots[0], 1);
 service.register_hosted(?registry, "site", handler, hosted, memory_bytes);
 ```
 
-A registry holds at most `service.MAX_APPLICATIONS` (32), and each name at most once. A configuration routes to an application by naming it as the `application` of a service whose `kind` is `application`, whatever the framework (see [CONFIGURATION.md](CONFIGURATION.md)). A configuration that names an unregistered application fails with `no application is registered under this name`, at startup or at a reload.
+A registry holds as many applications as the storage the program gives it, and each name at most once. A configuration routes to an application by naming it as the `application` of a service whose `kind` is `application`, whatever the framework (see [CONFIGURATION.md](CONFIGURATION.md)). A configuration that names an unregistered application fails with `no application is registered under this name`, at startup or at a reload.
 
 `memory_bytes` is the request memory each request to the application may hold, or zero for the server's `call_memory_bytes`. A service's own `memory_bytes` overrides it. See [Request memory](CONFIGURATION.md#request-memory).
 

@@ -31,9 +31,12 @@ use telemetry_health: hedge.telemetry.health;
 use hedge_timer:      hedge.timer;
 use http.core.message;
 use A: std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.time;
-use io_wake: std.io.wake;
+use io_error:      std.io.error;
+use io_wake:       std.io.wake;
+use secret_memory: std.memory.secret;
 use std.net.ip;
 use std.system.panic;
 use std.types.bool.bool;
@@ -111,9 +114,20 @@ fun empty_list() LiveList {
     ret LiveList{head: NO_SLOT, tail: NO_SLOT, count: 0};
 }
 
+# ---
+# memory:    holds the budgets, as many as the generation has, and `listeners`
+# listeners: the budget each listener's connections are charged to, by its index
 rec BudgetGeneration {
-    set:     budget.Set;
-    storage: [schema.MAX_BUDGETS]budget.Budget;
+    memory:    arena.Arena;
+    set:       budget.Set;
+    listeners: *usize;
+}
+
+# one QUIC listener this worker serves
+rec QuicPump {
+    listener: usize;
+    handle:   quic_runtime.PumpHandle;
+    storage:  quic_runtime.PumpStorage;
 }
 
 fun timeout_nanoseconds(milliseconds: u64, output: *u64) bool {
@@ -226,19 +240,22 @@ pub rec Runtime {
     teardown_failures:  u64;
     budget_generations: [2]BudgetGeneration;
     active_budgets:     *budget.Set;
+    listener_budgets:   *usize;
     queued:             u64;
     expired:            u64;
     # connection turns taken, which an idle connection must not add to
     drives: u64;
     # poll turns taken and audits run, which debug builds use to pace the audit
-    polls:            u64;
-    audits:           u64;
-    quic:             *quic_runtime.Runtime;
-    quic_storages:    *quic_runtime.PumpStorage;
-    quic_handles:     [schema.MAX_LISTENERS]quic_runtime.PumpHandle;
-    quic_handle_live: [schema.MAX_LISTENERS]bool;
-    quic_count:       usize;
-    quic_released:    bool;
+    polls:  u64;
+    audits: u64;
+    quic:   *quic_runtime.Runtime;
+    # what is kept of the listeners, which stay as they are until a restart: the TLS
+    # policy of each, by its index, and a pump for each that is QUIC
+    listener_memory:   arena.Arena;
+    listener_policies: *usize;
+    quic_pumps:        *QuicPump;
+    quic_count:        usize;
+    quic_released:     bool;
 }
 
 pub fun drives(runtime: *Runtime) u64 {
@@ -257,9 +274,20 @@ fun live_count(runtime: *Runtime) usize {
     ret count;
 }
 
+# the budget a listener names, or none
+fun named_budget(budgets: *budget.Set, configured: *schema.Listener) usize {
+    if (configured.budget.len == 0) { ret budget.NO_BUDGET; }
+    ret budget.find(budgets, schema.text(?configured.budget));
+}
+
 fun configure_budgets(target: *BudgetGeneration, graph: *schema.Graph) bool {
-    if (target == nil || graph == nil || !budget.make(?target.set,
-        ?target.storage[0], schema.MAX_BUDGETS)) { ret false; }
+    if (target == nil || graph == nil) { ret false; }
+    var budgets: *budget.Budget = nil;
+    hedge_storage.renew_region(?target.memory);
+    if (!hedge_storage.region_table[budget.Budget](?target.memory, graph.budget_count, ?budgets)
+        || !hedge_storage.region_table[usize](?target.memory, graph.listener_count,
+        ?target.listeners)
+        || !budget.make(?target.set, budgets, graph.budget_count)) { ret false; }
     var i: usize = 0;
     for (i < graph.budget_count) {
         val configured: *schema.Budget = ?graph.budgets[i];
@@ -270,6 +298,11 @@ fun configure_budgets(target: *BudgetGeneration, graph: *schema.Graph) bool {
             timeout_ns,
             configured.memory_bytes) == budget.NO_BUDGET) { ret false; }
         i = i + 1;
+    }
+    i = 0;
+    for (i < graph.listener_count) {
+        target.listeners[i] = named_budget(?target.set, ?graph.listeners[i]);
+        i                   = i + 1;
     }
     ret true;
 }
@@ -341,22 +374,26 @@ pub fun make(
         ?runtime.drain_timeout_ns)
         || !timeout_nanoseconds(graph.timeouts.stop_ms,
         ?runtime.stop_timeout_ns)) { ret false; }
-    runtime.queued            = 0;
-    runtime.expired           = 0;
-    runtime.polls             = 0;
-    runtime.audits            = 0;
-    runtime.teardown_failures = 0;
-    runtime.quic              = nil;
-    runtime.quic_storages     = nil;
-    runtime.quic_count        = 0;
-    runtime.quic_released     = false;
+    runtime.queued                       = 0;
+    runtime.expired                      = 0;
+    runtime.polls                        = 0;
+    runtime.audits                       = 0;
+    runtime.teardown_failures            = 0;
+    runtime.quic                         = nil;
+    runtime.quic_pumps                   = nil;
+    runtime.listener_policies            = nil;
+    runtime.listener_memory              = hedge_storage.no_region();
+    runtime.quic_count                   = 0;
+    runtime.quic_released                = false;
+    runtime.budget_generations[0].memory = hedge_storage.no_region();
+    runtime.budget_generations[1].memory = hedge_storage.no_region();
     if (!configure_budgets(?runtime.budget_generations[0], graph)
-        || !budget.make(?runtime.budget_generations[1].set,
-        ?runtime.budget_generations[1].storage[0], schema.MAX_BUDGETS)) { ret false; }
-    runtime.active_budgets = ?runtime.budget_generations[0].set;
-    runtime.current        = empty_list();
-    runtime.previous       = empty_list();
-    runtime.retiring       = 0;
+        || !budget.make(?runtime.budget_generations[1].set, nil, 0)) { ret false; }
+    runtime.active_budgets   = ?runtime.budget_generations[0].set;
+    runtime.listener_budgets = runtime.budget_generations[0].listeners;
+    runtime.current          = empty_list();
+    runtime.previous         = empty_list();
+    runtime.retiring         = 0;
     # each entry is claimed at the first deadline it holds, so an idle worker
     # holds no wheel storage until a plane has one, a reload or a shutdown lands
     runtime.drain_timer       = hedge_timer.no_handle();
@@ -366,11 +403,6 @@ pub fun make(
     runtime.plane_due         = true;
     runtime.ready_head        = NO_SLOT;
     runtime.ready_tail        = NO_SLOT;
-    var i: usize = 0;
-    for (i < schema.MAX_LISTENERS) {
-        runtime.quic_handle_live[i] = false;
-        i                           = i + 1;
-    }
     ret true;
 }
 
@@ -425,12 +457,9 @@ pub fun leave_process(runtime: *Runtime) bool {
     ret true;
 }
 
-pub fun attach_quic(runtime: *Runtime, quic: *quic_runtime.Runtime,
-    storages: *quic_runtime.PumpStorage) bool {
-    if (runtime == nil || quic == nil || storages == nil
-        || runtime.state != NEW || runtime.quic != nil) { ret false; }
+pub fun attach_quic(runtime: *Runtime, quic: *quic_runtime.Runtime) bool {
+    if (runtime == nil || quic == nil || runtime.state != NEW || runtime.quic != nil) { ret false; }
     runtime.quic          = quic;
-    runtime.quic_storages = storages;
     runtime.quic_released = false;
     ret true;
 }
@@ -537,11 +566,6 @@ fun quic_config(runtime: *Runtime, graph: *schema.Graph, index: usize,
     # with its generation
     val owned: *listener.OwnedListener = listener.active_listener(?runtime.owner, index);
     if (policy == nil || owned == nil) { ret false; }
-    var named_budget: usize = budget.NO_BUDGET;
-    if (configured.budget.len != 0) {
-        named_budget = budget.find(budgets,
-            schema.text(?configured.budget));
-    }
     val connection_config: connection.Config = connection.config_from(graph);
     val planned:           lanes.QuicPlan    = lanes.quic_plan(?graph.limits);
     @output = quic_runtime.PumpConfig{
@@ -559,7 +583,7 @@ fun quic_config(runtime: *Runtime, graph: *schema.Graph, index: usize,
         tls_policy_index:         policy_index,
         plan:                     active_plan,
         budgets:                  budgets,
-        listener_budget:          named_budget,
+        listener_budget:          named_budget(budgets, configured),
         limits:                   connection.message_limits(graph, connection_config),
         offer:                    planned.offer,
         call_memory_bytes:        connection_config.call_memory_bytes,
@@ -593,11 +617,6 @@ fun release_quic(controls: *quic_runtime.ControlView, runtime: *Runtime) bool {
     if (released != quic_runtime.OK) { ret false; }
     runtime.quic_released = true;
     runtime.quic_count    = 0;
-    var i: usize = 0;
-    for (i < schema.MAX_LISTENERS) {
-        runtime.quic_handle_live[i] = false;
-        i                           = i + 1;
-    }
     ret success;
 }
 
@@ -610,8 +629,9 @@ fun fail_start(controls: *quic_runtime.ControlView, runtime: *Runtime) bool {
     }
     runtime.state = DRAINING;
     val stopped: bool = stop_listener(runtime);
-    if (stopped) { runtime.state = STOPPED; }
-    ret released && stopped;
+    if (!stopped) { ret false; }
+    runtime.state = STOPPED;
+    ret release_storage(runtime) && released;
 }
 
 # the listener's io runtime is what a post from another thread wakes, so the
@@ -635,8 +655,14 @@ fun start_quic(controls: *quic_runtime.ControlView, runtime: *Runtime, generatio
         if (quic_served(runtime, ?graph.listeners[i])) { required = required + 1; }
         i = i + 1;
     }
-    if (required == 0)                                       { ret true; }
-    if (runtime.quic == nil || runtime.quic_storages == nil) { ret false; }
+    if (required == 0)       { ret true; }
+    if (runtime.quic == nil) { ret false; }
+    if (!hedge_storage.region_table[QuicPump](?runtime.listener_memory, required,
+        ?runtime.quic_pumps)) {
+        fail_start(controls, runtime);
+        ret false;
+    }
+
     i = 0;
     for (i < graph.listener_count) {
         val configured: *schema.Listener = ?graph.listeners[i];
@@ -658,17 +684,17 @@ fun start_quic(controls: *quic_runtime.ControlView, runtime: *Runtime, generatio
             fail_start(controls, runtime);
             ret false;
         }
+        val pump:     *QuicPump           = ?runtime.quic_pumps[runtime.quic_count];
         val attached: quic_runtime.Status = quic_runtime.attach(controls, runtime.quic,
             ?runtime.owner.network, ?owned.udp_socket, ?runtime.owner.root_scope,
-            owned.bound_endpoint, i, keys, config, ?runtime.quic_storages[i],
-            ?runtime.quic_handles[i]);
+            owned.bound_endpoint, i, keys, config, ?pump.storage, ?pump.handle);
         if (attached != quic_runtime.OK) {
             fail_start(controls, runtime);
             ret false;
         }
-        runtime.quic_handle_live[i] = true;
-        runtime.quic_count          = runtime.quic_count + 1;
-        if (quic_runtime.start(controls, runtime.quic, runtime.quic_handles[i])
+        pump.listener      = i;
+        runtime.quic_count = runtime.quic_count + 1;
+        if (quic_runtime.start(controls, runtime.quic, pump.handle)
             != quic_runtime.OK) {
             fail_start(controls, runtime);
             ret false;
@@ -700,10 +726,16 @@ pub fun start(controls: *quic_runtime.ControlView, runtime: *Runtime, generation
         fail_start(controls, runtime);
         ret false;
     }
+    hedge_storage.renew_region(?runtime.listener_memory);
+    if (!hedge_storage.region_table[usize](?runtime.listener_memory, graph.listener_count,
+        ?runtime.listener_policies)) {
+        fail_start(controls, runtime);
+        ret false;
+    }
     # a TLS listener whose policy did not load, or whose virtual hosts have no
     # certificate, must not become ready and then refuse the clients it accepts
     var i: usize = 0;
-    for (i < schema.MAX_LISTENERS) {
+    for (i < graph.listener_count) {
         val owned: *listener.OwnedListener = listener.active_listener(?runtime.owner, i);
         if (owned == nil || !owned.policy.secure) {
             i = i + 1;
@@ -720,7 +752,8 @@ pub fun start(controls: *quic_runtime.ControlView, runtime: *Runtime, generation
             fail_start(controls, runtime);
             ret false;
         }
-        i = i + 1;
+        runtime.listener_policies[i] = policy;
+        i                            = i + 1;
     }
     if (!start_quic(controls, runtime, generation, graph)) {
         schema.add_diagnostic(diagnostics, schema.ERROR, schema.SOURCE_ERROR,
@@ -740,9 +773,27 @@ pub fun start(controls: *quic_runtime.ControlView, runtime: *Runtime, generation
 
 # what this worker holds of the shared budget caps goes back for the others
 fun release_budgets(runtime: *Runtime) bool {
-    budget.leave(?runtime.budget_generations[0].set);
-    budget.leave(?runtime.budget_generations[1].set);
-    ret true;
+    var freed: bool  = true;
+    var i:     usize = 0;
+    for (i < 2) {
+        val held: *BudgetGeneration = ?runtime.budget_generations[i];
+        budget.leave(?held.set);
+        budget.make(?held.set, nil, 0);
+        freed = memory_ok(arena.dnit(?held.memory)) && freed;
+        i     = i + 1;
+    }
+    ret freed;
+}
+
+# everything the runtime still holds once its listeners are gone
+fun release_storage(runtime: *Runtime) bool {
+    ret connection.destroy_storage(?runtime.storage)
+        && release_budgets(runtime)
+        && release_pool(runtime)
+        && memory_ok(arena.dnit(?runtime.listener_memory))
+        && hedge_timer.destroy(?runtime.timers)
+        && hedge_memory.destroy(?runtime.memory)
+        && memory_ok(io_wake.dnit(?runtime.wakes));
 }
 
 # every slot must have been retired first, which is what `stop` waits for
@@ -906,7 +957,7 @@ fun admit(runtime: *Runtime, now: time.Instant) usize {
             source.listener_index);
         var policy: usize = hedge_tls.NO_POLICY;
         if (owned != nil && owned.policy.secure) {
-            policy = hedge_tls.find(schema.text(?owned.name));
+            policy = runtime.listener_policies[source.listener_index];
         }
         if (owned == nil || !connection.make(?slot.connection, runtime.next_id, runtime.generation,
             token, source, runtime.plan, runtime.active_budgets,
@@ -958,9 +1009,7 @@ fun listener_budget(runtime: *Runtime, index: usize) usize {
     if (runtime.graph == nil || index >= runtime.graph.listener_count) {
         ret budget.NO_BUDGET;
     }
-    val configured: *schema.Listener = ?runtime.graph.listeners[index];
-    if (configured.budget.len == 0) { ret budget.NO_BUDGET; }
-    ret budget.find(runtime.active_budgets, schema.text(?configured.budget));
+    ret runtime.listener_budgets[index];
 }
 
 # a connection holding a place in its budget's queue learns where it stands.
@@ -1608,6 +1657,7 @@ fun run_action(controls: *quic_runtime.ControlView, runtime: *Runtime, action: l
         if (runtime.quic == nil || runtime.quic_released) {
             if (stop_listener(runtime)) {
                 runtime.state = STOPPED;
+                ok            = release_storage(runtime) && ok;
             }
             or {
                 runtime.state = DRAINING;
@@ -1685,26 +1735,32 @@ pub fun leave_spare_budgets(runtime: *Runtime) {
     budget.leave(?spare_budgets(runtime).set);
 }
 
-# the QUIC pump updates a reload to `generation` would apply, written to
-# `updates`. false when a pump's configuration cannot be derived
-fun quic_updates(runtime: *Runtime, graph: *schema.Graph, generation: u64,
-    active_plan: *plan.Plan, budgets: *budget.Set, updates: *quic_runtime.PumpUpdate,
-    count: *usize) bool {
-    @count = 0;
+# the QUIC pump updates a reload to `generation` would apply, one for each pump, which
+# the caller gives back with `free_quic_updates`. nil when there is no memory for them or
+# a pump's configuration cannot be derived
+fun make_quic_updates(runtime: *Runtime, graph: *schema.Graph, generation: u64,
+    active_plan: *plan.Plan, budgets: *budget.Set) *quic_runtime.PumpUpdate {
+    var updates: *quic_runtime.PumpUpdate = nil;
+    val made:    err[io_error.Error]      = secret_memory.allocate_typed[quic_runtime.PumpUpdate](
+        runtime.quic_count, ?updates);
+    if (sel made.err) { ret nil; }
+
     var i: usize = 0;
-    for (i < graph.listener_count) {
-        if (runtime.quic_handle_live[i]) {
-            var config: quic_runtime.PumpConfig;
-            if (!quic_config(runtime, graph, i, generation, active_plan,
-                budgets, ?config)) { ret false; }
-            updates[@count] = quic_runtime.PumpUpdate{
-                handle: runtime.quic_handles[i], config: config
-            };
-            @count = @count + 1;
+    for (i < runtime.quic_count) {
+        val pump: *QuicPump = ?runtime.quic_pumps[i];
+        updates[i].handle = pump.handle;
+        if (!quic_config(runtime, graph, pump.listener, generation, active_plan, budgets,
+            ?updates[i].config)) {
+            free_quic_updates(runtime, updates);
+            ret nil;
         }
         i = i + 1;
     }
-    ret true;
+    ret updates;
+}
+
+fun free_quic_updates(runtime: *Runtime, updates: *quic_runtime.PumpUpdate) {
+    secret_memory.deallocate_typed[quic_runtime.PumpUpdate](updates, runtime.quic_count);
 }
 
 # whether `reload` would publish this generation, asked without changing
@@ -1744,12 +1800,13 @@ pub fun check_reload(controls: *quic_runtime.ControlView, runtime: *Runtime, gen
     }
     if (runtime.quic_count != 0) {
         if (quic_runtime.budgets_in_use(controls, runtime.quic, ?next.set)) { ret false; }
-        var updates:      [schema.MAX_LISTENERS]quic_runtime.PumpUpdate;
-        var update_count: usize = 0;
-        if (!quic_updates(runtime, graph, generation, active_plan, ?next.set,
-            ?updates[0], ?update_count)
-            || quic_runtime.check_all(controls, runtime.quic, ?updates[0], update_count)
-            != quic_runtime.OK) { ret false; }
+        val updates: *quic_runtime.PumpUpdate = make_quic_updates(runtime, graph, generation,
+            active_plan, ?next.set);
+        if (updates == nil) { ret false; }
+        val checked: quic_runtime.Status = quic_runtime.check_all(controls, runtime.quic,
+            updates, runtime.quic_count);
+        free_quic_updates(runtime, updates);
+        if (checked != quic_runtime.OK) { ret false; }
     }
     ret true;
 }
@@ -1773,12 +1830,12 @@ pub fun reload(controls: *quic_runtime.ControlView, runtime: *Runtime, generatio
         status: quic_runtime.OK, committed: false, rollback_failed: false
     };
     if (runtime.quic_count != 0) {
-        var updates:      [schema.MAX_LISTENERS]quic_runtime.PumpUpdate;
-        var update_count: usize = 0;
-        if (!quic_updates(runtime, graph, generation, active_plan, ?next.set,
-            ?updates[0], ?update_count)) { ret false; }
-        quic_result = quic_runtime.update_all(controls, runtime.quic,
-            ?updates[0], update_count);
+        val updates: *quic_runtime.PumpUpdate = make_quic_updates(runtime, graph, generation,
+            active_plan, ?next.set);
+        if (updates == nil) { ret false; }
+        quic_result = quic_runtime.update_all(controls, runtime.quic, updates,
+            runtime.quic_count);
+        free_quic_updates(runtime, updates);
         if (!quic_result.committed) {
             if (quic_result.rollback_failed) {
                 begin_shutdown(controls, runtime, clock.instant());
@@ -1795,6 +1852,7 @@ pub fun reload(controls: *quic_runtime.ControlView, runtime: *Runtime, generatio
     runtime.graph            = graph;
     runtime.generation       = generation;
     runtime.active_budgets   = ?next.set;
+    runtime.listener_budgets = next.listeners;
     runtime.configured       = connection.config_from(graph);
     runtime.limits           = connection.message_limits(graph, runtime.configured);
     runtime.drain_timeout_ns = drain_timeout_ns;
@@ -1929,12 +1987,7 @@ pub fun stop(controls: *quic_runtime.ControlView, runtime: *Runtime) bool {
                 }
                 or {
                     runtime.state = STOPPED;
-                    if (!connection.destroy_storage(?runtime.storage)
-                        || !release_budgets(runtime)
-                        || !release_pool(runtime)
-                        || !hedge_timer.destroy(?runtime.timers)
-                        || !hedge_memory.destroy(?runtime.memory)
-                        || !memory_ok(io_wake.dnit(?runtime.wakes))) {
+                    if (!release_storage(runtime)) {
                         runtime.teardown_failures = runtime.teardown_failures + 1;
                     }
                 }

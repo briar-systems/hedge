@@ -90,7 +90,7 @@ The implemented schema accepts these top-level sections:
 - bounded `telemetry` and isolated `admin` policy
 - `cache` policy and `acme` certificate management
 
-There is no limit on how many hosts, names, routes, services, upstreams and secrets a configuration has, or on how long a value is. It takes the memory it needs, and a reload gives that back once the last connection on the old configuration has closed. A configuration may have at most 16 listeners, 16 TLS policies with 8 identities each and 64 budgets. One that has more, or that there is no memory for, is refused with a diagnostic before anything is published.
+There is no limit on how many listeners, TLS policies, identities, hosts, names, routes, services, upstreams, budgets, secrets, applications and managed certificates a configuration has, or on how long a value is. It takes the memory it needs, and a reload gives that back once the last connection on the old configuration has closed. One that there is no memory for is refused with a diagnostic before anything is published.
 
 ### CONNECT routes
 
@@ -808,8 +808,9 @@ service = "acme"
 `[acme]` holds the account: the authority, how it is trusted, the contact,
 where state is stored, and `renew_before`. Each `[acme.certificate.<id>]`
 table declares one managed certificate with its `names`, `challenge` and
-`listener`, and a certificate covers up to eight names, which is what one
-durable record holds. `names`, `challenge` and `listener` directly in `[acme]`
+`listener`, and a certificate covers up to eight names, since the messages
+that obtain it have buffers of a fixed size. For the same reason `directory`
+and `contact` have at most 511 bytes and `storage` at most 384. `names`, `challenge` and `listener` directly in `[acme]`
 are refused with a message naming the table. `storage` is a
 directory the process owns: it is created with owner-only permissions and every
 file in it, including every private key, is written owner-only and replaced
@@ -840,9 +841,8 @@ challenge = "tls-alpn-01"
 names = ["shop.example"]
 ```
 
-An id is 1 to 48 of `a-z`, `0-9`, `-` and `_`. Up to sixteen certificates are
-managed, and a configuration that declares more is refused at load, as is one
-that names the same domain in two certificates.
+An id is 1 to 48 of `a-z`, `0-9`, `-` and `_`. A
+configuration that names the same domain in two certificates is refused at load.
 
 All of them are one ACME account, whose key is `account.key` at the storage
 root. Each certificate keeps its record and keys in a directory of its own,
@@ -1136,7 +1136,7 @@ key = "/run/secrets/db"
 database = "db-password"
 ```
 
-`[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, from 1 to 64 printable characters without spaces, and each value names a `[secret]` declaration. An application holds at most 16 grants, and a configuration at most 32 sections. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
+`[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, from 1 to 64 printable characters without spaces, and each value names a `[secret]` declaration. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
 
 Every generation resolves the secrets it grants before it is published, into secret-welded memory, and a secret that cannot be resolved refuses the generation.
 

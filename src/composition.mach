@@ -6,6 +6,7 @@
 # service generations and plans (`hedge.worker`). this module builds both and
 # tears them down in one order.
 
+use hedge.acme.challenge;
 use hedge.acme.handler;
 use hedge.acme.keys;
 use acme:         hedge.acme.manager;
@@ -33,18 +34,21 @@ use hedge.secret_file;
 use hedge.serve;
 use hedge.service;
 use hedge.settings;
+use hedge_storage: hedge.storage;
 use hedge.task;
 use hedge.telemetry;
 use telemetry_production: hedge.telemetry.production;
 use telemetry_tasks:      hedge.telemetry.tasks;
 use hedge.worker;
 use std.allocator;
+use std.allocator.arena;
 use std.chrono.time;
 use std.crypto.hash.siphash;
 use std.net.ip;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
@@ -126,7 +130,7 @@ pub rec Runtime {
     # listener policy it is installed into
     certificates:         *acme.Manager;
     alpn_challenges:      *tlsalpn.Alpn;
-    certificate_policies: [schema.MAX_ACME_CERTIFICATES]usize;
+    certificate_policies: *usize;
     certificate_count:    usize;
     # how many managers opened, which is how many close
     certificates_opened: usize;
@@ -145,9 +149,14 @@ pub rec Runtime {
     # QUIC listeners (hedge.protocol.quic.keys), made only when one is configured
     steering:   steering.Board;
     quic_keyed: bool;
+    # what the process keeps for its life of the configuration it started with, which
+    # goes with its generation: a table for each of the listeners and of the managed
+    # certificates, none of which changes without a restart
+    startup:        arena.Arena;
+    listener_count: usize;
     # why the last reload kept each filed QUIC listener's keys, nil where it
     # took its key file
-    quic_keys_kept:  [schema.MAX_LISTENERS]str;
+    quic_keys_kept:  *str;
     connections:     process_admission.Shared;
     handshakes:      process_admission.Shared;
     unproven:        process_admission.Shared;
@@ -159,9 +168,9 @@ pub rec Runtime {
     caps_live:    bool;
     # the address each listener's first worker bound, which the other workers
     # bind again beside it
-    endpoints: [schema.MAX_LISTENERS]ip.Endpoint;
+    endpoints: *ip.Endpoint;
     # every listener as the first worker bound it, recorded once it serves
-    bound:       [schema.MAX_LISTENERS]Bound;
+    bound:       *Bound;
     bound_count: usize;
     # every worker, allocated at start and owned for the process lifetime
     workers:        *worker.Worker;
@@ -254,8 +263,6 @@ fun make_caps(runtime: *Runtime, configured: *schema.Graph, generation_id: u64,
         handoff.destroy_board(?runtime.board);
         ret false;
     }
-    runtime.budget_pools[1].generation = 0;
-    runtime.budget_pools[1].count      = 0;
     if (!make_quic_caps(runtime, configured, workers)) {
         process_admission.destroy_shared(?runtime.connections);
         process_admission.destroy_shared(?runtime.handshakes);
@@ -286,15 +293,10 @@ fun make_quic_caps(runtime: *Runtime, configured: *schema.Graph, workers: usize)
 # is diagnosed against the listener
 fun file_quic_keys(runtime: *Runtime, configured: *schema.Graph,
     diagnostics: *schema.Diagnostics) bool {
-    var i: usize = 0;
-    for (i < schema.MAX_LISTENERS) {
-        runtime.quic_keys_kept[i] = nil;
-        i                         = i + 1;
-    }
     if (!runtime.quic_keyed) { ret true; }
-    val now_ns: u64  = clock.monotonic_ns();
-    var ok:     bool = true;
-    i = 0;
+    val now_ns: u64   = clock.monotonic_ns();
+    var ok:     bool  = true;
+    var i:      usize = 0;
     for (i < configured.listener_count) {
         val listener: *schema.Listener = ?configured.listeners[i];
         if (listener.transport == schema.TRANSPORT_QUIC && listener.quic_keys.len > 0) {
@@ -447,8 +449,15 @@ fun close_process(runtime: *Runtime, report: *worker.StopReport) {
             quic_keys.destroy();
             runtime.quic_keyed = false;
         }
+        val first:  bool = allowance.destroy_budget_pools(?runtime.budget_pools[0]);
+        val second: bool = allowance.destroy_budget_pools(?runtime.budget_pools[1]);
+        if (!first || !second) { report.cleanup_failures = report.cleanup_failures + 1; }
         runtime.caps_live = false;
     }
+    runtime.listener_count = 0;
+    runtime.bound_count    = 0;
+    val kept: err[allocator.Error] = arena.dnit(?runtime.startup);
+    if (sel kept.err) { report.cleanup_failures = report.cleanup_failures + 1; }
 }
 
 fun fail(runtime: *Runtime, controls: *worker.Controls, status: worker.StartStatus,
@@ -590,6 +599,30 @@ pub fun certificate(runtime: *Runtime, index: usize) *acme.Manager {
     ret ?runtime.certificates[index];
 }
 
+# how many applications a program may register, which need not have done so yet
+fun hosted_capacity(registry: *service.Applications) usize {
+    if (registry == nil) { ret 0; }
+    ret registry.capacity;
+}
+
+# the tables of what stays as it is until a restart
+fun keep_startup(runtime: *Runtime, configured: *schema.Graph) bool {
+    hedge_storage.renew_region(?runtime.startup);
+    runtime.listener_count = configured.listener_count;
+    var tables: **challenge.Http01 = nil;
+    if (!hedge_storage.region_table[*challenge.Http01](?runtime.startup,
+        configured.acme.certificate_count, ?tables)) { ret false; }
+    handler.make(?runtime.challenge_binding, tables, configured.acme.certificate_count);
+    ret hedge_storage.region_table[str](?runtime.startup, configured.listener_count,
+        ?runtime.quic_keys_kept)
+        && hedge_storage.region_table[ip.Endpoint](?runtime.startup, configured.listener_count,
+        ?runtime.endpoints)
+        && hedge_storage.region_table[Bound](?runtime.startup, configured.listener_count,
+        ?runtime.bound)
+        && hedge_storage.region_table[usize](?runtime.startup, configured.acme.certificate_count,
+        ?runtime.certificate_policies);
+}
+
 # what the process owns, and `workers` workers that own nothing yet. each
 # worker is brought up by `start_worker`, on whichever thread will run it
 pub fun start_process(runtime: *Runtime, heap: *allocator.Allocator,
@@ -615,26 +648,31 @@ pub fun start_process(runtime: *Runtime, heap: *allocator.Allocator,
     runtime.telemetry_live      = false;
     runtime.hosted_live         = false;
     runtime.event_count         = 0;
-    handler.reset(?runtime.challenge_binding);
-    runtime.workers      = nil;
-    runtime.worker_count = 0;
-    runtime.bound_count  = 0;
+    runtime.workers             = nil;
+    runtime.worker_count        = 0;
+    runtime.bound_count         = 0;
+    runtime.budget_pools[0]     = allowance.no_budget_pools();
+    runtime.budget_pools[1]     = allowance.no_budget_pools();
+    runtime.startup             = hedge_storage.no_region();
+    runtime.caps_live           = false;
+    if (!keep_startup(runtime, configured)) {
+        ret fail(runtime, nil, worker.START_RUNTIME, "there is no memory for the listeners");
+    }
     # no fallback: a table placed by a guessable key is one a peer can flood
     val key: opt[siphash.Key] = options.entropy();
     if (!(sel key.some)) {
-        ret worker.failed(worker.START_RUNTIME, ENTROPY_UNAVAILABLE);
+        ret fail(runtime, nil, worker.START_RUNTIME, ENTROPY_UNAVAILABLE);
     }
     runtime.key = key.some;
 
     val worker_memory: res[*worker.Worker, allocator.Error] =
         allocator.allocate[worker.Worker](heap, workers);
     if (sel worker_memory.err) {
-        ret worker.failed(worker.START_RUNTIME, "worker allocation failed");
+        ret fail(runtime, nil, worker.START_RUNTIME, "worker allocation failed");
     }
-    runtime.workers   = worker_memory.ok;
-    runtime.caps_live = false;
+    runtime.workers = worker_memory.ok;
     if (!make_caps(runtime, configured, generation_id, workers)) {
-        ret worker.failed(worker.START_CONFIG, "admission caps could not be constructed");
+        ret fail(runtime, nil, worker.START_CONFIG, "admission caps could not be constructed");
     }
     if (!file_quic_keys(runtime, configured, diagnostics)) {
         ret fail(runtime, nil, worker.START_CONFIG, "a QUIC listener's key file was refused");
@@ -677,11 +715,11 @@ pub fun start_process(runtime: *Runtime, heap: *allocator.Allocator,
     }
 
     if (!telemetry_production.make(?runtime.observability, heap, configured, workers,
-        options.providers, options.telemetry, diagnostics)) {
+        hosted_capacity(options.applications), options.providers, options.telemetry, diagnostics)) {
         ret fail(runtime, nil, worker.START_CONFIG, "telemetry could not be constructed");
     }
     runtime.telemetry_live = true;
-    if (!observe.open(?runtime.observability.runtime)) {
+    if (!observe.open(?runtime.observability.runtime, options.applications)) {
         ret fail(runtime, nil, worker.START_RUNTIME, "hosted telemetry could not be opened");
     }
     if (options.tasks != nil && runtime.observability.runtime.metrics_enabled
@@ -698,7 +736,15 @@ pub fun start_process(runtime: *Runtime, heap: *allocator.Allocator,
         }
     }
 
-    hedge_tls.reset();
+    var secured: usize = 0;
+    i = 0;
+    for (i < configured.listener_count) {
+        if (configured.listeners[i].tls_policy.len != 0) { secured = secured + 1; }
+        i = i + 1;
+    }
+    if (!hedge_tls.reset(secured, configured.acme.certificate_count)) {
+        ret fail(runtime, nil, worker.START_RUNTIME, "there is no memory for the TLS policies");
+    }
     runtime.tls_live = true;
     var listener_index: usize = 0;
     for (listener_index < configured.listener_count) {
@@ -749,7 +795,7 @@ pub fun start_worker(runtime: *Runtime, index: usize, controls: *worker.Controls
     }
     # the first worker resolves every address, and the rest bind what it bound
     var placed: *ip.Endpoint = nil;
-    if (index != 0) { placed = ?runtime.endpoints[0]; }
+    if (index != 0) { placed = runtime.endpoints; }
     # the worker's recordings belong to it, beside the store every worker shares
     if (runtime.cache_live && current.recording == nil) {
         if (!http_cache.make_recorders(?current.cache_recorders, runtime.caching,
@@ -769,14 +815,15 @@ pub fun start_worker(runtime: *Runtime, index: usize, controls: *worker.Controls
     if (started.status != worker.START_OK || index != 0) { ret started; }
     if (!record_bound(runtime, current)) {
         ret worker.failed(worker.START_RUNTIME,
-            "a listener's bound address could not be read");
+            "a listener's bound address could not be recorded");
     }
     ret started;
 }
 
 # record what the first worker's listeners bound, on its own thread once it
 # serves and before any other worker starts, which binds the same addresses.
-# false when an IP listener's socket could not say where it is bound
+# false when an IP listener's socket could not say where it is bound, or there is no
+# memory to say it in
 fun record_bound(runtime: *Runtime, first: *worker.Worker) bool {
     runtime.bound_count = 0;
     var i: usize = 0;
@@ -784,14 +831,13 @@ fun record_bound(runtime: *Runtime, first: *worker.Worker) bool {
         val configured: *schema.Listener = ?runtime.graph.listeners[i];
         val entry:      *Bound           = ?runtime.bound[i];
         var unbound:    ip.Endpoint;
-        entry.name      = configured.name;
         entry.transport = configured.transport;
         entry.protocols = configured.protocols;
         entry.secure    = configured.tls_policy.len != 0;
         entry.address   = unbound;
-        schema.clear_text(?entry.local);
+        if (!schema.keep_text(?runtime.startup, ?entry.name, ?configured.name)) { ret false; }
         if (configured.transport == schema.TRANSPORT_LOCAL) {
-            entry.local = configured.address;
+            if (!schema.keep_text(?runtime.startup, ?entry.local, ?configured.address)) { ret false; }
         }
         or {
             val owned: *listener.OwnedListener = listener.active_listener(
@@ -983,7 +1029,7 @@ fun rotate_quic_keys(runtime: *Runtime, configured: *schema.Graph) {
 # why the last reload kept listener `index`'s key file keys rather than take its
 # file, or nil when it took it or has none
 pub fun quic_keys_kept(runtime: *Runtime, index: usize) str {
-    if (runtime == nil || index >= schema.MAX_LISTENERS) { ret nil; }
+    if (runtime == nil || index >= runtime.listener_count) { ret nil; }
     ret runtime.quic_keys_kept[index];
 }
 
