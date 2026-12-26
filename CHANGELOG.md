@@ -4,6 +4,7 @@
 
 ### Added
 
+- A service may limit how long a whole request takes with `total_ms`, and how slowly a client may send a body or take an answer with `min_body_bytes_per_second` and `min_response_bytes_per_second` (#675). None is set by default. A client's speed is judged only by the time in which hedge waited for it. See [Request timeouts](doc/CONFIGURATION.md#request-timeouts).
 - `hedge_requests_closed_memory_total` counts the requests ended for the memory of others, and the `memory_exhausted` record names them as `closed_requests` (#674). The minimum `telemetry.metric_series` is now 54.
 
 ### Changed

@@ -619,6 +619,37 @@ client likes, and hedge doesn't take that for a slow client when
 and a client that doesn't take what there is of its answer is slow whatever the service's
 time is.
 
+Three more settings of a service limit what `request_ms` leaves open. None is set by
+default, and 0 is none:
+
+```toml
+[service.upload]
+kind = "proxy"
+upstream = "127.0.0.1:9001"
+total_ms = 600000
+min_body_bytes_per_second = 1000
+min_response_bytes_per_second = 1000
+```
+
+- `total_ms` is the longest that a whole request may take, from when its head has arrived
+  until the last of its answer has left. It counts whatever moves, so it also cuts a
+  download, an event stream or a gRPC call that is going well once that time is over. Set
+  it on a service that streams only if its streams are to be started again that often.
+- `min_body_bytes_per_second` is how fast a client has to send the body of a request, and
+  `min_response_bytes_per_second` how fast it has to take the answer. Each is judged by all
+  that has moved over all the time in which hedge waited for the client, and not before
+  that is a second. Time in which the service, an upstream or the disk is waited for does
+  not count, and neither does a stream with nothing to send. Requests that share a
+  connection share the time, so a client is not slow for asking for much at once. With
+  `request_ms = 0` a body that does not state its length may be silent, so
+  `min_body_bytes_per_second` does not hold for it.
+
+A request past one of them ends as one past `request_ms` does. A `proxy` service still
+answers where it has not begun to: 408 where the client was to send more, and otherwise 504.
+The log names the request that was cut with `code = "total_time"` or `"client_too_slow"`,
+and neither counts as a failure of the upstream that was answering. They do not hold for a
+WebSocket or another tunnel, which has `tunnel_ms`.
+
 A connection to an upstream that is not made, or over HTTP/2 not spoken on, within
 `server.timeouts.handshake_ms` is given up whatever the service's time is.
 
