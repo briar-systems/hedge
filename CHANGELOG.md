@@ -5,12 +5,12 @@
 ### Added
 
 - **A `proxy` service passes WebSockets on (#642).** A client's request to open one over HTTP/1.1, in cleartext or over TLS, reaches the upstream with its upgrade, and once the upstream agrees hedge relays the two connections until both have ended. They were answered as ordinary requests before. There is nothing to configure. `server.timeouts.tunnel_ms` and `drain_ms` apply to them, and the `hedge_tunnels_*` metrics count them. See [WebSockets](doc/CONFIGURATION.md#websockets).
+- **A service can compress its responses with gzip as it sends them (#643).** `compress = true` turns it on for a service of any kind, with `compress_types` and `compress_min_bytes` to choose what is compressed. A response that is produced bit by bit, such as server-sent events, still arrives as it is produced. It is off by default, because it costs CPU and because compressing a response that holds a secret beside something an attacker chose can leak the secret (BREACH). [Compression](doc/CONFIGURATION.md#compression) says when not to use it.
 - Host contract 2.1: `TunnelOwner.release` tells an owner when hedge is done with its tunnel, for state that is not in the request's arena. It may be left out (#642).
 
 ### Fixed
 
 - A request that asks to upgrade is never answered from the cache (#642).
-
 - **A few failed requests no longer take a service's only upstream out for everyone (#647).** After 5 failures in a row a worker answered 502 for 5 seconds without trying the upstream, so one page of an application that timed out could take the whole site down. An upstream is now only left out while another one can serve instead.
 - **A proxy no longer answers 503 when more than 8 requests are in flight on a worker (#644).** Each worker had 8 places for upstream connections and refused every request past them, so on a host with 16 CPUs a slow upstream saw at most 128 requests at a time. Connections are now opened as requests need them, up to what the host's memory and open files allow. A route also stopped at 256 requests in flight on a worker and an upstream at 64, which is gone too. A budget's `concurrency` remains the way to set a limit.
 - A turn of a worker costs what the upstream connections that moved cost, and not what all of them would (#644).

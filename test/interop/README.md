@@ -29,6 +29,9 @@ material only.
 identity and no default, so an unmatched server name is refused rather than
 served somebody else's certificate.
 
+`compress.toml` serves `api.example.com` over TLS and QUIC from a fixed response, files,
+the origin and the cache, each compressed for a client that takes gzip.
+
 `shutdown.toml` binds one cleartext listener with a 300ms drain deadline, short
 enough that a shutdown with a peer still holding a request open reaches the
 deadline within the life of a test.
@@ -58,6 +61,15 @@ Serving:
 - the same 156000-byte response over HTTP/3, compared byte for byte
 - six requests multiplexed on one HTTP/2 connection, two of them large
 - twenty requests on one HTTP/1.1 connection
+
+Compression, each over HTTP/1.1, HTTP/2 and HTTP/3:
+
+- a fixed, a static, a proxied and a cached response decode to what a client without
+  gzip gets, byte for byte
+- each of three server-sent events can be decoded when the origin sends it
+- a response that broke off at the origin fails, and its body is not a whole gzip member
+- a short response, a range and a file with a `.gz` sibling are left as they are
+- HEAD, and a revalidation with the entity tag of the compressed form
 
 Credential selection:
 

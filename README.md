@@ -7,10 +7,9 @@ Hedge is a general-purpose web server, in the same role as nginx or Caddy. It se
 - virtual hosts, path routing and redirects
 - TLS certificates from files, or issued and renewed through ACME
 - a response cache in memory and on disk
+- gzip compression of responses as they are sent, for the services that ask for it
 - configuration reloads and shutdowns that let open requests finish
 - structured logs, metrics and health checks
-
-It doesn't compress responses on the fly or speak FastCGI.
 
 Hedge is written in [Mach](https://github.com/briar-systems/mach), down to TLS, QUIC and HTTP, with no C library for any of them. You don't need Mach to run it, but an application written in Mach can be [built into the server](doc/HOSTING.md) instead of running behind it.
 
