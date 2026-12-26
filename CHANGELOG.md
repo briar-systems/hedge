@@ -6,6 +6,10 @@
 
 - **A configuration may have as many hosts, names, routes, services, trusted proxies and secrets as there is memory for, and values of any length (#662).** They were limited to 64 hosts with 16 names each, 64 routes and 32 services, among others, and a value to 255 bytes. A document may have 16 MiB instead of 64 KiB. A small configuration takes less memory than before, and a reload gives back all that the old one had.
 
+### Fixed
+
+- **A `proxy` service may name any number of upstreams (#655).** Past 16, or with an address over 63 characters, it was refused with nothing to say why.
+
 ## [0.35.2] - 2026-12-26
 
 ### Fixed
