@@ -88,13 +88,12 @@ pub val RELEASE_OK:      ReleaseStatus = 1;
 pub val RELEASE_PENDING: ReleaseStatus = 2;
 pub val RELEASE_FAILED:  ReleaseStatus = 3;
 
-# the connection deadlines the engine enforces, from the listener's timeouts
+# the connection deadlines the engine enforces, from the listener's timeouts. when a
+# request has taken too long is its driver's to say, and when a write has its connection's
 pub rec Timeouts {
-    header_ns:  u64;
-    request_ns: u64;
-    idle_ns:    u64;
-    write_ns:   u64;
-    linger_ns:  u64;
+    header_ns: u64;
+    idle_ns:   u64;
+    linger_ns: u64;
 }
 
 pub rec Session {
@@ -258,9 +257,9 @@ pub fun config_from(limits: message.Limits, max_streams: usize,
     configured.connection_lane            = hedge_memory.LANE_IO;
     configured.data_lane                  = hedge_memory.LANE_RECEIVE;
     configured.header_timeout_ns          = timeouts.header_ns;
-    configured.request_timeout_ns         = timeouts.request_ns;
+    configured.request_timeout_ns         = 0;
     configured.idle_timeout_ns            = timeouts.idle_ns;
-    configured.write_timeout_ns           = timeouts.write_ns;
+    configured.write_timeout_ns           = 0;
     configured.linger_timeout_ns          = timeouts.linger_ns;
     # a connection lives until its peer closes it or a configured timeout ends
     # it, never for a fixed lifetime (#294)
@@ -304,7 +303,7 @@ fun measured_config(asked: field.Limits, answered: field.Limits,
     limits.request_fields  = asked;
     limits.response_fields = answered;
     ret config_from(limits, max_streams,
-        Timeouts{header_ns: 1, request_ns: 1, idle_ns: 1, write_ns: 1});
+        Timeouts{header_ns: 1, idle_ns: 1});
 }
 
 # starts a session on a transport
@@ -444,6 +443,15 @@ fun wire_closed(session: *Session, request: *driver.Request) bool {
     ret stream == nil || stream.state == engine_h2.STREAM_CLOSED;
 }
 
+# frames stay in the write buffer until the write that carries them has ended, and a head
+# waits ahead of it for room
+fun wire_holds(session: *Session, request: *driver.Request) bool {
+    val stream: *engine_h2.Stream = stream_of(session, request);
+    ret stream != nil && (stream.staged || stream.moved
+        || (session.engine.header_output_active
+        && session.engine.header_output_stream == request.id::u32));
+}
+
 fun wire_carry(session: *Session, request: *driver.Request) bool {
     ret engine_h2.open_tunnel(?session.engine, request.id::u32, request.generation);
 }
@@ -471,6 +479,7 @@ val WIRE: driver.Wire[Session] = driver.Wire[Session]{
     reset:       wire_reset,
     closed:      wire_closed,
     carry:       wire_carry,
+    holds:       wire_holds,
     release:     wire_release,
 };
 
@@ -531,14 +540,14 @@ fun open_request(session: *Session, event: engine_h2.Event, now: time.Instant) S
 }
 
 # the engine holds the bytes until a turn reads them
-fun apply_data(session: *Session, event: engine_h2.Event) Step {
+fun apply_data(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
     val request: *driver.Request = request_for(session, event.stream_id);
     ready(session, request);
     if (request == nil || !driver.wants(request)) {
         engine_h2.skip_data(?session.engine, event.stream_id);
     }
     if (request != nil) {
-        driver.arrived(request);
+        driver.arrived(request, now);
         if (event.end_stream) { driver.ended(request); }
     }
     ret STEP_PROGRESS;
@@ -546,7 +555,7 @@ fun apply_data(session: *Session, event: engine_h2.Event) Step {
 
 # the end of a request's body, with its trailers when it has any. their fields stay
 # where they are until the stream is released
-fun apply_end(session: *Session, event: engine_h2.Event) Step {
+fun apply_end(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
     val request: *driver.Request = request_for(session, event.stream_id);
     ready(session, request);
     var taken: bool = true;
@@ -559,6 +568,7 @@ fun apply_end(session: *Session, event: engine_h2.Event) Step {
         && event.kind == engine_h2.EVENT_TRAILERS) { ret STEP_ERROR; }
     if (request == nil) { ret STEP_PROGRESS; }
     if (taken) {
+        driver.arrived(request, now);
         driver.ended(request);
         ret STEP_PROGRESS;
     }
@@ -595,9 +605,9 @@ fun apply(session: *Session, event: engine_h2.Event, now: time.Instant) Step {
         || event.kind == engine_h2.EVENT_REQUEST_OVERSIZED) {
         ret open_request(session, event, now);
     }
-    if (event.kind == engine_h2.EVENT_DATA) { ret apply_data(session, event); }
+    if (event.kind == engine_h2.EVENT_DATA) { ret apply_data(session, event, now); }
     if (event.kind == engine_h2.EVENT_STREAM_END
-        || event.kind == engine_h2.EVENT_TRAILERS) { ret apply_end(session, event); }
+        || event.kind == engine_h2.EVENT_TRAILERS) { ret apply_end(session, event, now); }
     if (event.kind == engine_h2.EVENT_STREAM_RESET
         || event.kind == engine_h2.EVENT_STREAM_ERROR) {
         val request: *driver.Request = request_for(session, event.stream_id);
@@ -667,7 +677,15 @@ fun send_next(session: *Session, now: time.Instant) driver.Turn {
 fun pump_streams(session: *Session, now: time.Instant) driver.Turn {
     var moved: u32 = engine_h2.moved_stream(?session.engine);
     for (moved != engine_h2.NO_STREAM) {
-        ready(session, request_for(session, moved));
+        val request: *driver.Request = request_for(session, moved);
+        if (request != nil) {
+            driver.left(request, now);
+            # one whose last bytes have left is to be settled, and the others have no use
+            # for a turn
+            if (driver.answered(request) || wire_closed(session, request)) {
+                ready(session, request);
+            }
+        }
         moved = engine_h2.moved_stream(?session.engine);
     }
     if (!session.engine.header_output_active) { table.unpark[driver.Request](?session.streams); }
@@ -924,11 +942,11 @@ test session_table__grows_without_moving {
 }
 
 test config_from__stream_bound_and_timeouts {
-    val timeouts: Timeouts = Timeouts{header_ns: 1, request_ns: 2, idle_ns: 3,
-        write_ns: 4, linger_ns: 5};
+    val timeouts: Timeouts = Timeouts{header_ns: 1, idle_ns: 3,
+        linger_ns: 5};
     val configured: engine_h2.Config = config_from(message.limits_default(), 1, timeouts);
-    if (configured.header_timeout_ns != 1 || configured.request_timeout_ns != 2
-        || configured.idle_timeout_ns != 3 || configured.write_timeout_ns != 4
+    if (configured.header_timeout_ns != 1 || configured.request_timeout_ns != 0
+        || configured.idle_timeout_ns != 3 || configured.write_timeout_ns != 0
         || configured.linger_timeout_ns != 5) { ret 3; }
     # no fixed lifetime (#294)
     if (configured.total_timeout_ns != 0) { ret 4; }

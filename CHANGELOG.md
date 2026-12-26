@@ -4,6 +4,7 @@
 
 ### Added
 
+- A service may set its own `request_ms`, and 0 for none, for event streams and calls that are silent for long (#669). See [Request timeouts](doc/CONFIGURATION.md#request-timeouts).
 - **WebSockets open over HTTP/2 and HTTP/3 (#660).** A client may ask for one with an extended `CONNECT` (RFC 8441, RFC 9220), which hedge now says it takes. A `proxy` service asks its upstream for an ordinary HTTP/1.1 upgrade, so nothing changes for the upstream, and there is nothing to configure. Each WebSocket is one stream among the connection's others, and a slow one holds up no other. Timeouts, drains, metrics and memory limits hold as they do over HTTP/1.1. See [WebSockets](doc/CONFIGURATION.md#websockets).
 - Host contract 2.2: `call.tunnel` works for an extended `CONNECT` on HTTP/2 and HTTP/3, with the same `TunnelOwner` (#660). See [Upgrades](doc/HOSTING.md#upgrades).
 - **A `proxy` service can speak HTTP/2 to its upstreams, which gRPC servers need (#657).** Set `upstream_protocol = "h2"` on it. It is cleartext HTTP/2 with prior knowledge. Requests share a connection up to as many as the upstream takes at once, and one the upstream says it never looked at is sent again, a POST as well. See [HTTP/2 upstreams](doc/CONFIGURATION.md#http2-upstreams).
@@ -12,6 +13,9 @@
 
 ### Changed
 
+- **`request_ms` is how long a request may stand still, no longer how long it may take (#669).** Any answer that took longer than 30 seconds was cut in the middle, a plain download included, and so were uploads and streams. The time now starts again whenever some of the request's body arrives or its client takes some of the answer, over HTTP/1.1, HTTP/2 and HTTP/3. `write_ms` works the same way, so a slow client that keeps taking is not closed for it. One that stops is still cut. See [Request timeouts](doc/CONFIGURATION.md#request-timeouts).
+- **Breaking: host contract 3.0 (#669).** `call.deadline` moves with the request and answers `false` where a service has no time limit, and the exchange's scope carries no deadline. It is cancelled when the time runs out. See [Moving from version 2](doc/HOSTING.md#moving-from-version-2).
+- A client that stops in the middle of an upload to a `proxy` service is answered 408 after `request_ms`. It was half of the time the request had left (#669).
 - HTTP/3 costs less to send: 14 to 19% fewer instructions for files of 64 KB and 1 MB (#661). A packet is now built and encrypted in the buffer it leaves from.
 - A proxied request that found no upstream to connect to is tried again whatever its method, while no more than 8 KiB of its body has been read (#657).
 - A connection to an upstream is kept after an answer without a body, such as a 204 or a 304. It was closed (#657).
