@@ -12,6 +12,8 @@ use hedge_memory: hedge.memory;
 use hedge.proxy.forward;
 use hedge.proxy.link;
 use hedge.proxy.links;
+use hedge.proxy.relay;
+use hedge.proxy.stage;
 use hedge.proxy.upstream;
 use hedge.service;
 use hedge.storage;
@@ -50,15 +52,26 @@ val LINK_TURN_STEPS: usize = 16;
 # the services a worker builds for one generation, any of which may be a proxy
 pub val MAX_ROUTES: usize = 32;
 # the fields hedge writes itself into a request it passes on: host, traceparent,
-# tracestate, forwarded, via, and the one that frames the body
-val     ADDED_FIELDS: usize = 6;
-pub val STAGE_BYTES:  usize = 8192;
+# tracestate, forwarded, via, the one that frames the body, and the two that upgrade
+val ADDED_FIELDS: usize = 8;
 
 # an attempt never receives the whole request deadline: the remainder has to
 # cover the retry, the response, and writing it back to the client
 pub val ATTEMPT_NUMERATOR:   u64 = 1;
 pub val ATTEMPT_DENOMINATOR: u64 = 2;
 pub val MIN_ATTEMPT_NS:      u64 = 100000000;
+
+# the fields that upgrade a connection, which are each hop's own to state
+val UPGRADE: field.Field = field.Field{
+    name:      view.View{data: "upgrade", len: 7},
+    value:     view.View{data: "websocket", len: 9},
+    sensitive: false,
+};
+val CONNECTION_UPGRADE: field.Field = field.Field{
+    name:      view.View{data: "connection", len: 10},
+    value:     view.View{data: "Upgrade", len: 7},
+    sensitive: false,
+};
 
 pub def QuiesceStatus: u8;
 pub val QUIESCED:        QuiesceStatus = 1;
@@ -74,22 +87,19 @@ pub val PHASE_SETTLED: Phase = 5;
 # waiting for the client to show whether a body of unstated length is there
 pub val PHASE_ARRIVE: Phase = 6;
 
-# where one piece of a request's body waits for the upstream
-rec Stage {
-    bytes: [STAGE_BYTES]u8;
-}
-
 # per-request proxy state, from the worker's table until its call settles
 pub rec Attempt {
-    live:             bool;
-    index:            usize;
-    phase:            Phase;
-    route:            *Route;
-    selection:        upstream.Selection;
-    held:             *links.Entry;
-    attempts:         usize;
-    replay:           forward.Replay;
-    framing:          forward.Framing;
+    live:      bool;
+    index:     usize;
+    phase:     Phase;
+    route:     *Route;
+    selection: upstream.Selection;
+    held:      *links.Entry;
+    attempts:  usize;
+    replay:    forward.Replay;
+    framing:   forward.Framing;
+    # the request opens a WebSocket, which its upstream may agree to
+    websocket:        bool;
     has_deadline:     bool;
     attempt_deadline: time.Instant;
     attempt_scope:    cancel.Scope;
@@ -143,10 +153,12 @@ pub rec Route {
 # route state owned by one service generation
 # ---
 # attempts: the requests on its routes that have yet to settle
+# relays:   the upgraded connections to its upstreams
 pub rec Registry {
     routes:     [MAX_ROUTES]Route;
     len:        usize;
     attempts:   usize;
+    relays:     usize;
     generation: u64;
 }
 
@@ -159,7 +171,8 @@ pub rec Runtime {
     heap:           allocator.Allocator;
     links:          links.Links;
     attempts:       storage.Table[Attempt];
-    stages:         storage.Table[Stage];
+    stages:         storage.Table[stage.Stage];
+    relays:         relay.Relays;
     engine:         engine_h1.Config;
     limits:         upstream.Limits;
     total_attempts: u64;
@@ -185,7 +198,10 @@ pub fun make_runtime(runtime: *Runtime, driver: *net_async.Driver, pseudonym: st
     page.make(?runtime.heap);
     if (!links.make(?runtime.links, ?runtime.heap, clock.monotonic_ns())) { ret false; }
     if (!storage.make_table[Attempt](?runtime.attempts, ?runtime.heap)
-        || !storage.make_table[Stage](?runtime.stages, ?runtime.heap)) { ret false; }
+        || !storage.make_table[stage.Stage](?runtime.stages, ?runtime.heap)
+        || !relay.make(?runtime.relays, ?runtime.heap, ?runtime.links, ?runtime.stages)) {
+        ret false;
+    }
     runtime.live      = true;
     runtime.quiescing = false;
     ret true;
@@ -211,18 +227,22 @@ pub fun close_runtime(runtime: *Runtime) bool {
     if (runtime == nil)                                { ret false; }
     if (quiesce(runtime, clock.instant()) != QUIESCED) { ret false; }
     runtime.live = false;
+    val relays_freed: bool = relay.destroy(?runtime.relays);
     val links_freed:  bool = links.destroy(?runtime.links);
-    val stages_freed: bool = storage.destroy_table[Stage](?runtime.stages);
-    ret storage.destroy_table[Attempt](?runtime.attempts) && links_freed && stages_freed;
+    val stages_freed: bool = storage.destroy_table[stage.Stage](?runtime.stages);
+    ret storage.destroy_table[Attempt](?runtime.attempts) && relays_freed && links_freed
+        && stages_freed;
 }
 
 pub fun quiesce(runtime: *Runtime, now: time.Instant) QuiesceStatus {
     if (runtime == nil || !runtime.live)                     { ret QUIESCE_FAILED; }
     if (storage.table_live[Attempt](?runtime.attempts) != 0) { ret QUIESCE_FAILED; }
+    if (runtime.relays.held != 0)                            { ret QUIESCE_FAILED; }
     runtime.quiescing = true;
     links.close_all(?runtime.links);
-    if (runtime.links.failed != 0)        { ret QUIESCE_FAILED; }
-    if (links.count(?runtime.links) != 0) { ret QUIESCE_PENDING; }
+    if (runtime.links.failed != 0)         { ret QUIESCE_FAILED; }
+    if (links.count(?runtime.links) != 0)  { ret QUIESCE_PENDING; }
+    if (relay.count(?runtime.relays) != 0) { ret QUIESCE_PENDING; }
     ret QUIESCED;
 }
 
@@ -230,6 +250,7 @@ pub fun make_registry(registry: *Registry, generation: u64) bool {
     if (registry == nil || generation == 0) { ret false; }
     registry.len        = 0;
     registry.attempts   = 0;
+    registry.relays     = 0;
     registry.generation = generation;
     ret true;
 }
@@ -238,7 +259,7 @@ pub fun make_registry(registry: *Registry, generation: u64) bool {
 # connections is left. a connection still coming down is worth asking again for
 pub fun close_registry(runtime: *Runtime, registry: *Registry) bool {
     if (runtime == nil || registry == nil || registry.generation == 0
-        || registry.attempts != 0) { ret false; }
+        || registry.attempts != 0 || registry.relays != 0) { ret false; }
     var held:   usize = 0;
     var failed: usize = 0;
     var i:      usize = 0;
@@ -350,9 +371,7 @@ fun claim_attempt(runtime: *Runtime) *Attempt {
 }
 
 fun release_attempt(attempt: *Attempt) {
-    if (attempt.stage != storage.NO_INDEX) {
-        storage.table_release[Stage](?attempt.owner.stages, attempt.stage);
-    }
+    stage.release(?attempt.owner.stages, ?attempt.stage);
     attempt.live              = false;
     attempt.registry.attempts = attempt.registry.attempts - 1;
     storage.table_release[Attempt](?attempt.owner.attempts, attempt.index);
@@ -577,6 +596,10 @@ fun build_outbound(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             sensitive: false,
         }) != field.ADD_OK) { ret false; }
     }
+    if (attempt.websocket) {
+        ret field.append(?attempt.outbound, UPGRADE) == field.ADD_OK
+            && field.append(?attempt.outbound, CONNECTION_UPGRADE) == field.ADD_OK;
+    }
     if (attempt.framing == forward.FRAMING_CHUNKED) {
         ret field.append(?attempt.outbound, field.Field{
             name:      view.view("transfer-encoding", 17),
@@ -680,8 +703,12 @@ fun finish_attempt(context: ptr, active: *call.Call) bool {
     ret owned;
 }
 
-fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatus {
-    val parsed:     *parser.Parsed    = link.response(?attempt.held.link);
+# pass on the head of the upstream's answer, and its body as it arrives
+# ---
+# answered: the link the answer is on
+fun commit_response(attempt: *Attempt, active: *call.Call,
+    answered: *link.Link) exchange.ServiceStatus {
+    val parsed:     *parser.Parsed    = link.response(answered);
     val response:   *message.Response = call.response(active);
     val configured: message.Limits    = call.limits(active);
     if (parsed == nil || response == nil) { ret exchange.SERVICE_FAILED; }
@@ -699,6 +726,8 @@ fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatu
         }
         i = i + 1;
     }
+    if (link.upgraded(answered) && (!call.add_field(active, UPGRADE)
+        || !call.add_field(active, CONNECTION_UPGRADE))) { ret exchange.SERVICE_FAILED; }
     if (!call.resolve_body(active, call.BODY_DRAIN)) { ret exchange.SERVICE_FAILED; }
     if (!status.permits_content(call.request(active).method.kind, parsed.status)) {
         if (service.commit(active) != message.RESPONSE_OK) { ret exchange.SERVICE_FAILED; }
@@ -732,6 +761,46 @@ fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatu
     }
     if (service.commit(active) != message.RESPONSE_OK) { ret exchange.SERVICE_FAILED; }
     ret exchange.SERVICE_COMPLETE;
+}
+
+# give the connection of an upstream that agreed to upgrade to a relay, which runs the
+# client's as a tunnel once this answer is written
+fun open_relay(attempt: *Attempt, active: *call.Call,
+    now: time.Instant) exchange.ServiceStatus {
+    val chosen: usize        = attempt.selection.index;
+    val entry:  *links.Entry = attempt.held;
+    val route:  *Route       = attempt.route;
+    val opened: *relay.Relay = relay.open(?attempt.owner.relays, entry, ?route.pool,
+        chosen, ?attempt.registry.relays);
+    if (opened == nil) {
+        settle_attempt(attempt, upstream.ABANDONED, now);
+        attempt.phase = PHASE_SETTLED;
+        ret bad_gateway(active, status.SERVICE_UNAVAILABLE);
+    }
+    serve_answer(attempt, now);
+
+    # the connection is the relay's from here, which the tunnel releases however this ends
+    attempt.held = nil;
+    if (!call.tunnel(active, relay.owner(opened))) {
+        call.release_owner(relay.owner(opened));
+        ret exchange.SERVICE_FAILED;
+    }
+    ret commit_response(attempt, active, ?entry.link);
+}
+
+# the upstream has answered, which is all its health is judged by. a link that still has
+# a body to deliver keeps the attempt live until that reaches a terminal state
+fun serve_answer(attempt: *Attempt, now: time.Instant) {
+    upstream.release(?attempt.route.pool, attempt.selection.index, upstream.SUCCESS, now);
+    attempt.selection.admission = upstream.NO_UPSTREAM;
+    attempt.owner.total_served  = attempt.owner.total_served + 1;
+    attempt.phase               = PHASE_STREAM;
+}
+
+# whether the upstream answered the WebSocket this request opens with a 101
+fun switches(attempt: *Attempt) bool {
+    val parsed: *parser.Parsed = link.response(?attempt.held.link);
+    ret attempt.websocket && parsed != nil && parsed.status == status.SWITCHING_PROTOCOLS;
 }
 
 # a transport failure before any response byte is replayable only when the
@@ -769,6 +838,7 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         };
         attempt.replay        = forward.classify_replay(call.request(active), false);
         attempt.framing       = framing;
+        attempt.websocket     = forward.opens_websocket(call.request(active));
         attempt.request_token = 0;
         attempt.staged        = false;
         arm_deadline(attempt, active, now);
@@ -810,13 +880,9 @@ val FEED_FAILED:    Feed = 4;
 # the attempt's stage, claimed when its request turns out to have a body, or nil
 # where there is no memory for one
 fun stage_of(attempt: *Attempt) *u8 {
-    val stages: *storage.Table[Stage] = ?attempt.owner.stages;
-    if (attempt.stage == storage.NO_INDEX) {
-        attempt.stage = storage.table_claim[Stage](stages);
-        if (attempt.stage == storage.NO_INDEX) { ret nil; }
-    }
-    val stage: *Stage = storage.table_at[Stage](stages, attempt.stage);
-    ret ?stage.bytes[0];
+    val stages: *storage.Table[stage.Stage] = ?attempt.owner.stages;
+    if (attempt.stage == storage.NO_INDEX) { ret stage.claim(stages, ?attempt.stage); }
+    ret stage.at(stages, attempt.stage);
 }
 
 # read the next piece of the request body into the stage. a read the client has
@@ -831,7 +897,7 @@ fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     or {
         val piece: *u8 = stage_of(attempt);
         if (piece == nil) { ret FEED_FAILED; }
-        progress = body.read(reader, piece, STAGE_BYTES);
+        progress = body.read(reader, piece, stage.STAGE_BYTES);
     }
     attempt.request_token = 0;
     if (progress.status == body.PENDING) {
@@ -919,20 +985,20 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     var wait:  call.Wait = call.WAIT_WAKE;
     var steps: usize     = 0;
     for (steps < 32) {
-        if (link.headers_ready(?attempt.held.link)) {
-            val committed: exchange.ServiceStatus = commit_response(attempt, active);
+        # a 101 that doesn't answer this request's own key is not passed on. it leaves the
+        # link finished with nothing to say, as an upstream that failed does
+        if (link.upgraded(?attempt.held.link)
+            && forward.accepts_websocket(?link.response(?attempt.held.link).fields,
+            call.request(active))) { ret open_relay(attempt, active, now); }
+        if (link.headers_ready(?attempt.held.link) && !switches(attempt)) {
+            val committed: exchange.ServiceStatus = commit_response(attempt, active,
+                ?attempt.held.link);
             if (committed != exchange.SERVICE_COMPLETE) {
                 settle_attempt(attempt, upstream.FAILURE, now);
                 attempt.phase = PHASE_SETTLED;
                 ret exchange.SERVICE_FAILED;
             }
-            upstream.release(?attempt.route.pool, attempt.selection.index,
-                upstream.SUCCESS, now);
-            attempt.selection.admission = upstream.NO_UPSTREAM;
-            attempt.owner.total_served  = attempt.owner.total_served + 1;
-            # the head is committed, but the link still has a body to deliver, so
-            # the attempt stays live until that body reaches a terminal state
-            attempt.phase = PHASE_STREAM;
+            serve_answer(attempt, now);
             ret exchange.SERVICE_COMPLETE;
         }
         if (link.failed(?attempt.held.link) || link.finished(?attempt.held.link)) {
@@ -1000,6 +1066,7 @@ fun find_attempt(active: *call.Call) *Attempt {
 pub rec Snapshot {
     live_attempts:        usize;
     live_links:           usize;
+    live_relays:          usize;
     phase:                Phase;
     link_state:           link.State;
     attempts:             usize;
@@ -1020,7 +1087,7 @@ pub rec Snapshot {
 
 pub fun snapshot(runtime: *Runtime, registry: *Registry) Snapshot {
     var view: Snapshot = Snapshot{
-        live_attempts:        0, live_links: 0, phase: PHASE_SETTLED, link_state: link.FREE,
+        live_attempts:        0, live_links: 0, live_relays: 0, phase: PHASE_SETTLED, link_state: link.FREE,
         attempts:             0, route_inflight: 0, unhealthy_refusals: 0,
         connect_pending:      false, connect_failed: false, has_stream: false,
         link_initialized:     false, total_attempts: 0, total_failures: 0, total_served: 0,
@@ -1048,6 +1115,7 @@ pub fun snapshot(runtime: *Runtime, registry: *Registry) Snapshot {
         }
     }
     view.live_links     = links.count(?runtime.links);
+    view.live_relays    = relay.count(?runtime.relays);
     view.idle_links     = links.idle_count(?runtime.links);
     view.total_attempts = runtime.total_attempts;
     view.total_failures = runtime.total_failures;

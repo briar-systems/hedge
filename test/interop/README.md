@@ -1,8 +1,8 @@
 # Protocol interoperability
 
 This harness runs the hedge binary against checked-in configurations and drives
-it with real clients: `curl`, `openssl s_client`, `gnutls-cli`, and a raw socket
-for the legs no packaged client can express. Every leg is an assertion, and the
+it with real clients: `curl`, `openssl s_client`, `gnutls-cli`, a small WebSocket client
+(`websocket.py`), and a raw socket for the legs no packaged client can express. Every leg is an assertion, and the
 runner exits non-zero naming any that failed.
 
 ```sh

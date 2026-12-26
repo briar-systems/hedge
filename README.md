@@ -3,14 +3,14 @@
 Hedge is a general-purpose web server, in the same role as nginx or Caddy. It serves files from disk, proxies to applications written in any language, and terminates TLS, over HTTP/1.1, HTTP/2 and HTTP/3. It is a single binary with one configuration file.
 
 - static files, with precompressed variants, byte ranges, cache rules and custom 404 pages
-- a reverse proxy with connection pooling and load balancing
+- a reverse proxy with connection pooling, load balancing and WebSockets
 - virtual hosts, path routing and redirects
 - TLS certificates from files, or issued and renewed through ACME
 - a response cache in memory and on disk
 - configuration reloads and shutdowns that let open requests finish
 - structured logs, metrics and health checks
 
-It doesn't compress responses on the fly, proxy WebSockets or speak FastCGI.
+It doesn't compress responses on the fly or speak FastCGI.
 
 Hedge is written in [Mach](https://github.com/briar-systems/mach), down to TLS, QUIC and HTTP, with no C library for any of them. You don't need Mach to run it, but an application written in Mach can be [built into the server](doc/HOSTING.md) instead of running behind it.
 

@@ -3,11 +3,13 @@
 # without one was framed, /refuse answers with the body unread and closes,
 # /slow reads nothing for two seconds, anything below /target/ answers the target and
 # the x-kept field it was asked with, and /head/<count>/<size> answers with that many
-# fields of that many bytes
+# fields of that many bytes. /socket is a WebSocket that echoes
 import functools
 import sys
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+import websocket
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -24,6 +26,8 @@ class Handler(SimpleHTTPRequestHandler):
         return b"".join(pieces)
 
     def do_GET(self):
+        if self.path.endswith("/socket"):
+            return self.socket()
         if "/head/" in self.path:
             count, size = map(int, self.path.split("/")[-2:])
             return self.answer(b"ok", fields={f"x-part-{i}": "v" * size for i in range(count)})
@@ -31,6 +35,18 @@ class Handler(SimpleHTTPRequestHandler):
             return super().do_GET()
         framed = [n for n in ("transfer-encoding", "content-length") if n in self.headers]
         self.answer((",".join(framed) or "none").encode())
+
+    def socket(self):
+        if self.headers["upgrade"] != "websocket":
+            return self.answer(b"not asked for a WebSocket", 426)
+        self.close_connection = True
+        self.send_response(101)
+        self.send_header("upgrade", "websocket")
+        self.send_header("connection", "Upgrade")
+        self.send_header("sec-websocket-accept",
+                         websocket.accept(self.headers["sec-websocket-key"]))
+        self.end_headers()
+        websocket.echo(self.rfile, self.wfile)
 
     def do_POST(self):
         if "/target/" in self.path or "x-kept" in self.headers:
