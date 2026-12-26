@@ -1,0 +1,299 @@
+# a tunnel while its owner runs it
+#
+# An upgraded exchange leaves a byte stream to the owner its service named. Over
+# HTTP/1.1 that stream is the whole connection, over HTTP/2 and HTTP/3 it is one stream
+# of many. A `Run` is what both hold of it: the owner, what it is told, when it must be
+# entered again, and how long its bytes may stand still. Whoever holds the run carries
+# the bytes, and says what becomes of the stream once the owner is done.
+
+use hedge.clock;
+use hedge.dispatch.call;
+use hedge.storage;
+use http.core.transport;
+use std.allocator;
+use std.allocator.page;
+use std.chrono.time;
+use std.io.wake;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+
+# how a worker's tunnels went
+# ---
+# opened:    how many were handed to an owner
+# ended:     how many of those are over
+# abandoned: how many of those hedge cut while their owner still ran them
+pub rec Counters {
+    opened:    u64;
+    ended:     u64;
+    abandoned: u64;
+}
+
+# ---
+# owner:       who runs it, or no owner
+# tunnel:      what the owner sees of it
+# live:        the owner runs it
+# stirred:     the owner is to be entered
+# scope:       what the owner's operations run under
+# timeout_ns:  how long its bytes may stop moving before it is to be cut, zero for never
+# wake_ns:     the monotonic instant the owner asked to be entered at, zero for none
+# deadline_ns: the one its bytes have stood still too long at, zero for never
+pub rec Run {
+    owner:       call.TunnelOwner;
+    tunnel:      call.Tunnel;
+    counters:    *Counters;
+    live:        bool;
+    stirred:     bool;
+    scope:       cancel.Scope;
+    scope_live:  bool;
+    timeout_ns:  u64;
+    wake_ns:     u64;
+    deadline_ns: u64;
+}
+
+# what a run begins with
+# ---
+# transport:    the byte stream
+# root:         the scope the stream's operations join
+# input:        what the client sent past the request
+# input_length: how much of it
+# allocator:    the upgrading request's arena
+# waker:        has the run stirred
+# drain_at_ns:  when a drain that has begun already cuts the tunnel, zero for none
+pub rec Opening {
+    transport:    *transport.Transport;
+    root:         *cancel.Scope;
+    input:        *u8;
+    input_length: usize;
+    allocator:    *allocator.Allocator;
+    waker:        wake.Waker;
+    drain_at_ns:  u64;
+}
+
+# puts a record into the state `name` takes it in
+# ---
+# counters:   where its tunnel is counted
+# timeout_ns: how long its bytes may stop moving, zero for never
+pub fun reset(run: *Run, counters: *Counters, timeout_ns: u64) {
+    run.owner       = call.no_tunnel_owner();
+    run.counters    = counters;
+    run.live        = false;
+    run.stirred     = false;
+    run.scope_live  = false;
+    run.timeout_ns  = timeout_ns;
+    run.wake_ns     = 0;
+    run.deadline_ns = 0;
+}
+
+# takes the owner a service named. from here on `release` tells it when it is over
+pub fun name(run: *Run, owner: call.TunnelOwner) {
+    run.owner = owner;
+}
+
+# whether an owner was named and has not been released
+pub fun named(run: *Run) bool {
+    ret run.owner.drive::usize != 0;
+}
+
+fun arm(run: *Run, now: time.Instant) {
+    run.deadline_ns = 0;
+    if (run.timeout_ns != 0) {
+        run.deadline_ns = clock.after_ns(time.instant_to_nsec(now), run.timeout_ns);
+    }
+}
+
+fun end(run: *Run) {
+    run.live           = false;
+    run.stirred        = false;
+    run.wake_ns        = 0;
+    run.deadline_ns    = 0;
+    run.counters.ended = run.counters.ended + 1;
+}
+
+# makes the stream the owner's, who is entered next
+# ---
+# ret: false when nobody was named or the stream's scope takes no more
+pub fun begin(run: *Run, opening: Opening, now: time.Instant) bool {
+    if (!named(run)) { ret false; }
+    val made: cancel.Operation = cancel.make_child(?run.scope, opening.root,
+        opt[time.Instant].none{});
+    if (!(sel made.ok)) { ret false; }
+    run.scope_live = true;
+    run.tunnel     = call.Tunnel{
+        transport:    opening.transport,
+        scope:        ?run.scope,
+        input:        opening.input,
+        input_length: opening.input_length,
+        allocator:    opening.allocator,
+        waker:        opening.waker,
+        wake_at:      opt[time.Instant].none{},
+        draining:     opening.drain_at_ns != 0,
+        drain_at:     time.instant_from_nsec(opening.drain_at_ns),
+    };
+    run.live            = true;
+    run.stirred         = true;
+    run.counters.opened = run.counters.opened + 1;
+    arm(run, now);
+    ret true;
+}
+
+# enters the owner
+# ---
+# settled: the operation of its own that settled, nil when it was woken
+# ret:     what it answered. any answer but TUNNEL_PENDING ends the run
+pub fun drive(run: *Run, settled: *transport.Completion, now: time.Instant) call.TunnelStatus {
+    if (settled == nil)                                                { run.stirred = false; }
+    or (settled.status == transport.IO_COMPLETE && settled.count != 0) { arm(run, now); }
+    run.tunnel.wake_at = opt[time.Instant].none{};
+    run.wake_ns        = 0;
+    val driven: call.TunnelStatus = run.owner.drive(run.owner.ctx, ?run.tunnel, settled);
+    if (driven != call.TUNNEL_PENDING) {
+        end(run);
+        ret driven;
+    }
+    if (sel run.tunnel.wake_at.some) {
+        run.wake_ns = time.instant_to_nsec(run.tunnel.wake_at.some);
+        if (run.wake_ns == 0) { run.wake_ns = 1; }
+    }
+    ret driven;
+}
+
+# cuts a tunnel its owner still runs. what the owner left in flight is settled without it
+pub fun abandon(run: *Run) {
+    if (!run.live) { ret; }
+    end(run);
+    run.counters.abandoned = run.counters.abandoned + 1;
+    if (run.owner.abandon::usize != 0) { run.owner.abandon(run.owner.ctx, ?run.tunnel); }
+}
+
+# something the owner waits on moved
+pub fun stir(run: *Run) {
+    if (run.live) { run.stirred = true; }
+}
+
+# tells the owner that hedge drains, so that it winds down on its own terms before then
+pub fun drain(run: *Run, drain_at_ns: u64) {
+    if (!run.live) { ret; }
+    run.tunnel.draining = true;
+    run.tunnel.drain_at = time.instant_from_nsec(drain_at_ns);
+    run.stirred         = true;
+}
+
+# when the run must have a turn for its time alone, in monotonic nanoseconds, zero for
+# never
+pub fun due_of(run: *Run) u64 {
+    if (!run.live) { ret 0; }
+    if (run.wake_ns != 0 && (run.deadline_ns == 0 || run.wake_ns < run.deadline_ns)) {
+        ret run.wake_ns;
+    }
+    ret run.deadline_ns;
+}
+
+# stirs the run when the owner asked for this instant
+# ---
+# ret: true when its bytes have stood still too long, and it is to be cut
+pub fun expire(run: *Run, now_ns: u64) bool {
+    if (!run.live) { ret false; }
+    if (run.wake_ns != 0 && now_ns >= run.wake_ns) {
+        run.wake_ns = 0;
+        run.stirred = true;
+    }
+    ret run.deadline_ns != 0 && now_ns >= run.deadline_ns;
+}
+
+# lets the owner go, once nothing it started can touch its memory any more, and then the
+# arena it kept
+# ---
+# memory: the upgrading request's
+# ret:    false when something was still held, which is not to be tried again
+pub fun release(run: *Run, memory: *call.Memory) bool {
+    var released: bool = true;
+    if (named(run)) {
+        call.release_owner(run.owner);
+        run.owner = call.no_tunnel_owner();
+        released  = call.reset_memory(memory, 0);
+    }
+    if (run.scope_live) {
+        val ended: cancel.Operation = cancel.dnit(?run.scope);
+        run.scope_live = false;
+        released       = released && sel ended.ok;
+    }
+    ret released;
+}
+
+#[testing]
+rec Probe {
+    answer:    call.TunnelStatus;
+    wake_at:   opt[time.Instant];
+    driven:    usize;
+    abandoned: usize;
+    released:  usize;
+}
+
+#[testing]
+fun probe_drive(context: ptr, tunnel: *call.Tunnel,
+    completion: *transport.Completion) call.TunnelStatus {
+    val probe: *Probe = context::*Probe;
+    probe.driven   = probe.driven + 1;
+    tunnel.wake_at = probe.wake_at;
+    ret probe.answer;
+}
+
+#[testing]
+fun probe_abandon(context: ptr, tunnel: *call.Tunnel) {
+    val probe: *Probe = context::*Probe;
+    probe.abandoned = probe.abandoned + 1;
+}
+
+#[testing]
+fun probe_release(context: ptr) {
+    val probe: *Probe = context::*Probe;
+    probe.released = probe.released + 1;
+}
+
+test run__times_its_owner_and_releases_it_once {
+    var counters: Counters;
+    var probe:    Probe;
+    var run:      Run;
+    var memory:   call.Memory;
+    var root:     cancel.Scope;
+    val rooted:   cancel.Operation = cancel.make_root(?root, opt[time.Instant].none{});
+    var pages:    allocator.Allocator;
+    var chunks:   storage.Chunks;
+    page.make(?pages);
+    if (!(sel rooted.ok) || !storage.make_chunks(?chunks, ?pages)
+        || !call.make_memory(?memory, ?chunks, storage.MIN_CHUNK)) { ret 1; }
+    probe.answer  = call.TUNNEL_PENDING;
+    probe.wake_at = opt[time.Instant].some{time.instant_from_nsec(150)};
+    reset(?run, ?counters, 100);
+    if (named(?run) || begin(?run, Opening{root: ?root}, time.instant_from_nsec(100))) { ret 2; }
+
+    name(?run, call.TunnelOwner{ctx: (?probe)::ptr, drive: probe_drive, abandon: probe_abandon,
+        release: probe_release});
+    if (!begin(?run, Opening{root: ?root}, time.instant_from_nsec(100)) || !run.stirred
+        || due_of(?run) != 200 || counters.opened != 1) { ret 3; }
+    if (drive(?run, nil, time.instant_from_nsec(100)) != call.TUNNEL_PENDING || run.stirred
+        || due_of(?run) != 150) { ret 4; }
+
+    # its wake stirs it once. only bytes put off the end of its silence
+    if (expire(?run, 150) || !run.stirred || due_of(?run) != 200) { ret 5; }
+    probe.wake_at = opt[time.Instant].none{};
+    var moved: transport.Completion = transport.completed(transport.Token{}, transport.READABLE, 0);
+    drive(?run, ?moved, time.instant_from_nsec(160));
+    if (due_of(?run) != 200) { ret 6; }
+    moved = transport.completed(transport.Token{}, transport.READ, 1);
+    drive(?run, ?moved, time.instant_from_nsec(160));
+    if (due_of(?run) != 260 || expire(?run, 259) || !expire(?run, 260)) { ret 7; }
+
+    abandon(?run);
+    abandon(?run);
+    if (run.live || probe.abandoned != 1 || counters.ended != 1 || counters.abandoned != 1
+        || due_of(?run) != 0 || probe.released != 0) { ret 8; }
+    if (!release(?run, ?memory) || !release(?run, ?memory) || probe.released != 1) { ret 9; }
+    val ended: cancel.Operation = cancel.dnit(?root);
+    if (!(sel ended.ok) || !storage.destroy_chunks(?chunks)) { ret 10; }
+    ret 0;
+}
