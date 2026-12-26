@@ -728,7 +728,9 @@ cut at the deadline like any other, and a reload drains the upgraded connections
 and streams of the generation it supersedes the same way. An HTTP/2 or HTTP/3 connection
 takes no new requests during a drain, and stays open until its last stream has ended. While it runs,
 `server.timeouts.tunnel_ms` (default 60000, 60 seconds; 0 for none) cuts one
-whose bytes have stood still in both directions for that long.
+whose bytes have stood still in both directions for that long. Bytes stand still
+when neither side sends any and neither takes any of what is there for it, so a side
+that reads slowly keeps its tunnel.
 
 The exit status reports which of those happened. A clean drain exits 0. A drain
 whose deadline passed with exchanges or a hosted application's drain still
@@ -947,7 +949,8 @@ them. Any other answer reaches the client as an ordinary response.
   upstream that answers it with a `2xx` instead of agreeing is answered for with
   a `502`, since the client would take that for an open WebSocket.
 - `server.timeouts.tunnel_ms` closes a WebSocket on which neither side has sent
-  anything for that long, 60 seconds unless it is set. An application whose
+  or taken anything for that long, 60 seconds unless it is set. One that is still
+  reading a large message goes on, however slowly it reads. An application whose
   WebSockets are quiet for longer sends pings, or raises it. An HTTP/3 connection
   on which nothing at all is sent also ends after `server.timeouts.keep_alive_ms`, 75
   seconds unless it is set, and takes its WebSockets along, so raise both.

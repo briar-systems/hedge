@@ -5,6 +5,7 @@
 ### Added
 
 - A service may limit how long a whole request takes with `total_ms`, and how slowly a client may send a body or take an answer with `min_body_bytes_per_second` and `min_response_bytes_per_second` (#675). None is set by default. A client's speed is judged only by the time in which hedge waited for it. See [Request timeouts](doc/CONFIGURATION.md#request-timeouts).
+- `TunnelOwner.look`, part of host contract 4.0, tells hedge when bytes that an owner sends on last moved (#680). It may be left out. See [Upgrades](doc/HOSTING.md#upgrades).
 - `hedge_requests_closed_memory_total` counts the requests ended for the memory of others, and the `memory_exhausted` record names them as `closed_requests` (#674). The minimum `telemetry.metric_series` is now 54.
 
 ### Changed
@@ -33,6 +34,7 @@
 
 ### Fixed
 
+- A tunnel is no longer cut at `tunnel_ms` while its client or its upstream still takes bytes (#680). hedge counted only the bytes it read and the writes that ended, so a WebSocket whose client reads slowly could be cut in the middle of a large message.
 - An HTTP/2 answer is ended when its last byte uses up the client's window (#679). hedge waited for more of a window that the end doesn't need, so a client that granted just the length of the answer waited until the request timed out. The same held for trailers, and for a request's body sent to an HTTP/2 upstream.
 - A route path with more than 8 parameters answers its requests (#672). Every one of them failed with a 500, and a path with more than 16 was refused as not valid.
 - What a hosted application says of a failed start, reload or stop is printed whole (#672). It was cut at 127 bytes.
