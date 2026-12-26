@@ -23,6 +23,8 @@ use http.core.message;
 use http.core.method;
 use http.core.status;
 use http.core.transport;
+use http.websocket;
+use http.websocket.negotiation;
 use std.allocator;
 use std.allocator.page;
 use std.chrono.monotonic;
@@ -1110,6 +1112,193 @@ test tunnel__drain_winds_down_or_cuts_at_the_deadline {
     ret 0;
 }
 
+# the owner of a WebSocket: it echoes each message and closes when it is asked to
+rec Chat {
+    app:       *Upgrades;
+    socket:    websocket.Connection;
+    accept:    [32]u8;
+    reads:     [256]u8;
+    writes:    [256]u8;
+    control:   [125]u8;
+    is_closed: bool;
+}
+
+fun chat_says(chat: *Chat, opcode: u8, payload: *u8, length: usize) bool {
+    val socket: *websocket.Connection = ?chat.socket;
+    ret websocket.begin_frame(socket, true, opcode, length::u64, nil).status
+        == websocket.WRITE_OUTPUT
+        && websocket.offer(socket, payload, length).status == websocket.WRITE_DONE
+        && websocket.submit_write(socket);
+}
+
+fun chat_drive(context: ptr, tunnel: *call.Tunnel,
+    completion: *transport.Completion) call.TunnelStatus {
+    val chat:   *Chat                 = context::*Chat;
+    val socket: *websocket.Connection = ?chat.socket;
+    if (!socket.initialized) {
+        if (!websocket.connection_init(socket, websocket.SERVER, websocket.limits_default(),
+            tunnel.transport, tunnel.scope, ?chat.reads[0], 256, ?chat.writes[0], 256,
+            ?chat.control[0], 125)) { ret call.TUNNEL_FAILED; }
+        if (tunnel.input_length != 0
+            && !websocket.adopt_input(socket, tunnel.input, tunnel.input_length, false)) {
+            ret call.TUNNEL_FAILED;
+        }
+    }
+
+    var event: websocket.Event;
+    if (completion != nil) { event = websocket.complete_io(socket, completion); }
+    or                     { event = websocket.poll(socket); }
+    if (event.kind == websocket.EVENT_NONE) {
+        if (chat.is_closed) {
+            chat.app.done = chat.app.done + 1;
+            ret call.TUNNEL_DONE;
+        }
+        event = websocket.poll(socket);
+    }
+    if (event.kind == websocket.EVENT_DATA) {
+        if (!chat_says(chat, event.opcode, event.data, event.data_length)
+            || !websocket.release_event(socket)) { ret call.TUNNEL_FAILED; }
+        ret call.TUNNEL_PENDING;
+    }
+    if (event.kind == websocket.EVENT_CLOSE) {
+        var payload: [2]u8;
+        val length:  usize = websocket.close_payload(event.close_code, nil, 0, ?payload[0], 2);
+        websocket.release_event(socket);
+        chat.is_closed = true;
+        if (!chat_says(chat, websocket.OPCODE_CLOSE, ?payload[0], length)) { ret call.TUNNEL_FAILED; }
+        ret call.TUNNEL_PENDING;
+    }
+    if (event.kind != websocket.EVENT_NEED_INPUT) {
+        chat.app.failed = chat.app.failed + 1;
+        ret call.TUNNEL_FAILED;
+    }
+    if (!socket.read_pending && !socket.write_pending) { websocket.submit_read(socket); }
+    ret call.TUNNEL_PENDING;
+}
+
+fun chat_abandon(context: ptr, tunnel: *call.Tunnel) {
+    val chat: *Chat = context::*Chat;
+    chat.app.abandoned = chat.app.abandoned + 1;
+}
+
+# an application that opens a WebSocket whatever the protocol it is asked over
+fun serve_chat(context: ptr, active: *call.Call) http_exchange.ServiceStatus {
+    val arena: *allocator.Allocator        = call.allocator_of(active);
+    val made:  res[*Chat, allocator.Error] = allocator.zallocate[Chat](arena, 1);
+    if (sel made.err) { ret http_exchange.SERVICE_FAILED; }
+    val chat: *Chat = made.ok;
+    chat.app = context::*Upgrades;
+    if (!call.tunnel(active, call.TunnelOwner{ctx: chat::ptr, drive: chat_drive,
+        abandon: chat_abandon}) || !call.resolve_body(active, call.BODY_DRAIN)
+        || negotiation.server(active.exchange, call.request(active).method.protocol,
+        view.view(nil, 0), ?chat.accept[0], 32).status != negotiation.NEGOTIATED) {
+        ret http_exchange.SERVICE_FAILED;
+    }
+    ret http_exchange.SERVICE_COMPLETE;
+}
+
+# a message and the end of a WebSocket as a client sends them, masked, and as the server
+# answers them
+val CHAT_HELLO:   str = "\x81\x85\x01\x01\x01\x01idmmn";
+val CHAT_CLOSE:   str = "\x88\x82\x01\x01\x01\x01\x02\xe9";
+val CHAT_ANSWER:  str = "\x81\x05hello";
+val CHAT_CLOSING: str = "\x88\x02\x03\xe8";
+
+# the same application holds a WebSocket over either protocol, on a stream as on a
+# connection of its own
+#[testing]
+fun chats(protocols: u8, opening: *u8, length: usize) i32 {
+    var controls: composition.Controls;
+    var harness:  Harness;
+    var registry: service.Applications;
+    var slots:    [1]service.Application;
+    var upgrades: Upgrades;
+    if (!prepare(?harness, false)) { ret 1; }
+    application_graph(?harness);
+    harness.graph.listeners[0].protocols = protocols;
+    var options: composition.Options = composition.default_options();
+    options.applications = ?registry;
+    if (!service.make_applications(?registry, ?slots[0], 1)
+        || !service.register_application(?registry, "site",
+        service.Handler{ctx: (?upgrades)::ptr, serve: serve_chat}, 0)
+        || start_with(?harness, ?controls, options).status != composition.START_OK) { ret 2; }
+
+    var client: tcp.Stream;
+    if (!wire.connect(harness.endpoint, ?client) || !wire.send_bytes(?client, opening, length)) {
+        composition.stop(harness.runtime, ?controls);
+        ret 3;
+    }
+    var closing:  [32]u8;
+    var response: [RESPONSE_BYTES]u8;
+    val serving:  *serve.Runtime = ?harness.runtime.workers[0].serving;
+    val answered: usize          = wire.collect(serving, ?client, ?response[0], RESPONSE_BYTES,
+        CHAT_ANSWER);
+    var ending: usize = wire.put_text(?closing[0], 0, CHAT_CLOSE);
+    if (protocols == schema.PROTOCOL_HTTP2) {
+        ending = wire.put_data(?closing[0], 0, 1, CHAT_CLOSE, false);
+    }
+    val closed: bool = answered != 0 && wire.contains(?response[0], answered, CHAT_ANSWER)
+        && wire.send_bytes(?client, ?closing[0], ending)
+        && wire.collect(serving, ?client, ?response[0], RESPONSE_BYTES, CHAT_CLOSING) != 0;
+    tcp.stream_close(?client);
+    if (!closed || !settle_connections(?harness) || upgrades.done != 1
+        || upgrades.failed != 0 || upgrades.abandoned != 0
+        || serving.storage.tunnels.opened != 1 || serving.storage.tunnels.ended != 1) {
+        composition.stop(harness.runtime, ?controls);
+        ret 4;
+    }
+    val stopped: composition.StopReport = composition.stop(harness.runtime, ?controls);
+    if (!stopped.stopped || stopped.serve_failures != 0 || stopped.cleanup_failures != 0) {
+        ret 5;
+    }
+    ret 0;
+}
+
+test websocket__hosted_on_a_connection {
+    var opening: [256]u8;
+    var length:  usize = wire.put_text(?opening[0], 0, "GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    length = wire.put_text(?opening[0], length, CHAT_HELLO);
+    ret chats(schema.PROTOCOL_HTTP1, ?opening[0], length);
+}
+
+test websocket__hosted_on_a_stream {
+    var opening: [512]u8;
+    var length:  usize = wire.put_connection_start(?opening[0]);
+    length = wire.put_connect(?opening[0], length, 1, "websocket", "/chat");
+    length = wire.put_data(?opening[0], length, 1, CHAT_HELLO, false);
+    ret chats(schema.PROTOCOL_HTTP2, ?opening[0], length);
+}
+
+# a service that answers every request with success has opened nothing, and does not say so
+test websocket__fixed_answer_opens_nothing {
+    var controls: composition.Controls;
+    var harness:  Harness;
+    if (!prepare(?harness, false)) { ret 1; }
+    graph(?harness, false);
+    harness.graph.listeners[0].protocols = schema.PROTOCOL_HTTP2;
+    if (boot(?harness, ?controls, false).status != composition.START_OK) { ret 2; }
+    var client:  tcp.Stream;
+    var opening: [512]u8;
+    var length:  usize = wire.put_connection_start(?opening[0]);
+    length = wire.put_connect(?opening[0], length, 1, "websocket", "/");
+    var response: [RESPONSE_BYTES]u8;
+    var got:      usize = 0;
+    if (wire.connect(harness.endpoint, ?client)
+        && wire.send_bytes(?client, ?opening[0], length)) {
+        got = wire.collect(?harness.runtime.workers[0].serving, ?client, ?response[0],
+            RESPONSE_BYTES, "\x6c\x01");
+    }
+    tcp.stream_close(?client);
+    # `:status 501` in huffman code
+    val at:      usize = wire.header_block(?response[0], got, 1);
+    val refused: bool  = at != got && wire.contains(?response[at], 8, "\x6c\x01")
+        && wire.stream_ended(?response[0], got, 1);
+    val stopped: composition.StopReport = composition.stop(harness.runtime, ?controls);
+    if (!refused)         { ret 3; }
+    if (!stopped.stopped) { ret 4; }
+    ret 0;
+}
+
 # over TLS the tunnel's stream is the secure channel, whose completions reach
 # the owner through the connection's own step
 test tunnel__hosted_upgrade_over_tls {
@@ -1593,24 +1782,6 @@ test header_timeout__closes_unended_h2_header_block {
     ret stall_finish(?stall, closed_within(?stall.harness, STALL_TIMEOUT_MS));
 }
 
-# true once the response on stream 1 has ended
-fun h2_response_ended(bytes: *u8, length: usize) bool {
-    var at: usize = 0;
-    for (at + 9 <= length) {
-        val size: usize = (bytes[at]::usize << 16) | (bytes[at + 1]::usize << 8)
-            | bytes[at + 2]::usize;
-        val kind:   u8  = bytes[at + 3];
-        val flags:  u8  = bytes[at + 4];
-        val stream: u32 = (bytes[at + 5]::u32 << 24) | (bytes[at + 6]::u32 << 16)
-            | (bytes[at + 7]::u32 << 8) | bytes[at + 8]::u32;
-        if (stream == 1 && (kind == 0x00 || kind == 0x01) && (flags & 0x01) != 0) {
-            ret true;
-        }
-        at = at + 9 + size;
-    }
-    ret false;
-}
-
 fun served_h2(client: *tlswire.Client) bool {
     var frames: [256]u8;
     val start:  usize = wire.put_connection_start(?frames[0]);
@@ -1619,14 +1790,14 @@ fun served_h2(client: *tlswire.Client) bool {
     var response: [RESPONSE_BYTES]u8;
     var length:   usize = 0;
     var reads:    usize = 0;
-    for (reads < 16 && !h2_response_ended(?response[0], length)) {
+    for (reads < 16 && !wire.stream_ended(?response[0], length, 1)) {
         val got: usize = tlswire.receive(client, ?response[length],
             RESPONSE_BYTES - length, nil);
         if (got == 0) { brk; }
         length = length + got;
         reads  = reads + 1;
     }
-    ret h2_response_ended(?response[0], length);
+    ret wire.stream_ended(?response[0], length, 1);
 }
 
 fun h2_has_frame(bytes: *u8, length: usize, wanted: u8) bool {
@@ -1663,7 +1834,7 @@ fun put_data(frames: *u8, at: usize, count: usize, size: usize, last: bool) usiz
 fun h2_await(client: *tlswire.Client, response: *u8, received: *usize, wanted: u8) bool {
     var reads: usize = 0;
     for (reads < 16) {
-        if (wanted == 0xff && h2_response_ended(response, @received))    { ret true; }
+        if (wanted == 0xff && wire.stream_ended(response, @received, 1)) { ret true; }
         if (wanted != 0xff && h2_has_frame(response, @received, wanted)) { ret true; }
         val got: usize = tlswire.receive(client, ?response[@received],
             RESPONSE_BYTES - @received, nil);

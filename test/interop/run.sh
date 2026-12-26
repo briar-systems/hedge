@@ -195,6 +195,12 @@ check "cleartext WebSocket to an upstream" ok \
 check "TLS WebSocket to an upstream" ok \
     "$(timeout 30 python3 test/interop/websocket.py 9443 api.example.com /public/socket \
         $fixtures/root.pem 2>&1 | tail -1)"
+check "cleartext WebSocket on a stream of HTTP/2" ok \
+    "$(timeout 30 python3 test/interop/websocket.py --h2 9080 localhost /public/socket 2>&1 \
+        | tail -1)"
+check "TLS WebSocket on a stream of HTTP/2" ok \
+    "$(timeout 30 python3 test/interop/websocket.py --h2 9443 api.example.com /public/socket \
+        $fixtures/root.pem 2>&1 | tail -1)"
 check "a WebSocket its upstream is asked for over HTTP/2 is an ordinary request" 426 \
     "$(curl_code --http2 --cacert $fixtures/root.pem \
         --resolve api.example.com:9443:127.0.0.1 https://api.example.com:9443/public/socket)"

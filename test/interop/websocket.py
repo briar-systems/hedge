@@ -1,7 +1,8 @@
 # the interop WebSocket (RFC 6455): the frames both ends of it speak, and a client that
-# prints ok once an upstream behind hedge has echoed what it was sent and closed
+# prints ok once an upstream behind hedge has echoed what it was sent and closed, over a
+# connection of its own or, with --h2, over a stream of HTTP/2 (RFC 8441)
 #
-# usage: websocket.py <port> <host> <path> [root certificate]
+# usage: websocket.py [--h2] <port> <host> <path> [root certificate]
 import base64
 import hashlib
 import os
@@ -57,10 +58,8 @@ def echo(source, out):
             return
 
 
-def main(port, host, path, root=None):
-    raw = socket.create_connection(("127.0.0.1", int(port)), 10)
-    if root:
-        raw = ssl.create_default_context(cafile=root).wrap_socket(raw, server_hostname=host)
+# opens a WebSocket by an HTTP/1.1 upgrade, and returns what reads and writes its bytes
+def upgrade(raw, host, path):
     stream = raw.makefile("rwb")
     key = base64.b64encode(os.urandom(16)).decode()
     stream.write((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
@@ -72,6 +71,92 @@ def main(port, host, path, root=None):
         head.append(line.decode().lower())
     assert head[0].startswith("http/1.1 101 "), head[0]
     assert f"sec-websocket-accept: {accept(key)}".lower() in head, "wrong accept"
+    return stream
+
+
+# the one stream of an HTTP/2 connection, opened by an extended CONNECT
+class Stream:
+    DATA, HEADERS, RESET, SETTINGS, PING, GOAWAY, WINDOW = 0, 1, 3, 4, 6, 7, 8
+
+    def __init__(self, raw, host, path):
+        self.wire = raw.makefile("rwb")
+        self.got, self.ended, self.head, self.offered = b"", False, None, False
+        # what may be sent on the connection and on the stream
+        self.room, self.initial = [65535, 65535], 65535
+        self.wire.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        self.frame(self.SETTINGS, 0, 0, b"")
+        while not self.offered:
+            self.turn()
+        fields = [(":method", "CONNECT"), (":protocol", "websocket"), (":path", path),
+                  (":scheme", "https" if isinstance(raw, ssl.SSLSocket) else "http"),
+                  (":authority", host), ("sec-websocket-version", "13")]
+        # literals that no table keeps
+        self.frame(self.HEADERS, 4, 1, b"".join(
+            bytes([0, len(name)]) + name.encode() + bytes([len(value)]) + value.encode()
+            for name, value in fields))
+        while self.head is None:
+            self.turn()
+        assert self.head[0] == 0x88, "not answered 200"
+
+    def frame(self, kind, flags, stream, data):
+        self.wire.write(struct.pack("!I", len(data))[1:] + struct.pack("!BBI", kind, flags, stream)
+                        + data)
+        self.wire.flush()
+
+    def turn(self):
+        length = int.from_bytes(self.wire.read(3), "big")
+        kind, flags, stream = struct.unpack("!BBI", self.wire.read(6))
+        data = self.wire.read(length)
+        assert kind not in (self.RESET, self.GOAWAY), f"broken off: {data.hex()}"
+        if kind == self.SETTINGS and not flags & 1:
+            for name, value in struct.iter_unpack("!HI", data):
+                if name == 4:
+                    self.room[1] += value - self.initial
+                    self.initial = value
+                self.offered |= (name, value) == (8, 1)
+            assert self.offered, "extended CONNECT is not offered"
+            self.frame(self.SETTINGS, 1, 0, b"")
+        elif kind == self.PING and not flags & 1:
+            self.frame(self.PING, 1, 0, data)
+        elif kind == self.WINDOW:
+            self.room[min(stream, 1)] += struct.unpack("!I", data)[0]
+        elif kind == self.HEADERS:
+            self.head = data
+        elif kind == self.DATA and data:
+            self.got += data
+            for owed in (0, 1):
+                self.frame(self.WINDOW, 0, owed, struct.pack("!I", length))
+        self.ended |= stream == 1 and kind in (self.DATA, self.HEADERS) and bool(flags & 1)
+
+    def read(self, count):
+        while len(self.got) < count and not self.ended:
+            self.turn()
+        taken, self.got = self.got[:count], self.got[count:]
+        return taken
+
+    def write(self, data):
+        while data:
+            size = min(len(data), 16384, *self.room)
+            if size <= 0:
+                self.turn()
+                continue
+            self.frame(self.DATA, 0, 1, data[:size])
+            self.room = [room - size for room in self.room]
+            data = data[size:]
+
+    def flush(self):
+        self.wire.flush()
+
+
+def main(*arguments):
+    streamed = arguments[0] == "--h2"
+    port, host, path, *root = arguments[streamed:]
+    raw = socket.create_connection(("127.0.0.1", int(port)), 10)
+    if root:
+        context = ssl.create_default_context(cafile=root[0])
+        context.set_alpn_protocols(["h2" if streamed else "http/1.1"])
+        raw = context.wrap_socket(raw, server_hostname=host)
+    stream = (Stream if streamed else upgrade)(raw, host, path)
 
     assert receive(stream) == (TEXT, b"hello"), "nothing said first"
     for kind, data in [(TEXT, b"short"), (BINARY, os.urandom(300)), (BINARY, os.urandom(100000))]:

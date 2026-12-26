@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- **WebSockets open over HTTP/2 and HTTP/3 (#660).** A client may ask for one with an extended `CONNECT` (RFC 8441, RFC 9220), which hedge now says it takes. A `proxy` service asks its upstream for an ordinary HTTP/1.1 upgrade, so nothing changes for the upstream, and there is nothing to configure. Each WebSocket is one stream among the connection's others, and a slow one holds up no other. Timeouts, drains, metrics and memory limits hold as they do over HTTP/1.1. See [WebSockets](doc/CONFIGURATION.md#websockets).
+- Host contract 2.2: `call.tunnel` works for an extended `CONNECT` on HTTP/2 and HTTP/3, with the same `TunnelOwner` (#660). See [Upgrades](doc/HOSTING.md#upgrades).
+
 ### Changed
 
 - **A configuration may have as many listeners, TLS policies, identities, hosts, names, routes, services, budgets, trusted proxies, secrets, applications and managed certificates as there is memory for, and values of any length (#662).** They were limited to 16 listeners, 64 hosts with 16 names each, 64 routes and 32 services, among others, and a value to 255 bytes. A document may have 16 MiB instead of 64 KiB. A small configuration takes less memory than before, and a reload gives back all that the old one had. A managed certificate still covers at most eight names.
@@ -9,6 +14,7 @@
 
 ### Fixed
 
+- HTTP/3 connections that a reload superseded are closed at the end of its drain, as connections over TCP are. They stayed for as long as their clients kept them (#660).
 - **A `proxy` service may name any number of upstreams (#655).** Past 16, or with an address over 63 characters, it was refused with nothing to say why.
 
 ## [0.35.2] - 2026-12-26

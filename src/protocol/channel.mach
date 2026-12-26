@@ -1,0 +1,422 @@
+# one stream of a multiplexed connection as a byte stream of its own
+#
+# The owner of a tunnel reads and writes a `transport.Transport`. Over HTTP/1.1 that is
+# the connection's. A `Channel` is the one of a stream: it takes what the owner submits
+# and holds it until the stream can do it.
+#
+# It touches no engine. The driver, which has the stream's turn, asks what is wanted,
+# gives it the bytes that came and says how many left, and then takes the operations
+# that settled, one at a time and in the order they did. So an operation never settles
+# inside the call that submitted it, and nothing is entered twice.
+#
+# Nothing is buffered here. A read is answered from the bytes the engine holds, which
+# the client's window counts until they are read, and a write waits in its owner's
+# buffer for the client's window to open. That is the whole of the back pressure, and
+# it is the stream's own.
+
+use http.core.transport;
+use A: std.allocator;
+use std.allocator.page;
+use std.chrono.time;
+use std.io.error;
+use std.io.wake;
+use std.memory;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.view;
+
+# a read or a wait for one, a write or the end of what is written, and a close, which
+# hedge never submits
+val SLOTS: usize = 3;
+
+# an operation the owner submitted, from then until the owner is told how it went
+# ---
+# waiting:    the stream has yet to do it
+# settled:    it is over, and the owner has yet to hear
+# order:      its place among the settled
+# token:      what the transport knows it by
+# scope:      what it was submitted under
+# buffer:     what it reads into or writes from, nil for none
+# length:     how long that is
+# completion: how it went
+# watch:      has the owner's tunnel woken when the scope ends
+rec Operation {
+    waiting:    bool;
+    settled:    bool;
+    order:      u64;
+    kind:       transport.Kind;
+    token:      transport.Token;
+    scope:      *cancel.Scope;
+    buffer:     *u8;
+    length:     usize;
+    completion: transport.Completion;
+    watch:      cancel.Registration;
+}
+
+# never moves while it lives
+# ---
+# transport: what the owner sees
+# root:      what its operations join
+# control:   what a close would run under
+# waker:     has the stream take its turn
+# reading:   the read, or the wait for one, in flight
+# writing:   the write, or the end of writing, in flight
+# told:      how many operations have settled
+# shut:      the client has been told that no more will be sent
+# broken:    the stream is gone, and takes nothing more
+pub rec Channel {
+    transport: transport.Transport;
+    slots:     [SLOTS]transport.Slot;
+    root:      cancel.Scope;
+    control:   cancel.Scope;
+    waker:     wake.Waker;
+    reading:   Operation;
+    writing:   Operation;
+    told:      u64;
+    shut:      bool;
+    broken:    bool;
+}
+
+fun operation_ok(outcome: cancel.Operation) bool {
+    ret sel outcome.ok;
+}
+
+# opens a channel in a zeroed record
+# ---
+# waker: wakes whoever gives the stream its turns
+# ret:   false when it could not be, and nothing is left to destroy
+pub fun init(channel: *Channel, waker: wake.Waker) bool {
+    if (!operation_ok(cancel.make_root(?channel.root, opt[time.Instant].none{}))) { ret false; }
+    if (!operation_ok(cancel.make_root(?channel.control, opt[time.Instant].none{}))) {
+        cancel.dnit(?channel.root);
+        ret false;
+    }
+    channel.waker = waker;
+    val adapter: transport.Adapter = transport.Adapter{
+        context:               (channel)::ptr,
+        security:              transport.SECURED,
+        submit_read:           submit_read,
+        submit_readable:       submit_readable,
+        submit_write:          submit_write,
+        submit_shutdown_write: submit_shutdown,
+        submit_close:          submit_close,
+    };
+    if (transport.init(?channel.transport, adapter, ?channel.root, ?channel.control,
+        ?channel.slots[0], SLOTS)) { ret true; }
+    cancel.dnit(?channel.control);
+    cancel.dnit(?channel.root);
+    ret false;
+}
+
+# ends a channel whose operations have all been taken
+# ---
+# ret: false when a scope of its owner's still joins it
+pub fun destroy(channel: *Channel) bool {
+    val rooted: bool = operation_ok(cancel.dnit(?channel.root));
+    ret operation_ok(cancel.dnit(?channel.control)) && rooted;
+}
+
+# a scope an operation runs under ended, and nothing else would say so
+fun scope_ended(context: ptr, reason: cancel.Reason) {
+    val channel: *Channel = context::*Channel;
+    wake.wake(?channel.waker);
+}
+
+fun submit(channel: *Channel, operation: *Operation, kind: transport.Kind,
+    token: transport.Token, scope: *cancel.Scope, buffer: *u8,
+    length: usize) res[bool, error.Error] {
+    if (channel.broken) {
+        ret res[bool, error.Error].err{error.make(error.CLOSED, error.OP_UNKNOWN)};
+    }
+    # the transport keeps one of each way in flight, and the last must have been heard of
+    if (operation.waiting || operation.settled) { ret res[bool, error.Error].ok{false}; }
+    val watched: cancel.Reason = cancel.attach(scope, ?operation.watch, scope_ended,
+        (channel)::ptr);
+    if (!(sel watched.active)) {
+        ret res[bool, error.Error].err{error.make(error.CANCELLED, error.OP_UNKNOWN)};
+    }
+
+    operation.waiting = true;
+    operation.kind    = kind;
+    operation.token   = token;
+    operation.scope   = scope;
+    operation.buffer  = buffer;
+    operation.length  = length;
+    ret res[bool, error.Error].ok{true};
+}
+
+fun submit_read(context: ptr, token: transport.Token, scope: *cancel.Scope, buffer: *u8,
+    length: usize) res[bool, error.Error] {
+    val channel: *Channel = context::*Channel;
+    ret submit(channel, ?channel.reading, transport.READ, token, scope, buffer, length);
+}
+
+fun submit_readable(context: ptr, token: transport.Token,
+    scope: *cancel.Scope) res[bool, error.Error] {
+    val channel: *Channel = context::*Channel;
+    ret submit(channel, ?channel.reading, transport.READABLE, token, scope, nil, 0);
+}
+
+fun submit_write(context: ptr, token: transport.Token, scope: *cancel.Scope, buffer: *u8,
+    length: usize) res[bool, error.Error] {
+    val channel: *Channel = context::*Channel;
+    ret submit(channel, ?channel.writing, transport.WRITE, token, scope, buffer, length);
+}
+
+fun submit_shutdown(context: ptr, token: transport.Token,
+    scope: *cancel.Scope) res[bool, error.Error] {
+    val channel: *Channel = context::*Channel;
+    ret submit(channel, ?channel.writing, transport.SHUTDOWN_WRITE, token, scope, nil, 0);
+}
+
+# only hedge ends a stream, and it does that through its protocol
+fun submit_close(context: ptr, token: transport.Token,
+    scope: *cancel.Scope) res[bool, error.Error] {
+    ret res[bool, error.Error].err{error.make(error.UNSUPPORTED, error.OP_CLOSE)};
+}
+
+fun settle(channel: *Channel, operation: *Operation, completion: transport.Completion) {
+    # a scope that ended meanwhile may be telling so on another thread
+    val watched:  cancel.Transition = cancel.unregister(?operation.watch);
+    val detached: bool              = sel watched.ok && watched.ok;
+    if (!detached) { cancel.registration_wait(?operation.watch); }
+    channel.told         = channel.told + 1;
+    operation.waiting    = false;
+    operation.settled    = true;
+    operation.order      = channel.told;
+    operation.completion = completion;
+}
+
+fun fail(channel: *Channel, operation: *Operation, why: error.Kind) {
+    if (!operation.waiting) { ret; }
+    settle(channel, operation, transport.failed(operation.token, operation.kind, 0,
+        error.make(why, error.OP_UNKNOWN)));
+}
+
+# whether the owner waits for something to read
+pub fun reads(channel: *Channel) bool {
+    ret channel.reading.waiting;
+}
+
+# answers the owner's read with what has come. it waits on when nothing has
+# ---
+# bytes: the oldest bytes of the stream nobody has read
+# ended: none follow those
+# ret:   how many of them were read
+pub fun feed(channel: *Channel, bytes: view.View, ended: bool) usize {
+    val reading: *Operation = ?channel.reading;
+    if (!reading.waiting) { ret 0; }
+    if (bytes.len == 0) {
+        if (ended) { settle(channel, reading, transport.end_of(reading.token, reading.kind, 0)); }
+        ret 0;
+    }
+    var count: usize = bytes.len;
+    if (count > reading.length) { count = reading.length; }
+    if (count != 0)             { memory.raw_copy(reading.buffer, bytes.data, count); }
+    settle(channel, reading, transport.completed(reading.token, reading.kind, count));
+    ret count;
+}
+
+# what the owner has to send next, empty when it has nothing
+pub fun unsent(channel: *Channel) view.View {
+    val writing: *Operation = ?channel.writing;
+    if (!writing.waiting || writing.kind != transport.WRITE) { ret view.view(nil, 0); }
+    ret view.view(writing.buffer, writing.length);
+}
+
+# the stream took the first `count` bytes of `unsent`, at least one. the owner writes
+# the rest again
+pub fun sent(channel: *Channel, count: usize) {
+    val writing: *Operation = ?channel.writing;
+    settle(channel, writing, transport.completed(writing.token, writing.kind, count));
+}
+
+# whether the owner has anything for the stream to send
+pub fun sends(channel: *Channel) bool {
+    ret channel.writing.waiting;
+}
+
+# whether the owner sends no more, and the client has yet to be told
+pub fun ends(channel: *Channel) bool {
+    ret channel.writing.waiting && channel.writing.kind == transport.SHUTDOWN_WRITE;
+}
+
+# the client has been told that no more will be sent
+pub fun ended(channel: *Channel) {
+    val writing: *Operation = ?channel.writing;
+    channel.shut = true;
+    settle(channel, writing, transport.completed(writing.token, writing.kind, 0));
+}
+
+# settles what was waiting on a stream that is gone, and refuses anything more
+pub fun break_off(channel: *Channel) {
+    channel.broken = true;
+    fail(channel, ?channel.reading, error.RESET);
+    fail(channel, ?channel.writing, error.RESET);
+}
+
+fun expire_one(channel: *Channel, operation: *Operation, now: time.Instant) {
+    if (!operation.waiting) { ret; }
+    cancel.expire(operation.scope, now);
+    val reason: cancel.Reason = cancel.reason(operation.scope);
+    if (sel reason.active)    { ret; }
+    if (sel reason.timed_out) { fail(channel, operation, error.TIMEOUT); }
+    or                        { fail(channel, operation, error.CANCELLED); }
+}
+
+# settles what waits under a scope that has ended, or whose deadline has passed
+pub fun expire(channel: *Channel, now: time.Instant) {
+    expire_one(channel, ?channel.reading, now);
+    expire_one(channel, ?channel.writing, now);
+}
+
+fun due_of_one(operation: *Operation) u64 {
+    if (!operation.waiting) { ret 0; }
+    val asked: cancel.DeadlineQuery = cancel.get_deadline(operation.scope);
+    if (sel asked.err) { ret 0; }
+    val deadline: opt[cancel.Deadline] = asked.ok;
+    if (sel deadline.none) { ret 0; }
+    val due: u64 = time.instant_to_nsec(deadline.some.at);
+    # zero says never, and this one has passed
+    if (due == 0) { ret 1; }
+    ret due;
+}
+
+# when `expire` next has work for a deadline alone, in monotonic nanoseconds, zero for
+# never
+pub fun due_of(channel: *Channel) u64 {
+    val read_due:  u64 = due_of_one(?channel.reading);
+    val write_due: u64 = due_of_one(?channel.writing);
+    if (read_due == 0 || (write_due != 0 && write_due < read_due)) { ret write_due; }
+    ret read_due;
+}
+
+# takes the operation that settled first of those its owner has not heard of
+# ---
+# output: how it went
+# ret:    whether there was one
+pub fun take(channel: *Channel, output: *transport.Completion) bool {
+    var first: *Operation = ?channel.reading;
+    if (!first.settled || (channel.writing.settled && channel.writing.order < first.order)) {
+        first = ?channel.writing;
+    }
+    if (!first.settled) { ret false; }
+    first.settled = false;
+    @output       = first.completion;
+    ret true;
+}
+
+#[testing]
+rec Rig {
+    pages:   A.Allocator;
+    wakes:   wake.Queue;
+    channel: Channel;
+    scope:   cancel.Scope;
+    bytes:   [8]u8;
+}
+
+#[testing]
+fun rig_make(rig: *Rig) bool {
+    page.make(?rig.pages);
+    wake.init(?rig.wakes, ?rig.pages);
+    ret init(?rig.channel, wake.waker(?rig.wakes, 1))
+        && operation_ok(cancel.make_child(?rig.scope, ?rig.channel.root,
+        opt[time.Instant].none{}));
+}
+
+# the owner hears of the next settled operation, as `kind`, `status` and `count`
+#[testing]
+fun rig_hears(rig: *Rig, kind: transport.Kind, status: transport.Status, count: usize) bool {
+    var settled: transport.Completion;
+    ret take(?rig.channel, ?settled) && transport.complete(?rig.channel.transport, ?settled)
+        && settled.kind == kind && settled.status == status && settled.count == count;
+}
+
+#[testing]
+fun taken(submitted: res[transport.Token, error.Error]) bool {
+    ret sel submitted.ok;
+}
+
+test channel__settles_in_order_and_never_inside_a_submit {
+    var rig: Rig;
+    if (!rig_make(?rig)) { ret 1; }
+    val channel: *Channel             = ?rig.channel;
+    val stream:  *transport.Transport = ?channel.transport;
+    val hello:   [5]u8                = "hello";
+    val none:    view.View            = view.view(nil, 0);
+
+    if (!taken(transport.readable(stream, ?rig.scope, 0))
+        || !taken(transport.write(stream, ?rig.scope, ?hello[0], 5, 0))
+        || taken(transport.read(stream, ?rig.scope, ?rig.bytes[0], 8, 0))
+        || rig_hears(?rig, transport.READABLE, transport.IO_COMPLETE, 0)
+        || feed(channel, none, false) != 0) { ret 2; }
+
+    # the write settled first, with less than all of it
+    if (unsent(channel).len != 5) { ret 3; }
+    sent(channel, 3);
+    if (unsent(channel).len != 0 || feed(channel, view.view(?hello[0], 5), false) != 0
+        || !rig_hears(?rig, transport.WRITE, transport.IO_COMPLETE, 3)
+        || !rig_hears(?rig, transport.READABLE, transport.IO_COMPLETE, 0)) { ret 4; }
+
+    # a read takes what it has room for, and the end only once nothing is left
+    if (!taken(transport.read(stream, ?rig.scope, ?rig.bytes[0], 3, 0))
+        || feed(channel, view.view(?hello[0], 5), true) != 3
+        || !rig_hears(?rig, transport.READ, transport.IO_COMPLETE, 3)
+        || !taken(transport.read(stream, ?rig.scope, ?rig.bytes[3], 5, 0))
+        || feed(channel, view.view(?hello[3], 2), true) != 2
+        || !rig_hears(?rig, transport.READ, transport.IO_COMPLETE, 2)
+        || rig.bytes[0] != 'h' || rig.bytes[4] != 'o'
+        || !taken(transport.read(stream, ?rig.scope, ?rig.bytes[0], 8, 0))
+        || feed(channel, none, true) != 0
+        || !rig_hears(?rig, transport.READ, transport.IO_END, 0)) { ret 5; }
+
+    if (ends(channel) || !taken(transport.shutdown_write(stream, ?rig.scope, 0))
+        || !ends(channel)) { ret 6; }
+    ended(channel);
+    if (!rig_hears(?rig, transport.SHUTDOWN_WRITE, transport.IO_COMPLETE, 0)
+        || taken(transport.write(stream, ?rig.scope, ?hello[0], 5, 0))
+        || taken(transport.close(stream, 0))) { ret 7; }
+    if (!operation_ok(cancel.dnit(?rig.scope)) || !destroy(channel)) { ret 8; }
+    ret 0;
+}
+
+test channel__ends_operations_with_their_scope_or_their_stream {
+    var rig: Rig;
+    if (!rig_make(?rig)) { ret 1; }
+    val channel: *Channel             = ?rig.channel;
+    val stream:  *transport.Transport = ?channel.transport;
+    var timed:   cancel.Scope;
+    var alone:   cancel.Scope;
+    var bytes:   [2]u8;
+    if (!operation_ok(cancel.make_child(?timed, ?rig.scope,
+        opt[time.Instant].some{time.instant_from_nsec(50)}))
+        || !operation_ok(cancel.make_child(?alone, ?rig.scope, opt[time.Instant].none{}))) { ret 2; }
+
+    # a cancelled scope wakes the stream, whose turn settles what waited under it alone
+    if (!taken(transport.readable(stream, ?alone, 0))
+        || !taken(transport.write(stream, ?timed, ?bytes[0], 2, 0))
+        || due_of(channel) != 50) { ret 3; }
+    cancel.cancel(?alone);
+    var woken: wake.Wake;
+    if (wake.take(?rig.wakes, ?woken, 1) != 1) { ret 4; }
+    expire(channel, time.instant_from_nsec(49));
+    if (!rig_hears(?rig, transport.READABLE, transport.IO_CANCELLED, 0)
+        || due_of(channel) != 50) { ret 5; }
+    expire(channel, time.instant_from_nsec(50));
+    if (!rig_hears(?rig, transport.WRITE, transport.IO_TIMED_OUT, 0) || due_of(channel) != 0) { ret 6; }
+
+    # a stream that is gone ends the rest, and takes no more
+    if (!taken(transport.read(stream, ?rig.scope, ?bytes[0], 2, 0))) { ret 7; }
+    break_off(channel);
+    if (!rig_hears(?rig, transport.READ, transport.IO_CLOSED, 0)
+        || taken(transport.read(stream, ?rig.scope, ?bytes[0], 2, 0))
+        || taken(transport.write(stream, ?rig.scope, ?bytes[0], 2, 0))) { ret 8; }
+    if (!operation_ok(cancel.dnit(?timed)) || !operation_ok(cancel.dnit(?alone))
+        || !operation_ok(cancel.dnit(?rig.scope)) || !destroy(channel)) { ret 9; }
+    ret 0;
+}

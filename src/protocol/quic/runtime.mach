@@ -63,8 +63,12 @@ use qt:          quic.transport;
 use quic.transport.binding;
 use quic.transport_parameters;
 
+use http.core.exchange;
 use http.core.message;
-use h3: http.h3.connection;
+use http.core.method;
+use http.core.status;
+use http_transport: http.core.transport;
+use h3:             http.h3.connection;
 
 use process_admission: hedge.admission;
 use hedge.allowance;
@@ -73,6 +77,7 @@ use hedge.clock;
 use hedge.config.lanes;
 use hedge.config.schema;
 use hedge_connection: hedge.connection;
+use hedge.dispatch.call;
 use hedge.dispatch.plan;
 use hedge.idle;
 use hedge.listener;
@@ -86,12 +91,15 @@ use hedge.protocol.quic.retried;
 use hedge.protocol.quic.routing;
 use sends_api: hedge.protocol.quic.sends;
 use hedge.protocol.quic.steering;
-use hedge_tls:     hedge.protocol.tls;
+use hedge_tls: hedge.protocol.tls;
+use hedge.protocol.tunnel;
+use hedge.service;
 use hedge_storage: hedge.storage;
 use hedge.telemetry;
 use hedge.testing;
 use wheel: hedge.timer;
 use A:     std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
 use allocator_testing: std.allocator.testing;
 use io_wake:           std.io.wake;
@@ -204,6 +212,8 @@ pub rec RuntimeConfig {
     backing: *A.Allocator;
     # request memory for every h3 exchange is claimed from here
     chunks: *hedge_storage.Chunks;
+    # where the tunnels of h3 streams are counted
+    tunnels: *tunnel.Counters;
     # the worker's buffer pool, which every connection's account is opened on
     memory: *memory.Memory;
     # the worker's timer, which holds every connection deadline. the worker
@@ -281,6 +291,7 @@ pub rec PumpConfig {
     handshake_timeout_ns: u64;
     request_timeout_ns:   u64;
     linger_ns:            u64;
+    tunnel_timeout_ns:    u64;
     idle_timeout_ms:      u64;
     drain_timeout_ns:     u64;
     # what each connection's account may hold, and how long it may wait for
@@ -300,6 +311,7 @@ rec ConnectionConfig {
     handshake_timeout_ns: u64;
     request_timeout_ns:   u64;
     linger_ns:            u64;
+    tunnel_timeout_ns:    u64;
     idle_timeout_ms:      u64;
     drain_timeout_ns:     u64;
     memory_budgets:       memory.Budgets;
@@ -347,6 +359,7 @@ pub rec PendingConfig {
     handshake_timeout_ns: u64;
     request_timeout_ns:   u64;
     linger_ns:            u64;
+    tunnel_timeout_ns:    u64;
     idle_timeout_ms:      u64;
     drain_timeout_ns:     u64;
     memory_budgets:       memory.Budgets;
@@ -527,6 +540,7 @@ pub rec Connection {
     call_memory_bytes:  usize;
     request_timeout_ns: u64;
     linger_ns:          u64;
+    tunnel_timeout_ns:  u64;
     memory_wait_ns:     u64;
     # when a connection waiting on memory is closed, zero when it is not waiting
     memory_deadline_ns: u64;
@@ -605,6 +619,7 @@ pub rec Pump {
     handshake_timeout_ns:     u64;
     request_timeout_ns:       u64;
     linger_ns:                u64;
+    tunnel_timeout_ns:        u64;
     idle_timeout_ms:          u64;
     drain_timeout_ns:         u64;
     connection_limit:         opt[usize];
@@ -667,6 +682,7 @@ pub rec Runtime {
     wakes:    *io_wake.Queue;
     sessions: h3_session.Pool;
     chunks:   *hedge_storage.Chunks;
+    tunnels:  *tunnel.Counters;
     memory:   *memory.Memory;
     backing:  *A.Allocator;
     # the live connections, so every sweep costs what is live rather than what
@@ -683,7 +699,11 @@ pub rec Runtime {
     live_total:       usize;
     # live records whose pump has moved to a later plan or admission bank,
     # kept exact by the marks at each swap and the releases
-    superseded_total:    usize;
+    superseded_total: usize;
+    # when a drain cuts what it has not seen finish, zero before one has begun: the
+    # connections a reload superseded, and every one once the runtime stops
+    superseded_drain_ns: u64;
+    stop_drain_ns:       u64;
     datagram_failures:   u64;
     connection_failures: u64;
     stateless_dropped:   u64;
@@ -1478,6 +1498,7 @@ pub fun make(controls: *ControlView, runtime: *Runtime, config: RuntimeConfig) b
     }
     or { allowance.join(?runtime.handshake_slots, config.handshake_slots, config.worker); }
     runtime.chunks            = config.chunks;
+    runtime.tunnels           = config.tunnels;
     runtime.memory            = config.memory;
     runtime.backing           = config.backing;
     runtime.timers            = config.timers;
@@ -2019,6 +2040,7 @@ fun apply_pump_config(runtime: *Runtime, pump: *Pump, config: *PumpConfig) {
     pump.handshake_timeout_ns     = config.handshake_timeout_ns;
     pump.request_timeout_ns       = config.request_timeout_ns;
     pump.linger_ns                = config.linger_ns;
+    pump.tunnel_timeout_ns        = config.tunnel_timeout_ns;
     pump.idle_timeout_ms          = config.idle_timeout_ms;
     pump.drain_timeout_ns         = config.drain_timeout_ns;
     pump.connection_limit         = config.connection_limit;
@@ -2252,6 +2274,29 @@ pub fun update(controls: *ControlView, runtime: *Runtime, handle: PumpHandle,
 pub fun update_all(controls: *ControlView, runtime: *Runtime, updates: *PumpUpdate,
     count: usize) UpdateResult {
     ret update_transaction(controls, runtime, updates, count, true, true);
+}
+
+# tells the connections a reload superseded when `cut_superseded` is to be expected, for
+# what they carry to end on its own terms before then
+pub fun drain_superseded(controls: *ControlView, runtime: *Runtime, drain_at_ns: u64) {
+    runtime.superseded_drain_ns = drain_at_ns;
+    var i: usize = runtime.live_head;
+    for (i != NO_CONNECTION) {
+        val value: *Connection = connection_at(controls, i);
+        if (value.superseded) { mark_ready(controls, runtime, i); }
+        i = value.next_live;
+    }
+}
+
+# ends the connections a reload superseded that its drain did not see finish
+pub fun cut_superseded(controls: *ControlView, runtime: *Runtime, now_ns: u64) {
+    var i: usize = runtime.live_head;
+    for (i != NO_CONNECTION) {
+        val value: *Connection = connection_at(controls, i);
+        val next:  usize       = value.next_live;
+        if (value.superseded) { fail_connection(controls, runtime, i, now_ns); }
+        i = next;
+    }
 }
 
 # whether one more connection fits the process's limit and the pump's, if it
@@ -2885,6 +2930,7 @@ fun initialize_connection(controls: *ControlView, runtime: *Runtime, pump_index:
     value.call_memory_bytes  = config_snapshot.call_memory_bytes;
     value.request_timeout_ns = config_snapshot.request_timeout_ns;
     value.linger_ns          = config_snapshot.linger_ns;
+    value.tunnel_timeout_ns  = config_snapshot.tunnel_timeout_ns;
     value.memory_wait_ns     = config_snapshot.memory_wait_ns;
     # the connection's account spans every hedge lane. quic owns its three
     # (send, receive, crypto) and hedge composes its own (io, request) onto the
@@ -3041,6 +3087,7 @@ fun snapshot_pending_config(source: *PumpConfig,
     output.handshake_timeout_ns = source.handshake_timeout_ns;
     output.request_timeout_ns   = source.request_timeout_ns;
     output.linger_ns            = source.linger_ns;
+    output.tunnel_timeout_ns    = source.tunnel_timeout_ns;
     output.idle_timeout_ms      = source.idle_timeout_ms;
     output.drain_timeout_ns     = source.drain_timeout_ns;
     output.memory_budgets       = source.memory_budgets;
@@ -3065,6 +3112,7 @@ fun materialize_pending_config(source: *PendingConfig,
     output.handshake_timeout_ns = source.handshake_timeout_ns;
     output.request_timeout_ns   = source.request_timeout_ns;
     output.linger_ns            = source.linger_ns;
+    output.tunnel_timeout_ns    = source.tunnel_timeout_ns;
     output.idle_timeout_ms      = source.idle_timeout_ms;
     output.drain_timeout_ns     = source.drain_timeout_ns;
     output.memory_budgets       = source.memory_budgets;
@@ -3761,7 +3809,8 @@ fun start_h3(controls: *ControlView, runtime: *Runtime, value: *Connection,
         || !h3_session.begin(session, ?value.assembly.driver, ?value.storage.scope,
         value.plan, value.budgets, value.limits, value.max_requests,
         value.listener_name, peer, local,
-        value.request_timeout_ns, value.linger_ns, now_ns,
+        value.request_timeout_ns, value.linger_ns, value.tunnel_timeout_ns,
+        runtime.tunnels, now_ns,
         memory.borrowed_source(?value.storage.borrower), ?value.assembly.account,
         runtime.chunks, value.call_memory_bytes,
         io_wake.waker(runtime.wakes, timer_owner(connection_index)))) {
@@ -3817,6 +3866,10 @@ fun drive_h3(controls: *ControlView, runtime: *Runtime, value: *Connection,
     if (value.state == CONNECTION_GRACEFUL
         && session.state == h3_session.ACTIVE) {
         if (!h3_session.begin_graceful(session)) { ret false; }
+    }
+    if (runtime.stop_drain_ns != 0) { h3_session.drain(session, runtime.stop_drain_ns); }
+    if (value.superseded && runtime.superseded_drain_ns != 0) {
+        h3_session.drain(session, runtime.superseded_drain_ns);
     }
     # a session still moving when its step bound runs out goes back on the
     # ready list, as serve.drive does for a TCP connection
@@ -5062,6 +5115,8 @@ pub fun graceful_pump(controls: *ControlView, runtime: *Runtime, handle: PumpHan
             if (value.state == CONNECTION_LIVE) {
                 if (!finish(controls, runtime, i, now_ns)) { ret FAILED; }
             }
+            # one a reload already signalled may now be cut sooner
+            or (value.state == CONNECTION_GRACEFUL) { mark_ready(controls, runtime, i); }
             # a handshake still running at drain cannot be served after it,
             # so it ends now rather than at its idle timeout
             or (value.state == CONNECTION_ACCEPTING) {
@@ -5073,8 +5128,13 @@ pub fun graceful_pump(controls: *ControlView, runtime: *Runtime, handle: PumpHan
     ret OK;
 }
 
-pub fun graceful_all(controls: *ControlView, runtime: *Runtime, now_ns: u64) Status {
+# has every pump take no more, and every connection finish what it has
+# ---
+# drain_at_ns: when `cancel_all` is to be expected for what has not
+pub fun graceful_all(controls: *ControlView, runtime: *Runtime, drain_at_ns: u64,
+    now_ns: u64) Status {
     if (runtime == nil || !runtime.initialized || now_ns == 0) { ret INVALID; }
+    runtime.stop_drain_ns = drain_at_ns;
     var status: Status = OK;
     val slots:  usize  = pump_slots(controls);
     var i:      usize  = 0;
@@ -5132,10 +5192,10 @@ pub fun cancel_all(controls: *ControlView, runtime: *Runtime) Status {
     ret status;
 }
 
-pub fun stop(controls: *ControlView, runtime: *Runtime, now_ns: u64) Status {
+pub fun stop(controls: *ControlView, runtime: *Runtime, drain_at_ns: u64, now_ns: u64) Status {
     if (runtime == nil || !runtime.initialized) { ret INVALID; }
     runtime.stopping = true;
-    ret graceful_all(controls, runtime, now_ns);
+    ret graceful_all(controls, runtime, drain_at_ns, now_ns);
 }
 
 fun stateless_pending(pump: *Pump) bool {
@@ -8628,6 +8688,393 @@ test h3_session__out_of_steps_requeued {
         || value.h3_retiring) { ret 22; }
     if (!drive_h3(controls, ?runtime, value, index, time.instant_from_nsec(due), due)
         || !value.h3_retiring || session.state != h3_session.CLOSED) { ret 23; }
+    ret 0;
+}
+
+# what the tunnels of `TestTunnels` came to
+#[testing]
+rec TestTunnelled {
+    failed:    usize;
+    abandoned: usize;
+    released:  usize;
+    draining:  usize;
+    last:      http_transport.Status;
+}
+
+# the owner of one: it writes back what it reads, and ends once its client has
+#[testing]
+rec TestEcho {
+    all:       *TestTunnelled;
+    bytes:     [32]u8;
+    length:    usize;
+    written:   usize;
+    in_flight: bool;
+}
+
+#[testing]
+fun test_echo_drive(context: ptr, tunnel: *call.Tunnel,
+    completion: *http_transport.Completion) call.TunnelStatus {
+    val echo: *TestEcho = context::*TestEcho;
+    if (tunnel.draining) { echo.all.draining = echo.all.draining + 1; }
+    if (completion != nil) {
+        if (!http_transport.complete(tunnel.transport, completion)) { ret call.TUNNEL_FAILED; }
+        echo.in_flight = false;
+        echo.all.last  = completion.status;
+        if (completion.status == http_transport.IO_END) { ret call.TUNNEL_DONE; }
+        if (completion.status != http_transport.IO_COMPLETE) {
+            echo.all.failed = echo.all.failed + 1;
+            ret call.TUNNEL_FAILED;
+        }
+        if (completion.kind == http_transport.READ) {
+            echo.length  = completion.count;
+            echo.written = 0;
+        }
+        or { echo.written = echo.written + completion.count; }
+    }
+    if (echo.in_flight) { ret call.TUNNEL_PENDING; }
+    var submitted: res[http_transport.Token, io_error.Error];
+    if (echo.written != echo.length) {
+        submitted = http_transport.write(tunnel.transport, tunnel.scope,
+            ?echo.bytes[echo.written], echo.length - echo.written, 0);
+    }
+    or                     { submitted = http_transport.read(tunnel.transport, tunnel.scope, ?echo.bytes[0], 32, 0); }
+    if (sel submitted.err) { ret call.TUNNEL_FAILED; }
+    echo.in_flight = true;
+    ret call.TUNNEL_PENDING;
+}
+
+#[testing]
+fun test_echo_abandon(context: ptr, tunnel: *call.Tunnel) {
+    val echo: *TestEcho = context::*TestEcho;
+    echo.all.abandoned = echo.all.abandoned + 1;
+}
+
+#[testing]
+fun test_echo_release(context: ptr) {
+    val echo: *TestEcho = context::*TestEcho;
+    echo.all.released = echo.all.released + 1;
+}
+
+# opens a tunnel for what asks for one and answers anything else
+#[testing]
+fun test_serve_tunnels(context: ptr, active: *call.Call) exchange.ServiceStatus {
+    if (call.request(active).method.kind != method.EXTENDED_CONNECT) {
+        ret service.respond(active, status.NO_CONTENT);
+    }
+    val made: res[*TestEcho, A.Error] = A.zallocate[TestEcho](call.allocator_of(active), 1);
+    if (sel made.err) { ret exchange.SERVICE_FAILED; }
+    made.ok.all = context::*TestTunnelled;
+    if (!call.tunnel(active, call.TunnelOwner{ctx: (made.ok)::ptr, drive: test_echo_drive,
+        abandon: test_echo_abandon, release: test_echo_release})) {
+        ret service.respond(active, status.NOT_IMPLEMENTED);
+    }
+    ret service.respond(active, status.OK);
+}
+
+# a live connection whose server opens tunnels, and a client of it written in frames
+#[testing]
+rec TestTunnels {
+    fixture:      TestControls;
+    controls:     *ControlView;
+    runtime:      Runtime;
+    established:  TestEstablished;
+    value:        *Connection;
+    memory:       arena.Arena;
+    graph:        schema.Graph;
+    plan:         plan.Plan;
+    applications: [1]service.Application;
+    registry:     service.Applications;
+    all:          TestTunnelled;
+    counters:     tunnel.Counters;
+    streams:      [8]qt.Stream;
+}
+
+#[testing]
+fun test_tunnels(live: *TestTunnels) bool {
+    live.controls = test_controls(?live.fixture);
+    if (!test_make(?live.fixture, ?live.runtime, test_allocator())
+        || test_establish(?live.fixture, live.controls, ?live.runtime, ?live.established) != 0) {
+        ret false;
+    }
+    live.runtime.tunnels = ?live.counters;
+
+    val graph: *schema.Graph = ?live.graph;
+    schema.reset_graph(graph);
+    schema.set_text(?graph.server_name, "test");
+    schema.add_hosts(graph, 1);
+    schema.set_text(?graph.hosts[0].name, "site");
+    schema.set_text(?graph.hosts[0].listener, "quic-test");
+    schema.add_server_names(graph, ?graph.hosts[0], 1);
+    schema.set_text(?graph.hosts[0].server_names[0], "example.test");
+    schema.add_services(graph, 1);
+    graph.services[0].kind = schema.SERVICE_APPLICATION;
+    schema.set_text(?graph.services[0].name, "site");
+    schema.set_text(?graph.services[0].target, "site");
+    schema.add_routes(graph, 1);
+    schema.set_text(?graph.routes[0].name, "root");
+    schema.set_text(?graph.routes[0].host, "site");
+    schema.set_text(?graph.routes[0].path, "/**");
+    schema.set_text(?graph.routes[0].service, "site");
+    var resolver: service.Resolver = service.no_resolver();
+    resolver.applications = ?live.registry;
+    hedge_storage.renew_region(?live.memory);
+    if (!service.make_applications(?live.registry, ?live.applications[0], 1)
+        || !service.register_application(?live.registry, "site",
+        service.Handler{ctx: (?live.all)::ptr, serve: test_serve_tunnels}, 0)
+        || plan.compile(?live.plan, 1, graph, ?live.memory, ?resolver, nil).status
+        != plan.PLAN_OK) { ret false; }
+
+    val value: *Connection = connection_at(live.controls, live.established.index);
+    live.value               = value;
+    value.state              = CONNECTION_LIVE;
+    value.policy             = ?live.established.policy;
+    value.plan               = ?live.plan;
+    value.budgets            = ?test_steps_budgets;
+    value.limits             = message.limits_default();
+    value.max_requests       = 8;
+    value.call_memory_bytes  = 64 * 1024;
+    value.request_timeout_ns = 1000000000;
+    value.tunnel_timeout_ns  = 60000000000;
+    value.peer               = test_client_at();
+    value.local              = test_server_at();
+    value.listener_name      = "quic-test";
+    # a handshake alone draws on neither lane
+    value.assembly.account.budgets[memory.LANE_IO::usize]      = 1024 * 1024;
+    value.assembly.account.budgets[memory.LANE_REQUEST::usize] = 1024 * 1024;
+
+    var control: [3]u8 = [3]u8{0x00, 0x04, 0x00};
+    if (!test_send_unidirectional(?dialer.driver, ?control[0], 3) || !test_turns(live)) { ret false; }
+    ret true;
+}
+
+# has each side take what the other sent, until both have settled
+#[testing]
+fun test_turns(live: *TestTunnels) bool {
+    val now_ns: *u64  = ?live.established.now_ns;
+    var i:      usize = 0;
+    for (i < 6) {
+        if (!test_carry(?dialer.driver, ?dialer_scope, ?live.value.assembly.driver,
+            test_server_at(), test_client_at(), now_ns)
+            || !drive_h3(live.controls, ?live.runtime, live.value, live.established.index,
+            time.instant_from_nsec(@now_ns), @now_ns)
+            || !test_carry(?live.value.assembly.driver, ?live.value.storage.scope,
+            ?dialer.driver, test_client_at(), test_server_at(), now_ns)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a literal field with a literal name, neither in huffman code
+#[testing]
+fun test_put_field(output: *u8, at: usize, name: str, value: str) usize {
+    val name_length:  usize = str_len(name);
+    val value_length: usize = str_len(value);
+    var cursor:       usize = at + 1;
+    output[at] = 0x20 | name_length::u8;
+    if (name_length >= 7) {
+        output[at]     = 0x27;
+        output[cursor] = (name_length - 7)::u8;
+        cursor         = cursor + 1;
+    }
+    std_memory.raw_copy(?output[cursor], name::*u8, name_length);
+    cursor         = cursor + name_length;
+    output[cursor] = value_length::u8;
+    std_memory.raw_copy(?output[cursor + 1], value::*u8, value_length);
+    ret cursor + 1 + value_length;
+}
+
+# opens stream `slot` with a request for `asked`, or a CONNECT to `protocol` when it has one
+#[testing]
+fun test_ask(live: *TestTunnels, slot: usize, asked: str, protocol: str) bool {
+    val opened: qt.OpenResult = qt.open_stream[binding.Binding](?dialer.driver,
+        qt.BIDIRECTIONAL);
+    if (opened.status != qt.STATUS_OK) { ret false; }
+    live.streams[slot] = opened.stream;
+    # one byte says how long the frame is, and the section has no use for the table
+    var frame: [256]u8;
+    var end:   usize = 5;
+    frame[0] = 0x01;
+    frame[1] = 0x40;
+    frame[3] = 0;
+    frame[4] = 0;
+    end      = test_put_field(?frame[0], end, ":method", asked);
+    if (protocol != nil) { end = test_put_field(?frame[0], end, ":protocol", protocol); }
+    end      = test_put_field(?frame[0], end, ":scheme", "https");
+    end      = test_put_field(?frame[0], end, ":path", "/chat");
+    end      = test_put_field(?frame[0], end, ":authority", "example.test");
+    frame[2] = (end - 3)::u8;
+    ret end - 3 < 256 && qt.write_stream[binding.Binding](?dialer.driver, opened.stream,
+        ?frame[0], end).count == end;
+}
+
+#[testing]
+fun test_say(live: *TestTunnels, slot: usize, text: str) bool {
+    var frame:  [64]u8;
+    val length: usize = str_len(text);
+    frame[0] = 0x00;
+    frame[1] = length::u8;
+    std_memory.raw_copy(?frame[2], text::*u8, length);
+    ret qt.write_stream[binding.Binding](?dialer.driver, live.streams[slot], ?frame[0],
+        length + 2).count == length + 2;
+}
+
+# whether what comes next on stream `slot` is one DATA frame of `text`
+#[testing]
+fun test_hears(live: *TestTunnels, slot: usize, text: str) bool {
+    if (!test_turns(live)) { ret false; }
+    var frame:  [64]u8;
+    val length: usize         = str_len(text);
+    val read:   qt.ReadResult = qt.read_stream[binding.Binding](?dialer.driver,
+        live.streams[slot], ?frame[0], 64);
+    ret read.count == length + 2 && frame[0] == 0x00 && frame[1]::usize == length
+        && std_memory.raw_equal(?frame[2], text::*u8, length);
+}
+
+# the first byte of the first field line that answers stream `slot`, which names a status of
+# the static table: 0xd9 is `:status 200`. zero when there is none
+#[testing]
+fun test_answer(live: *TestTunnels, slot: usize) u8 {
+    if (!test_turns(live)) { ret 0; }
+    var head: [2]u8;
+    var rest: [128]u8;
+    if (qt.read_stream[binding.Binding](?dialer.driver, live.streams[slot], ?head[0], 2).count
+        != 2 || head[0] != 0x01 || head[1] < 3 || head[1] > 63
+        || qt.read_stream[binding.Binding](?dialer.driver, live.streams[slot], ?rest[0],
+        head[1]::usize).count != head[1]::usize) { ret 0; }
+    ret rest[2];
+}
+
+#[testing]
+fun test_finish(live: *TestTunnels, slot: usize) bool {
+    ret qt.finish_stream[binding.Binding](?dialer.driver, live.streams[slot]).status
+        == qt.STATUS_OK;
+}
+
+#[testing]
+fun test_opens(live: *TestTunnels, slot: usize) bool {
+    ret test_ask(live, slot, "CONNECT", "websocket") && test_answer(live, slot) == 0xd9;
+}
+
+# whether stream `slot` was reset, and with what
+#[testing]
+fun test_reset_with(live: *TestTunnels, slot: usize, code: u64) bool {
+    var byte: [1]u8;
+    if (!test_turns(live)) { ret false; }
+    val read: qt.ReadResult = qt.read_stream[binding.Binding](?dialer.driver,
+        live.streams[slot], ?byte[0], 1);
+    ret read.count == 0 && !read.fin && read.application_error == code;
+}
+
+#[testing]
+fun test_tunnel_counts(live: *TestTunnels, opened: u64, ended: u64, abandoned: u64) bool {
+    ret live.counters.opened == opened && live.counters.ended == ended
+        && live.counters.abandoned == abandoned && live.all.released::u64 == ended
+        && live.all.abandoned::u64 == abandoned;
+}
+
+# a tunnel on a stream of HTTP/3 carries bytes both ways from its first, beside other
+# requests, and ends with its stream and never the connection
+test h3_tunnel__is_one_stream_among_others {
+    var fixture: TestTunnels;
+    val live:    *TestTunnels = ?fixture;
+    if (!test_tunnels(live)) { ret 1; }
+    if (!test_ask(live, 0, "CONNECT", "websocket") || !test_say(live, 0, "early")
+        || test_answer(live, 0) != 0xd9 || !test_hears(live, 0, "early")) { ret 2; }
+    if (!test_ask(live, 1, "GET", nil) || !test_finish(live, 1)
+        || test_answer(live, 1) == 0) { ret 3; }
+    if (!test_say(live, 0, "ping") || !test_hears(live, 0, "ping")
+        || !test_tunnel_counts(live, 1, 0, 0)) { ret 4; }
+
+    # the client's end is the owner's to answer, which answers with its own
+    if (!test_finish(live, 0) || !test_turns(live)) { ret 5; }
+    # a DATA frame of nothing ends the stream
+    var end:  [2]u8;
+    val last: qt.ReadResult = qt.read_stream[binding.Binding](?dialer.driver, live.streams[0],
+        ?end[0], 2);
+    if (last.count != 2 || end[0] != 0x00 || end[1] != 0 || !last.fin || live.all.last != http_transport.IO_END
+        || !test_tunnel_counts(live, 1, 1, 0)) { ret 6; }
+
+    # a client that breaks off tells the owner, whose stream it is alone
+    if (!test_opens(live, 2) || !test_opens(live, 3)
+        || qt.cancel_stream_send[binding.Binding](?dialer.driver, live.streams[2],
+        h3.H3_REQUEST_CANCELLED).status != qt.STATUS_OK || !test_turns(live)
+        || !test_tunnel_counts(live, 3, 2, 0) || live.all.failed != 1) { ret 7; }
+    if (!test_say(live, 3, "still") || !test_hears(live, 3, "still")) { ret 8; }
+
+    # a protocol nobody here speaks, and one stream more
+    if (!test_ask(live, 4, "CONNECT", "connect-ip") || test_answer(live, 4) == 0xd9
+        || !test_tunnel_counts(live, 3, 2, 0)
+        || !test_say(live, 3, "on") || !test_hears(live, 3, "on")) { ret 9; }
+    ret 0;
+}
+
+# a tunnel that stands still is cut alone, and the request's own time is none of its
+test h3_tunnel__standing_still_is_cut {
+    var fixture: TestTunnels;
+    val live:    *TestTunnels = ?fixture;
+    if (!test_tunnels(live) || !test_opens(live, 0)) { ret 1; }
+    val now_ns: *u64 = ?live.established.now_ns;
+    @now_ns = @now_ns + 2000000000;
+    if (!test_say(live, 0, "awake") || !test_hears(live, 0, "awake")) { ret 2; }
+
+    val session: *h3_session.Session = h3_session.session_at(?live.runtime.sessions,
+        live.controls.sessions, live.value.h3_session);
+    session.storage.host.tunnel_timeout_ns = 5000000000;
+    if (!test_opens(live, 1)) { ret 3; }
+    var due: u64 = 0;
+    if (!h3_session.next_deadline(session, ?due) || due > @now_ns + 5000000000) { ret 4; }
+    @now_ns = @now_ns + 5000000000;
+    if (!test_reset_with(live, 1, h3.H3_REQUEST_CANCELLED)
+        || !test_tunnel_counts(live, 2, 1, 1)) { ret 5; }
+    if (!test_say(live, 0, "here") || !test_hears(live, 0, "here")) { ret 6; }
+    ret 0;
+}
+
+# a drain tells every tunnel and waits for them, and a connection that is lost takes all
+# that are left along
+test h3_tunnel__drains_and_goes_with_its_connection {
+    var fixture: TestTunnels;
+    val live:    *TestTunnels = ?fixture;
+    if (!test_tunnels(live) || !test_opens(live, 0) || !test_opens(live, 1) || !test_opens(live, 2)) { ret 1; }
+    val now_ns: *u64 = ?live.established.now_ns;
+    live.runtime.stop_drain_ns = @now_ns + 30000000000;
+    live.value.state           = CONNECTION_GRACEFUL;
+    if (!test_turns(live) || live.all.draining < 3 || !test_tunnel_counts(live, 3, 0, 0)) { ret 2; }
+    if (!test_say(live, 1, "bye") || !test_hears(live, 1, "bye") || !test_finish(live, 1)
+        || !test_turns(live) || !test_tunnel_counts(live, 3, 1, 0)) { ret 3; }
+
+    val session: *h3_session.Session = h3_session.session_at(?live.runtime.sessions,
+        live.controls.sessions, live.value.h3_session);
+    if (session.state == h3_session.CLOSED || !h3_session.cancel_session(session)) { ret 4; }
+    var i: usize = 0;
+    for (i < 8) {
+        drive_h3(live.controls, ?live.runtime, live.value, live.established.index,
+            time.instant_from_nsec(@now_ns), @now_ns);
+        i = i + 1;
+    }
+    if (!test_tunnel_counts(live, 3, 3, 2)) { ret 5; }
+    ret 0;
+}
+
+# a connection that a reload superseded is told of its end and meets it, tunnels and all
+test h3_tunnel__is_cut_with_a_superseded_connection {
+    var fixture: TestTunnels;
+    val live:    *TestTunnels = ?fixture;
+    if (!test_tunnels(live) || !test_opens(live, 0)) { ret 1; }
+    val now_ns: *u64 = ?live.established.now_ns;
+    live.value.superseded = true;
+    drain_superseded(live.controls, ?live.runtime, @now_ns + 1000000000);
+    if (!live.value.ready || !test_turns(live) || live.all.draining == 0
+        || !test_say(live, 0, "bye") || !test_hears(live, 0, "bye")) { ret 2; }
+
+    cut_superseded(live.controls, ?live.runtime, @now_ns);
+    var i: usize = 0;
+    for (i < 8) {
+        drive_h3(live.controls, ?live.runtime, live.value, live.established.index,
+            time.instant_from_nsec(@now_ns), @now_ns);
+        i = i + 1;
+    }
+    if (!test_tunnel_counts(live, 1, 1, 1)) { ret 3; }
     ret 0;
 }
 

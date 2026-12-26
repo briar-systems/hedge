@@ -369,8 +369,8 @@ held back.
 `hedge_timers_claimed` and `hedge_timers_armed` are gauges of the worker's
 timing wheel: the entries a connection or plane has claimed, and those with a
 deadline armed, reported once per loop turn.
-`hedge_tunnels_open` is a gauge of the upgraded connections, those a hosted
-application runs and the WebSockets a proxy relays. `hedge_tunnels_total` counts
+`hedge_tunnels_open` is a gauge of the upgraded connections and streams, those a
+hosted application runs and the WebSockets a proxy relays. `hedge_tunnels_total` counts
 those opened, and `hedge_tunnels_abandoned_total` those hedge cut while their
 owner still ran them: at `tunnel_ms`, at a drain deadline, or when the
 connection failed.
@@ -605,11 +605,12 @@ server how far a client has read.
 Every hosted application drains alongside the workers, toward the same
 deadline, and is stopped once the last worker has.
 
-A connection a hosted application upgraded is told the drain began and when its
+A connection or a stream a hosted application upgraded is told the drain began and when its
 deadline is, and ends on its owner's terms, a WebSocket with a close for
 instance, until then. A WebSocket a proxy relays goes on meanwhile. Either is
 cut at the deadline like any other, and a reload drains the upgraded connections
-of the generation it supersedes the same way. While it runs,
+and streams of the generation it supersedes the same way. An HTTP/2 or HTTP/3 connection
+takes no new requests during a drain, and stays open until its last stream has ended. While it runs,
 `server.timeouts.tunnel_ms` (default 60000, 60 seconds; 0 for none) cuts one
 whose bytes have stood still in both directions for that long.
 
@@ -755,26 +756,35 @@ and `detail` is what the operating system said of it, where it said anything.
 
 ### WebSockets
 
-A `proxy` service passes WebSockets on with nothing to configure. When a client
-asks to open one over HTTP/1.1, in cleartext or over TLS, hedge sends the
-upstream the request with its upgrade. If the upstream agrees, the two
-connections become one that hedge relays both ways without reading it. Any other
-answer reaches the client as an ordinary response.
+A `proxy` service passes WebSockets on with nothing to configure, over every
+protocol its listener speaks. When a client asks to open one, hedge sends the
+upstream an HTTP/1.1 request with its upgrade. If the upstream agrees, hedge
+relays the bytes both ways without reading them. Any other answer reaches the
+client as an ordinary response.
 
-- A request that asks for another protocol, or leaves out a part of the
-  handshake, is passed on without its upgrade. So is every request over HTTP/2
-  and HTTP/3. Browsers open their WebSockets over HTTP/1.1, so the listener
-  needs `http/1.1` among its `protocols`.
+- Over HTTP/1.1 the WebSocket takes the client's connection over. Over HTTP/2 and
+  HTTP/3 it is one stream of it, opened by an extended `CONNECT` (RFC 8441, RFC
+  9220), and the connection's other requests go on beside it. It ends its own
+  stream and never the connection.
+- An HTTP/1.1 request that asks for another protocol, or leaves out a part of the
+  handshake, is passed on without its upgrade. An extended `CONNECT` for another
+  protocol is answered `501`, as is one to a service that opens no WebSocket.
+- For a WebSocket on a stream hedge makes the handshake with the upstream itself. An
+  upstream that answers it with a `2xx` instead of agreeing is answered for with
+  a `502`, since the client would take that for an open WebSocket.
 - `server.timeouts.tunnel_ms` closes a WebSocket on which neither side has sent
   anything for that long, 60 seconds unless it is set. An application whose
-  WebSockets are quiet for longer sends pings, or raises it.
+  WebSockets are quiet for longer sends pings, or raises it. An HTTP/3 connection
+  on which nothing at all is sent also ends after `server.timeouts.keep_alive_ms`, 75
+  seconds unless it is set, and takes its WebSockets along, so raise both.
 - An open WebSocket holds none of a budget's `concurrency`, and the request's
   deadline no longer applies to it.
 - A graceful stop lets open WebSockets go on until `server.timeouts.drain_ms`
   has passed and then closes them. A reload does the same to those of the
   configuration it replaces. Clients are expected to reconnect.
 - A slow reader on one side slows the other down, and hedge holds at most 8 KiB
-  each way for it.
+  each way for it, besides what the client's window lets it send on an HTTP/2 or HTTP/3
+  stream. The other streams of the connection are not slowed.
 
 ## Automatic certificate management
 
