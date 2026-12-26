@@ -1,0 +1,689 @@
+# the encoders of one worker, and the streams being compressed with them
+#
+# an encoder takes hundreds of KiB, a request's own memory is a fraction of that, and
+# most requests hold an encoder for less than a millisecond. so a worker keeps them:
+# one is made when a stream needs it and none is free, lent to one stream after
+# another, and given back once nobody has needed it for a while, or at once when the
+# worker's memory is nearly spent. there is no fixed number of them. they are charged to
+# an account in the worker's connection memory, and one is only made while that leaves
+# new connections their room.
+#
+# a stream holds an encoder only while it uses it. one whose client reads slowly, or
+# whose service has nothing to say for the moment, would keep it from the others for
+# as long as that lasts. so `drive` takes back the encoder of a stream that did nothing
+# for `STALL_NS`: what the encoder still held is written out into small pieces, which the
+# stream gives before anything else, and the next bytes go to any other encoder. when
+# there is none by then the stream goes on uncompressed, in the coding's own form for
+# that, so a stream that began always gets to its end.
+
+use hedge.clock;
+use hedge.compress.coding;
+use hedge_memory: hedge.memory;
+use std.allocator;
+use std.allocator.page;
+use io_wake: std.io.wake;
+use std.memory;
+use std.memory.buffers;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# how long a stream may leave its encoder unused before it is taken back. a stream
+# that gets another one loses the window it compressed against
+pub val STALL_NS: u64 = 1000000000;
+# how long an encoder nobody uses is kept
+pub val KEPT_NS: u64 = 10000000000;
+# how many are taken back in one turn of the worker, each of which may end a block
+val MOST_TAKEN_BACK: usize = 8;
+# a piece of what an encoder held when it was taken back. it is seldom more than one
+val PIECE_BYTES: usize = 16384;
+# where a chunk's own record ends and what it is for begins
+val ALIGN: usize = 16;
+
+# an encoder, at the start of the memory it is in
+# ---
+# chunk:   that memory
+# coding:  what it compresses to
+# older:   the one put down before it while both are free
+# newer:   the one put down after it
+# idle_ns: when it was put down
+rec Encoder {
+    chunk:   buffers.Chunk;
+    coding:  *coding.Coding;
+    older:   *Encoder;
+    newer:   *Encoder;
+    idle_ns: u64;
+}
+
+# some of a stream's output that waits to be given, at the start of the memory it is in
+# ---
+# first:  the first byte not given yet
+# length: how many bytes it holds, with those before `first`
+rec Piece {
+    chunk:  buffers.Chunk;
+    next:   *Piece;
+    first:  usize;
+    length: usize;
+}
+
+# a stream being compressed, at the start of the memory it is in
+# ---
+# room:       memory after the record, for whoever opened the stream
+# room_bytes: how much
+# encoder:    the encoder it holds, or nil
+# held:       the encoder has taken input that was not flushed since
+# ending:     the coding was asked to end the stream
+# ended:      and has
+# first:      output that goes before what comes next, the last piece in `last`
+# used_ns:    when it last used its encoder
+# older:      the stream that used one before it, among those that hold one
+# newer:      the one that used one after it
+# previous:   its neighbors among all open streams
+pub rec Stream {
+    store:      *Store;
+    chunk:      buffers.Chunk;
+    room:       *u8;
+    room_bytes: usize;
+    coding:     *coding.Coding;
+    carry:      coding.Carry;
+    encoder:    *Encoder;
+    held:       bool;
+    ending:     bool;
+    ended:      bool;
+    first:      *Piece;
+    last:       *Piece;
+    used_ns:    u64;
+    older:      *Stream;
+    newer:      *Stream;
+    previous:   *Stream;
+    next:       *Stream;
+}
+
+# ---
+# borrower: how its account sees the worker's memory
+# waker:    wakes the plane that calls `drive`
+# opened:   whether the account is open, which it is from the first stream on
+# oldest:   the free encoder put down longest ago
+# newest:   the one put down last, which is used first
+# stalest:  the stream that has not used its encoder for longest
+# latest:   the one that used one last
+# streams:  every open stream
+# due_ns:   when the plane is to call `drive`, 0 for never
+pub rec Store {
+    memory:   *hedge_memory.Memory;
+    borrower: hedge_memory.Borrower;
+    source:   buffers.Source;
+    account:  buffers.Account;
+    waker:    io_wake.Waker;
+    opened:   bool;
+    oldest:   *Encoder;
+    newest:   *Encoder;
+    stalest:  *Stream;
+    latest:   *Stream;
+    streams:  *Stream;
+    due_ns:   u64;
+}
+
+# makes an empty store, which takes no memory before its first stream
+# ---
+# store: where it is made, which must not move while a stream is open
+# pool:  the worker's memory
+# waker: wakes the plane that drives it
+pub fun make(store: *Store, pool: *hedge_memory.Memory, waker: io_wake.Waker) {
+    memory.raw_zero(store::ptr, $size_of(Store));
+    store.memory = pool;
+    store.waker  = waker;
+}
+
+fun open_account(store: *Store) bool {
+    if (store.opened)        { ret true; }
+    if (store.memory == nil) { ret false; }
+    var budgets: hedge_memory.Budgets = hedge_memory.no_budgets();
+    # what bounds it is the memory there is, which is asked for each time
+    budgets.lanes[hedge_memory.LANE_REQUEST::usize] = 0 - 1;
+    hedge_memory.borrower(?store.borrower, store.memory, store.waker.owner, 0, budgets);
+    store.source = hedge_memory.borrowed_source(?store.borrower);
+    store.opened = hedge_memory.open(?store.borrower, ?store.account);
+    ret store.opened;
+}
+
+# memory for `bytes`, or none where a new connection would not get it either
+fun acquire(store: *Store, bytes: usize, output: *buffers.Chunk) bool {
+    if (!hedge_memory.room(store.memory, hedge_memory.charged(bytes))) { ret false; }
+    val got: buffers.Acquired = buffers.source_acquire(?store.source, ?store.account,
+        buffers.Request{bytes: bytes, align: ALIGN, lane: hedge_memory.LANE_REQUEST,
+        secret: false}, false);
+    if (!sel got.status.ok) { ret false; }
+    @output = got.chunk;
+    ret true;
+}
+
+fun give_back(store: *Store, chunk: buffers.Chunk) {
+    buffers.source_release(?store.source, ?store.account, chunk);
+}
+
+# has the plane call `drive` by `due_ns`, unless it is to sooner already
+fun watch(store: *Store, due_ns: u64) {
+    if (store.due_ns != 0 && store.due_ns <= due_ns) { ret; }
+    store.due_ns = due_ns;
+    # a wake that is refused leaves memory held for longer and nothing worse
+    io_wake.wake(?store.waker);
+}
+
+fun aligned(bytes: usize) usize {
+    ret (bytes + ALIGN - 1) & ~(ALIGN - 1);
+}
+
+fun state_of(encoder: *Encoder) *u8 {
+    ret (encoder::usize + aligned($size_of(Encoder)))::*u8;
+}
+
+fun unlink_encoder(store: *Store, encoder: *Encoder) {
+    if (encoder.older != nil) { encoder.older.newer = encoder.newer; }
+    or                        { store.oldest = encoder.newer; }
+    if (encoder.newer != nil) { encoder.newer.older = encoder.older; }
+    or                        { store.newest = encoder.older; }
+    encoder.older = nil;
+    encoder.newer = nil;
+}
+
+# a free encoder of a coding, or a new one, or nil when there is no memory for it
+fun pick_up(store: *Store, wanted: *coding.Coding) *Encoder {
+    var free: *Encoder = store.newest;
+    for (free != nil) {
+        if (free.coding == wanted) {
+            unlink_encoder(store, free);
+            wanted.renew(state_of(free));
+            ret free;
+        }
+        free = free.older;
+    }
+
+    var chunk: buffers.Chunk;
+    if (!acquire(store, aligned($size_of(Encoder)) + wanted.state_bytes, ?chunk)) { ret nil; }
+    val encoder: *Encoder = chunk.data::*Encoder;
+    encoder.chunk   = chunk;
+    encoder.coding  = wanted;
+    encoder.older   = nil;
+    encoder.newer   = nil;
+    encoder.idle_ns = 0;
+    if (!wanted.make(state_of(encoder), wanted.state_bytes)) {
+        give_back(store, chunk);
+        ret nil;
+    }
+    ret encoder;
+}
+
+# keeps an encoder for the next stream, unless its memory is wanted elsewhere
+fun put_down(store: *Store, encoder: *Encoder, now_ns: u64) {
+    if (hedge_memory.short(store.memory)) {
+        give_back(store, encoder.chunk);
+        ret;
+    }
+    encoder.idle_ns = now_ns;
+    encoder.older   = store.newest;
+    encoder.newer   = nil;
+    if (store.newest != nil) { store.newest.newer = encoder; }
+    or                       { store.oldest = encoder; }
+    store.newest = encoder;
+    watch(store, now_ns + KEPT_NS);
+}
+
+fun unlink_user(store: *Store, stream: *Stream) {
+    if (stream.older != nil) { stream.older.newer = stream.newer; }
+    or                       { store.stalest = stream.newer; }
+    if (stream.newer != nil) { stream.newer.older = stream.older; }
+    or                       { store.latest = stream.older; }
+    stream.older = nil;
+    stream.newer = nil;
+}
+
+fun link_user(store: *Store, stream: *Stream, now_ns: u64) {
+    stream.used_ns = now_ns;
+    stream.older   = store.latest;
+    stream.newer   = nil;
+    if (store.latest != nil) { store.latest.newer = stream; }
+    or                       { store.stalest = stream; }
+    store.latest = stream;
+}
+
+# gives a stream an encoder if it has none, as far as there is one, and notes that it
+# uses it
+fun hold(stream: *Stream) {
+    val store:  *Store = stream.store;
+    val now_ns: u64    = clock.monotonic_ns();
+    if (stream.encoder != nil) { unlink_user(store, stream); }
+    or {
+        stream.encoder = pick_up(store, stream.coding);
+        if (stream.encoder == nil) { ret; }
+        watch(store, now_ns + STALL_NS);
+    }
+    link_user(store, stream, now_ns);
+}
+
+fun let_go(stream: *Stream) {
+    if (stream.encoder == nil) { ret; }
+    unlink_user(stream.store, stream);
+    put_down(stream.store, stream.encoder, clock.monotonic_ns());
+    stream.encoder = nil;
+    stream.held    = false;
+}
+
+# opens a stream with an encoder
+# ---
+# store:  the worker's store
+# wanted: the coding to compress to
+# bytes:  how much memory the caller needs beside, as long as the stream is open
+# ret:    the stream, or nil when there is no memory for it
+pub fun open(store: *Store, wanted: *coding.Coding, bytes: usize) *Stream {
+    var chunk: buffers.Chunk;
+    if (!open_account(store)
+        || !acquire(store, aligned($size_of(Stream)) + bytes, ?chunk)) { ret nil; }
+    val stream: *Stream = chunk.data::*Stream;
+    memory.raw_zero(stream::ptr, $size_of(Stream));
+    stream.store      = store;
+    stream.chunk      = chunk;
+    stream.room       = ?chunk.data[aligned($size_of(Stream))];
+    stream.room_bytes = chunk.bytes - aligned($size_of(Stream));
+    stream.coding     = wanted;
+    stream.next       = store.streams;
+    if (store.streams != nil) { store.streams.previous = stream; }
+    store.streams = stream;
+
+    hold(stream);
+    if (stream.encoder == nil) {
+        close(stream);
+        ret nil;
+    }
+    ret stream;
+}
+
+fun drop_piece(stream: *Stream) {
+    val piece: *Piece = stream.first;
+    stream.first = piece.next;
+    if (stream.first == nil) { stream.last = nil; }
+    give_back(stream.store, piece.chunk);
+}
+
+# lets go of everything a stream holds, whether or not it ended
+pub fun close(stream: *Stream) {
+    val store: *Store = stream.store;
+    let_go(stream);
+    for (stream.first != nil) { drop_piece(stream); }
+    if (stream.previous != nil) { stream.previous.next = stream.next; }
+    or                          { store.streams = stream.next; }
+    if (stream.next != nil)     { stream.next.previous = stream.previous; }
+    give_back(store, stream.chunk);
+}
+
+# gives output that was written when the encoder was taken back
+fun give_pieces(stream: *Stream, output: *u8, room: usize) usize {
+    var written: usize = 0;
+    for (stream.first != nil && written < room) {
+        val piece: *Piece = stream.first;
+        val bytes: *u8    = piece::*u8;
+        var count: usize  = piece.length - piece.first;
+        if (count > room - written) { count = room - written; }
+        memory.raw_copy(?output[written], ?bytes[piece.first], count);
+        piece.first = piece.first + count;
+        written     = written + count;
+        if (piece.first == piece.length) { drop_piece(stream); }
+    }
+    ret written;
+}
+
+# runs the coding, and keeps what it means for the stream's encoder
+fun run_coding(stream: *Stream, op: coding.Op, input: *u8, length: usize, output: *u8,
+    room: usize) coding.Step {
+    var state: *u8 = nil;
+    if (stream.encoder != nil) { state = state_of(stream.encoder); }
+    if (op == coding.FINISH)   { stream.ending = true; }
+    val done: coding.Step = stream.coding.run(?stream.carry, state, op, input, length, output, room);
+    if (state != nil && done.taken != 0) { stream.held = true; }
+    if (done.status == coding.DONE) {
+        if (op == coding.FLUSH)  { stream.held = false; }
+        if (op == coding.FINISH) { stream.ended = true; }
+    }
+    ret done;
+}
+
+# does an operation for a stream, with an encoder while there is one
+# ---
+# stream: the stream
+# op:     the operation. once it is `coding.FINISH` it stays that
+# input:  the input, for `coding.ENCODE` alone
+# length: its length
+# output: where the output goes
+# room:   how much room it has, at least `coding.LEAST_ROOM`
+# ret:    how far it got
+pub fun run(stream: *Stream, op: coding.Op, input: *u8, length: usize, output: *u8,
+    room: usize) coding.Step {
+    val given: usize = give_pieces(stream, output, room);
+    if (stream.first != nil || room - given < coding.LEAST_ROOM) {
+        ret coding.step(coding.FULL, 0, given);
+    }
+    if (stream.ended || (op == coding.FLUSH && !stream.held)) {
+        ret coding.step(coding.DONE, 0, given);
+    }
+
+    # only input is worth an encoder a stream does not have
+    if (length != 0 || stream.encoder != nil) { hold(stream); }
+    val done: coding.Step = run_coding(stream, op, input, length, ?output[given], room - given);
+    if (stream.ended) { let_go(stream); }
+    ret coding.step(done.status, done.taken, given + done.written);
+}
+
+# whether everything the stream took can be decoded from what it gave
+pub fun flushed(stream: *Stream) bool {
+    ret stream.first == nil && !stream.held;
+}
+
+# the piece the next output goes to, with room for some
+fun open_piece(stream: *Stream) *Piece {
+    if (stream.last != nil && stream.last.chunk.bytes - stream.last.length >= coding.LEAST_ROOM) {
+        ret stream.last;
+    }
+    var chunk: buffers.Chunk;
+    if (!acquire(stream.store, PIECE_BYTES, ?chunk)) { ret nil; }
+    val piece: *Piece = chunk.data::*Piece;
+    piece.chunk  = chunk;
+    piece.next   = nil;
+    piece.first  = aligned($size_of(Piece));
+    piece.length = piece.first;
+    if (stream.last != nil) { stream.last.next = piece; }
+    or                      { stream.first = piece; }
+    stream.last = piece;
+    ret piece;
+}
+
+# takes a stream's encoder back, writing out what it holds
+# ---
+# ret: false when there is no memory to write it to, which leaves the rest in the
+#      encoder and the stream whole
+fun take_back(stream: *Stream) bool {
+    var op: coding.Op = coding.FLUSH;
+    if (stream.ending) { op = coding.FINISH; }
+    for (!stream.ended && (stream.held || stream.ending)) {
+        val piece: *Piece = open_piece(stream);
+        if (piece == nil) { ret false; }
+        val bytes: *u8         = piece::*u8;
+        val done:  coding.Step = run_coding(stream, op, nil, 0, ?bytes[piece.length],
+            piece.chunk.bytes - piece.length);
+        if (done.status == coding.FAILED) { ret false; }
+        piece.length = piece.length + done.written;
+    }
+    let_go(stream);
+    ret true;
+}
+
+# takes back the encoders of streams that do not use them, and gives back the memory
+# of those nobody took for a while
+pub fun drive(store: *Store, now_ns: u64) {
+    if (!store.opened) { ret; }
+    val short:  bool    = hedge_memory.short(store.memory);
+    var stream: *Stream = store.stalest;
+    var taken:  usize   = 0;
+    for (stream != nil && taken < MOST_TAKEN_BACK && now_ns >= stream.used_ns + STALL_NS) {
+        val newer: *Stream = stream.newer;
+        taken = taken + 1;
+        # one that cannot be taken back is tried again a stall later
+        if (!take_back(stream)) {
+            unlink_user(store, stream);
+            link_user(store, stream, now_ns);
+        }
+        stream = newer;
+    }
+    for (store.oldest != nil && (short || now_ns >= store.oldest.idle_ns + KEPT_NS)) {
+        val encoder: *Encoder = store.oldest;
+        unlink_encoder(store, encoder);
+        give_back(store, encoder.chunk);
+    }
+
+    store.due_ns = 0;
+    if (store.stalest != nil) { store.due_ns = store.stalest.used_ns + STALL_NS; }
+    if (store.oldest != nil
+        && (store.due_ns == 0 || store.oldest.idle_ns + KEPT_NS < store.due_ns)) {
+        store.due_ns = store.oldest.idle_ns + KEPT_NS;
+    }
+}
+
+# when `drive` has something to do
+# ---
+# ret: false when it does not
+pub fun deadline(store: *Store, at_ns: *u64) bool {
+    if (store.due_ns == 0) { ret false; }
+    @at_ns = store.due_ns;
+    ret true;
+}
+
+# gives everything back, streams that are still open included. their bodies must not
+# be read any more
+# ---
+# ret: false when the account could not be closed
+pub fun release(store: *Store) bool {
+    if (!store.opened) { ret true; }
+    for (store.streams != nil) { close(store.streams); }
+    for (store.oldest != nil) {
+        val encoder: *Encoder = store.oldest;
+        unlink_encoder(store, encoder);
+        give_back(store, encoder.chunk);
+    }
+    store.due_ns = 0;
+    store.opened = !hedge_memory.close(store.memory, ?store.account);
+    ret !store.opened;
+}
+
+# a coding whose encoder is large and only copies, so a test sees what the store does
+# with it: a byte it holds back until it is flushed is one only that encoder has
+#[testing]
+val TEST_STATE: usize = 262144;
+
+# ---
+# held: bytes taken and not written yet
+#[testing]
+rec TestEncoder {
+    held:  [4096]u8;
+    count: usize;
+}
+
+#[testing]
+fun test_make(state: *u8, bytes: usize) bool {
+    test_renew(state);
+    ret bytes == TEST_STATE;
+}
+
+#[testing]
+fun test_renew(state: *u8) {
+    (state::*TestEncoder).count = 0;
+}
+
+# without an encoder every byte is written with a dash before it, and the end is a dot
+#[testing]
+fun test_run(carry: *coding.Carry, state: *u8, op: coding.Op, input: *u8, length: usize,
+    output: *u8, room: usize) coding.Step {
+    var written: usize = 0;
+    if (state == nil) {
+        var taken: usize = 0;
+        for (taken < length) {
+            if (room - written < 2) { ret coding.step(coding.FULL, taken, written); }
+            output[written]     = '-';
+            output[written + 1] = input[taken];
+            written             = written + 2;
+            taken               = taken + 1;
+        }
+    }
+    or (op == coding.ENCODE) {
+        val encoder: *TestEncoder = state::*TestEncoder;
+        memory.raw_copy(?encoder.held[encoder.count], input, length);
+        encoder.count = encoder.count + length;
+        ret coding.step(coding.DONE, length, 0);
+    }
+    or {
+        val encoder: *TestEncoder = state::*TestEncoder;
+        written = encoder.count;
+        if (written > room) { written = room; }
+        memory.raw_copy(output, ?encoder.held[0], written);
+        memory.raw_copy(?encoder.held[0], ?encoder.held[written], encoder.count - written);
+        encoder.count = encoder.count - written;
+        if (encoder.count != 0) { ret coding.step(coding.FULL, 0, written); }
+    }
+    if (op == coding.FINISH) {
+        if (written == room) { ret coding.step(coding.FULL, 0, written); }
+        output[written] = '.';
+        written         = written + 1;
+    }
+    ret coding.step(coding.DONE, length, written);
+}
+
+#[testing]
+val TEST_CODING: coding.Coding = coding.Coding{
+    name:        "test",
+    state_bytes: TEST_STATE,
+    make:        test_make,
+    renew:       test_renew,
+    run:         test_run,
+};
+
+#[testing]
+rec Fixture {
+    pages: allocator.Allocator;
+    pool:  hedge_memory.Memory;
+    store: Store;
+}
+
+#[testing]
+fun test_store(fixture: *Fixture, bytes: usize) bool {
+    page.make(?fixture.pages);
+    if (!hedge_memory.make(?fixture.pool, bytes, ?fixture.pages)) { ret false; }
+    make(?fixture.store, ?fixture.pool, io_wake.no_waker());
+    ret true;
+}
+
+#[testing]
+fun test_feed(stream: *Stream, text: str) bool {
+    var output: [64]u8;
+    val done:   coding.Step = run(stream, coding.ENCODE, text::*u8, str_len(text), ?output[0], 64);
+    ret done.status == coding.DONE && done.taken == str_len(text) && done.written == 0;
+}
+
+# whether an operation gives a text and is done
+#[testing]
+fun test_gives(stream: *Stream, op: coding.Op, input: str, text: str) bool {
+    var output: [256]u8;
+    val done:   coding.Step = run(stream, op, input::*u8, str_len(input), ?output[0], 256);
+    if (done.status != coding.DONE || done.written != str_len(text)) { ret false; }
+    var i: usize = 0;
+    for (i < done.written) {
+        if (output[i] != text[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+#[testing]
+fun test_done(fixture: *Fixture) bool {
+    ret release(?fixture.store) && hedge_memory.snapshot(?fixture.pool).accounts == 0
+        && hedge_memory.destroy(?fixture.pool);
+}
+
+# one encoder serves one stream after another, and is given back when nobody comes
+test open__an_encoder_is_kept_for_the_next_stream {
+    var fixture: Fixture;
+    if (!test_store(?fixture, 4194304)) { ret 1; }
+    val store: *Store = ?fixture.store;
+    if (hedge_memory.snapshot(?fixture.pool).accounts != 0) { ret 2; }
+
+    val first: *Stream = open(store, ?TEST_CODING, 100);
+    if (first == nil || first.room_bytes < 100 || first.encoder == nil) { ret 3; }
+    val used: *Encoder = first.encoder;
+    if (!test_feed(first, "abc") || !test_gives(first, coding.FINISH, "", "abc.")) { ret 4; }
+    # an ended stream has given its encoder on before it is closed
+    val second: *Stream = open(store, ?TEST_CODING, 100);
+    if (second == nil || second.encoder != used) { ret 5; }
+    val third: *Stream = open(store, ?TEST_CODING, 100);
+    if (third == nil || third.encoder == used)       { ret 6; }
+    if (!test_gives(second, coding.FINISH, "", ".")) { ret 7; }
+    close(first);
+    close(second);
+    close(third);
+
+    var due: u64 = 0;
+    val now: u64 = clock.monotonic_ns();
+    if (!deadline(store, ?due) || store.oldest == nil) { ret 8; }
+    drive(store, now + KEPT_NS / 2);
+    if (store.oldest == nil || !deadline(store, ?due)) { ret 9; }
+    drive(store, now + KEPT_NS * 2);
+    if (store.oldest != nil || deadline(store, ?due)) { ret 10; }
+    if (!test_done(?fixture))                         { ret 11; }
+    ret 0;
+}
+
+# a stream that rests loses its encoder and none of its bytes, and goes on with another
+# or, where there is none, without
+test drive__takes_the_encoder_of_a_stream_that_rests {
+    var fixture: Fixture;
+    if (!test_store(?fixture, 400000)) { ret 1; }
+    val store: *Store  = ?fixture.store;
+    val slow:  *Stream = open(store, ?TEST_CODING, 0);
+    if (slow == nil || !test_feed(slow, "abc") || flushed(slow)) { ret 2; }
+    # no memory for a second encoder while the first is lent
+    if (open(store, ?TEST_CODING, 0) != nil) { ret 3; }
+    drive(store, slow.used_ns + STALL_NS - 1);
+    if (slow.encoder == nil) { ret 4; }
+    drive(store, slow.used_ns + STALL_NS);
+    if (slow.encoder != nil || slow.first == nil || flushed(slow)) { ret 5; }
+
+    val other: *Stream = open(store, ?TEST_CODING, 0);
+    if (other == nil)                                                        { ret 6; }
+    if (!test_gives(slow, coding.ENCODE, "de", "abc-d-e") || !flushed(slow)) { ret 7; }
+    if (!test_gives(other, coding.FINISH, "", "."))                          { ret 8; }
+    # the other has let go of it, so what comes next is held back again
+    if (!test_feed(slow, "fg") || slow.encoder == nil)               { ret 9; }
+    if (!test_gives(slow, coding.FLUSH, "", "fg") || !flushed(slow)) { ret 10; }
+    # one with nothing in it is simply taken
+    drive(store, slow.used_ns + STALL_NS);
+    if (slow.encoder != nil || slow.first != nil)                         { ret 11; }
+    if (!test_gives(slow, coding.FINISH, "", ".") || slow.encoder != nil) { ret 12; }
+    # whatever is still open goes with the store
+    if (!test_done(?fixture)) { ret 13; }
+    ret 0;
+}
+
+# an end that did not fit is written for the stream when its encoder is taken
+test drive__takes_an_encoder_in_the_middle_of_an_end {
+    var fixture: Fixture;
+    if (!test_store(?fixture, 4194304)) { ret 1; }
+    val stream: *Stream = open(?fixture.store, ?TEST_CODING, 0);
+    val text:   str     = "0123456789012345678901234567890123456789";
+    if (stream == nil || !test_feed(stream, text)) { ret 2; }
+    var output: [64]u8;
+    if (run(stream, coding.FINISH, nil, 0, ?output[0], coding.LEAST_ROOM).status != coding.FULL) { ret 3; }
+    drive(?fixture.store, stream.used_ns + STALL_NS);
+    if (stream.encoder != nil || !stream.ended) { ret 4; }
+    # room too small for the coding still takes what waits
+    val some: coding.Step = run(stream, coding.FINISH, nil, 0, ?output[0], 3);
+    if (some.status != coding.FULL || some.written != 3)  { ret 5; }
+    if (!test_gives(stream, coding.FINISH, "", "56789.")) { ret 6; }
+    if (!test_done(?fixture))                             { ret 7; }
+    ret 0;
+}
+
+# a worker that is short of memory keeps no encoder it is not using
+test put_down__gives_back_when_memory_is_short {
+    var fixture: Fixture;
+    if (!test_store(?fixture, 4194304)) { ret 1; }
+    val store:  *Store  = ?fixture.store;
+    val stream: *Stream = open(store, ?TEST_CODING, 0);
+    if (stream == nil) { ret 2; }
+    var chunk: buffers.Chunk;
+    for (!hedge_memory.short(?fixture.pool)) {
+        if (!acquire(store, 65536, ?chunk)) { brk; }
+    }
+    if (!hedge_memory.short(?fixture.pool)) { ret 4; }
+    close(stream);
+    if (store.oldest != nil) { ret 3; }
+    ret 0;
+}

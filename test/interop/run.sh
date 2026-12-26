@@ -20,7 +20,9 @@ work="$(mktemp -d)"
 origin_pid=""
 # longer than any request may be, and served only while its checks run
 long_file="test/interop/public/files/long.bin"
-trap 'rm -rf "$work" "$long_file"; stop_server; stop_origin' EXIT
+# a file with a compressed sibling that says something else, for the same time
+ready_file="test/interop/public/files/ready.txt"
+trap 'rm -rf "$work" "$long_file" "$ready_file" "$ready_file.gz"; stop_server; stop_origin' EXIT
 
 stop_origin() {
     if [ -n "$origin_pid" ] && kill -0 "$origin_pid" 2>/dev/null; then
@@ -538,7 +540,7 @@ cancel_one() {
         args+=(-sS "--$1" --cacert "$fixtures/root.pem" --limit-rate 100k
             --resolve api.example.com:9443:127.0.0.1 -o "$work/cancel-$i"
             -w '%{num_connects} %{exitcode}\n')
-        [ "$i" = 2 ] && args+=(--max-time 1)
+        [ "$i" = 2 ] && args+=(--max-time 1 --limit-rate 20k)
         args+=(https://api.example.com:9443/files/large.txt)
     done
     rm -f "$work"/cancel-?
@@ -658,6 +660,90 @@ check "a malformed PROXY header is refused" "" \
 check "an HTTP/2 preface behind a trusted PROXY header is served" 200 \
     "$(curl_code --http2-prior-knowledge -H 'Host: proxied.test' \
         --haproxy-protocol http://127.0.0.1:9081/hello)"
+
+# --- compression -------------------------------------------------------------
+
+start_server test/interop/compress.toml || exit 1
+
+seq 2000 > "$ready_file"
+echo "compressed beforehand" | gzip > "$ready_file.gz"
+
+# asks for a path with fields of its own: the head to one file, the body to another
+compress_get() {
+    local version="$1" path="$2"
+    shift 2
+    timeout 30 curl -sS --"$version" --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -D "$work/compress.head" \
+        -o "$work/compress.body" "$@" "https://api.example.com:9443$path" 2>/dev/null
+}
+
+# what the head says of the form it is in
+compress_head() {
+    tr -d '\r' < "$work/compress.head" | tr 'A-Z' 'a-z' \
+        | grep -E '^(content-encoding|vary|content-length|accept-ranges|content-range):' \
+        | sed 's/: /=/' | sort | paste -sd' '
+}
+
+# whether a path decodes to what is sent to a client that takes no coding
+compress_same() {
+    compress_get "$1" "$2" || return
+    cp "$work/compress.body" "$work/compress.plain"
+    compress_get "$1" "$2" -H 'Accept-Encoding: gzip' || return
+    gzip -dc < "$work/compress.body" 2>/dev/null | cmp -s - "$work/compress.plain" || return
+    echo "$(compress_head) from $(stat -c %s "$work/compress.plain")"
+}
+
+# when the events of a compressed stream could be decoded, in tenths of a second after
+# the first
+compress_events() {
+    timeout 30 curl -sSN --"$1" --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 -H 'Accept-Encoding: gzip' \
+        https://api.example.com:9443/public/events 2>/dev/null | python3 -c '
+import sys, time, zlib
+decoder, seen, start = zlib.decompressobj(31), [], None
+while piece := sys.stdin.buffer.read1(65536):
+    text = decoder.decompress(piece).decode().split()
+    start = start or time.time()
+    if text: seen.append((round((time.time() - start) * 2), text[-1]))
+print(*[f"{at}:{event}" for at, event in seen], decoder.eof)'
+}
+
+for version in http1.1 http2 http3-only; do
+    check "$version compresses a fixed response" \
+        "content-encoding=gzip vary=accept-encoding from 17" "$(compress_same $version /)"
+    check "$version compresses a file" \
+        "content-encoding=gzip vary=accept-encoding from 156000" \
+        "$(compress_same $version /files/large.txt)"
+    check "$version compresses a proxied response" \
+        "content-encoding=gzip vary=accept-encoding from 156000" \
+        "$(compress_same $version /public/files/large.txt)"
+    check "$version compresses a response from the cache" \
+        "content-encoding=gzip vary=accept-encoding from 70000" \
+        "$(compress_same $version /stored/$version)"
+    check "$version sends each event as it is compressed" "0:0 1:1 2:2 True" \
+        "$(compress_events $version)"
+    compress_get $version /public/cut -H 'Accept-Encoding: gzip'
+    check "$version never ends a compressed response that broke off" "failed failed" \
+        "$([ $? -eq 0 ] && echo ended || echo failed) $(gzip -t < "$work/compress.body" 2>/dev/null && echo whole || echo failed)"
+
+    compress_get $version /short -H 'Accept-Encoding: gzip'
+    check "$version leaves a short response" "content-length=17" "$(compress_head)"
+    compress_get $version /files/ready.txt -H 'Accept-Encoding: gzip'
+    check "$version sends a file that is compressed already" "compressed beforehand" \
+        "$(gzip -dc < "$work/compress.body" 2>/dev/null)"
+    compress_get $version /files/large.txt -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-9'
+    check "$version sends a range of the plain form" \
+        "accept-ranges=bytes content-length=10 content-range=bytes 0-9/156000 vary=accept-encoding" \
+        "$(compress_head)"
+    compress_get $version /files/large.txt -H 'Accept-Encoding: gzip' -I
+    tag="$(tr -d '\r' < "$work/compress.head" | sed -n 's/^etag: //p')"
+    check "$version tells a HEAD request the same" \
+        "content-encoding=gzip vary=accept-encoding W/" "$(compress_head) ${tag:0:2}"
+    compress_get $version /files/large.txt -H 'Accept-Encoding: gzip' -H "If-None-Match: $tag"
+    check "$version revalidates the compressed form" "304 $tag" \
+        "$(tr -d '\r' < "$work/compress.head" | sed -n '1s/^[^ ]* \([0-9]*\).*/\1/p') $(tr -d '\r' < "$work/compress.head" | sed -n 's/^etag: //p')"
+done
+rm -f "$ready_file" "$ready_file.gz"
 
 # --- a policy with no default identity --------------------------------------
 

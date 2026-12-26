@@ -501,6 +501,19 @@ A connection's budget is split into lanes:
   acknowledged, up to an eighth of the connection's memory and between the same
   bounds. Both of its lanes have room to keep track of every stream offered.
 
+A service that compresses its responses needs about 320 KiB for each one it is compressing
+at the moment, which is more than a request's own memory. That comes from the same
+pool, but from an account of the worker's and not the connection's, and there is no
+fixed number of them. A worker makes one when it needs one, uses it for one
+response after another, and gives it back when it was not needed for 10 seconds, or at
+once when memory runs short. One is only made while the pool would also let a new
+connection in, and without one a response is sent uncompressed. A response that made no
+progress for a second, because its client reads slowly or its service has nothing to
+send, gives its own up to the others. It takes one again when it goes on, and compresses
+a little worse for it. If there is none by then, the rest of it is sent uncompressed
+inside the gzip stream. Beside that, a response being compressed holds about 8 KiB until it ends.
+`hedge_memory_held_bytes` counts all of it under the `request` lane.
+
 Loading fails when `connection_memory_bytes` cannot fund both fixed lanes and one
 request with the longest head allowed, answered with the longest one allowed. With the
 default limits that takes 523 KiB, and 940 KiB when a listener serves QUIC. It also fails when a configured
@@ -973,7 +986,7 @@ not_found = "/404.html"
 media_types = { ps1 = "text/plain; charset=utf-8", webmanifest = "application/manifest+json" }
 ```
 
-A `static` service serves the files under `root`. `index` names the file a directory request serves, `index.html` by default. With `precompressed` set, a request that accepts `br` or `gzip` is served a `.br` or `.gz` sibling of the file when one exists.
+A `static` service serves the files under `root`. `index` names the file a directory request serves, `index.html` by default. With `precompressed` set, a request that accepts `br` or `gzip` is served a `.br` or `.gz` sibling of the file when one exists. Such a file is sent as it is, whether or not the service also compresses its responses ([Compression](#compression)).
 
 `cache_control` is the `Cache-Control` field the service sends, and `cache_control_rules` overrides it for the files whose path matches. The rules are tried in order and the first match wins. A file no rule matches carries `cache_control`, and with neither set the field is not sent. The field goes out on `200`, `206` and `304` responses, for GET and HEAD alike, and never on an error or a redirect.
 
@@ -982,6 +995,41 @@ A rule's `path` begins with `/` and is matched against the path of the file serv
 `not_found` names a file under `root`, written as a path that begins with `/`, that is served with status `404` whenever a request finds no file: a missing path, a directory with no index, anything that is not a regular file, a symlink, or a target the path checks refuse. It goes out with its own `Content-Type` and `Content-Length`, and HEAD gets the length with no body. It stands in for a representation that does not exist, so it carries no validators or `Cache-Control` and ignores conditions and ranges. Without `not_found`, or when the file cannot be opened at the time of the request, the `404` has an empty body.
 
 A file's `Content-Type` comes from its extension. The built-in table covers `html`/`htm`, `css`, `js`/`mjs`, `json`, `txt`, `md`, `mach`, `sh` (`application/x-sh`), `xml`, `svg`, `png`, `jpg`/`jpeg`, `gif`, `webp`, `ico`, `woff2`, `woff`, `ttf`, `wasm`, `pdf`, `zip` and `gz`, and anything else goes out as `application/octet-stream` rather than a guess. `media_types` adds or overrides types for this service. Each key is an extension without its dot, matched regardless of case, and each value is the field value sent. A configured type is used before the built-in table, a service holds at most 8, an extension may appear once whatever its case, and `media_types` is refused on any service that is not `static`.
+
+## Compression
+
+```toml
+[service.app]
+kind = "proxy"
+upstream = "127.0.0.1:9000"
+compress = true
+compress_types = ["text/html", "text/css", "application/json"]
+compress_min_bytes = 1024
+```
+
+With `compress` set, a service of any kind sends its responses compressed with gzip to clients that accept it. It is off by default, for two reasons:
+
+- **It can leak secrets (BREACH).** An encrypted response still shows its length, and a compressed one gets shorter when the same text occurs in it twice. If a response holds both a secret, such as a CSRF token, and something an attacker can choose, such as a search term it repeats, the attacker can recover the secret by having the victim's browser send many requests and watching the lengths. TLS does not prevent this. Do not compress such responses: leave `compress` off for the service, or have the application send `Cache-Control: no-transform` with them. Static files and responses without secrets are safe to compress.
+- **It costs CPU**, on the worker that serves the connection. Files that rarely change are better compressed once and served with `precompressed`.
+
+`compress_types` names the media types to compress, at most 16, in place of the default ones. Each is a type without parameters and matches that type alone, whatever its case. The default is `text/html`, `text/css`, `text/plain`, `text/javascript`, `text/xml`, `application/javascript`, `application/json`, `application/ld+json`, `application/manifest+json`, `application/problem+json`, `application/xml`, `application/xhtml+xml`, `application/rss+xml`, `application/atom+xml`, `application/wasm` and `image/svg+xml`. Server-sent events need `text/event-stream` in the list.
+
+`compress_min_bytes` is the length below which a response is left alone, 1024 by default. A response that does not say its length is compressed whatever it turns out to be.
+
+A response is also left alone when:
+
+- the client does not accept gzip, or weighs it below `identity` in `Accept-Encoding`
+- the client speaks HTTP/1.0, which has no way to tell the end of such a response from a broken connection
+- it has a `Content-Encoding` or `Content-Range` already, or a digest of its bytes (`Content-Digest`, `Repr-Digest`, `Digest`, `Content-MD5`)
+- it says `Cache-Control: no-transform`
+- it has no body, or its status permits none
+- there is no memory to spare for it (see [Connection memory](#connection-memory))
+
+A compressed response has `Content-Encoding: gzip` and no `Content-Length`. Its entity tag becomes a weak one, because its bytes are not those the tag was made for. `If-None-Match` works with it as before. `If-Match` and `If-Range` need a strong tag, so a client that only has the compressed form fails the first with `412` and gets the whole response for the second. A compressed response has no `Accept-Ranges`. A range request is answered with a part of the uncompressed form, under its strong tag, so a client never joins parts of the two. Every response that could have been compressed for another client has `Vary: Accept-Encoding`.
+
+What the service has produced is sent as soon as it has nothing more ready, so a response that comes bit by bit, such as server-sent events, reaches the client as it is produced. If the service fails halfway, the client sees the response break off, compressed or not.
+
+With `cache` set too, the cache keeps the uncompressed form and each response is compressed as it is sent.
 
 ## Caching
 

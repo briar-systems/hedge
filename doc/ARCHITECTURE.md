@@ -317,6 +317,16 @@ When caching is disabled, composition does not allocate a layer, entry table, or
 body arena and does not install a wrapper. It opens no cache root and starts no
 worker or timer.
 
+## Compression
+
+Compression (`hedge.compress`) is an optional layer around a service, outside its cache, so the cache keeps the form the service made and answers ranges and conditions from it. The layer does not touch the request. It attaches a transformer to the call, which runs once when a response is about to be committed, after the cache's interceptor and after a recorder has seen the head. That covers every response, whether the service, the cache or an error made it. A service that did not ask gets its own handler back.
+
+The transformer decides from the head, changes it, and puts a reader over the response's own body reader. Every protocol engine pulls that reader as it would the service's. It records what it reads before compressing it, flushes when the service's body has nothing more ready, and compresses at most 15 KiB each time the worker passes over its connections, so a long response does not hold up the others.
+
+A content coding is a table of functions (`hedge.compress.coding`), and another one is another table in the list `hedge.compress` offers. The contract demands one thing: after a flush the encoder holds nothing its stream still needs. A stream can then go on with another encoder, or with none, in the coding's own form for bytes that are not compressed.
+
+That is what the worker's store of encoders (`hedge.compress.store`) builds on. An encoder is lent to a stream while it makes progress and taken back when it stalls for a second. The store is charged to the worker's memory pool and has no fixed size.
+
 ## Web applications
 
 Hosted applications receive only the common HTTP service exchange, through the handler contract, and a lifecycle the supervisor drives. Hedge supplies background tasks to them through the same contract (see [HOSTING.md](HOSTING.md#background-tasks)), and may supply configuration, secrets, storage and telemetry the same way.

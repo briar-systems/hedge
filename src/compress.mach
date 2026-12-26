@@ -1,0 +1,358 @@
+# compression of responses as they are sent
+#
+# a layer around a service that asks for it, outside its cache. the layer does not touch
+# the request. it has the call's response transformed just before it is committed, when
+# its head is whole and nothing of it was sent, so it works on whatever answers: a
+# service of any kind, a stored response, a page for an error.
+#
+# a response is compressed when its type is one the service compresses, it is long
+# enough, it is not encoded, partial or marked `no-transform`, and the client weighs a
+# coding hedge has at least as high as none. it then has the coding's name, no length, no
+# ranges, and a weak validator, since its bytes are no longer those the tag was made for.
+# a response that is only left as it is for want of the client's consent or of memory
+# still varies on Accept-Encoding.
+#
+# a service that did not ask is given back its own handler, and its calls have no
+# transformer.
+
+use hedge.compress.body;
+use hedge.compress.coding;
+use hedge.compress.gzip;
+use hedge.compress.store;
+use hedge.config.schema;
+use hedge.dispatch.call;
+use hedge.http.accept_encoding;
+use hedge.http.cache_control;
+use hedge.http.validator;
+use hedge.service;
+use http.core.exchange;
+use http.core.field;
+use http.core.message;
+use http.core.method;
+use http.core.status;
+use std.allocator;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view;
+
+# how many codings there are, and which. of those a client weighs the same the first
+# one is used
+val CODINGS: usize = 1;
+
+fun offered(index: usize) *coding.Coding {
+    ret ?gzip.CODING;
+}
+
+# the media types compressed where a service names none
+val DEFAULT_TYPES: [16]str = [16]str{
+    "text/html", "text/css", "text/plain", "text/javascript", "text/xml",
+    "application/javascript", "application/json", "application/ld+json",
+    "application/manifest+json", "application/problem+json", "application/xml",
+    "application/xhtml+xml", "application/rss+xml", "application/atom+xml",
+    "application/wasm", "image/svg+xml",
+};
+val DEFAULT_TYPE_COUNT: usize = 16;
+
+val ACCEPT_RANGES: str = "accept-ranges";
+
+# one compressed service
+# ---
+# encoders:   the worker's
+# inner:      the service
+# configured: its configuration, borrowed from the generation's graph
+pub rec Binding {
+    encoders:   *store.Store;
+    inner:      service.Handler;
+    configured: *schema.Service;
+}
+
+# the bindings a plan draws from while it is constructed
+pub rec Bindings {
+    items:    *Binding;
+    capacity: usize;
+    len:      usize;
+    encoders: *store.Store;
+}
+
+pub fun make_bindings(bindings: *Bindings, items: *Binding, capacity: usize,
+    encoders: *store.Store) {
+    @bindings = Bindings{items: items, capacity: capacity, len: 0, encoders: encoders};
+}
+
+# the wrapper the service resolver installs. a service that did not ask is given back
+# untouched
+pub fun wrapper(context: ptr, configured: *schema.Service, inner: service.Handler,
+    output: *service.Handler) bool {
+    val bindings: *Bindings = context::*Bindings;
+    if (!configured.compress) {
+        @output = inner;
+        ret true;
+    }
+    if (bindings.len >= bindings.capacity) { ret false; }
+    val binding: *Binding = ?bindings.items[bindings.len];
+    @binding     = Binding{encoders: bindings.encoders, inner: inner, configured: configured};
+    bindings.len = bindings.len + 1;
+    @output      = service.Handler{ctx: binding::ptr, serve: serve};
+    ret true;
+}
+
+# a service entered again after it waited still has its transformer
+fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
+    val binding: *Binding = context::*Binding;
+    if (!call.attach_transformer(active, call.Transformer{
+        ctx: context, transform: transform
+    })) { ret exchange.SERVICE_FAILED; }
+    ret binding.inner.serve(binding.inner.ctx, active);
+}
+
+# what the head of a proposed response says to compression
+# ---
+# media:   its media type, without parameters
+# etag:    its ETag field, or nil
+# vary:    its last Vary field, or nil
+# varies:  Vary already covers Accept-Encoding
+# length:  what Content-Length says, or a length no body has when it says nothing
+# settled: the bytes of the body are not to change: they are encoded, a part of
+#          something, or vouched for by a digest
+rec Head {
+    media:   view.View;
+    etag:    *field.Field;
+    vary:    *field.Field;
+    varies:  bool;
+    length:  u64;
+    settled: bool;
+}
+
+val UNKNOWN_LENGTH: u64 = 0 - 1;
+
+fun blank(c: u8) bool {
+    ret c == ' ' || c == '\t';
+}
+
+# whether a comma separated list has a member, whatever its case
+fun lists(list: view.View, member: str) bool {
+    var at: usize = 0;
+    for (at < list.len) {
+        for (at < list.len && (blank(list.data[at]) || list.data[at] == ',')) { at = at + 1; }
+        var end: usize = at;
+        for (end < list.len && list.data[end] != ',') { end = end + 1; }
+        var last: usize = end;
+        for (last > at && blank(list.data[last - 1])) { last = last - 1; }
+        if (last > at && field.name_equal(view.view(?list.data[at], last - at), service.text_view(member))) {
+            ret true;
+        }
+        at = end;
+    }
+    ret false;
+}
+
+fun media_of(value: view.View) view.View {
+    var end: usize = 0;
+    for (end < value.len && value.data[end] != ';' && !blank(value.data[end])) { end = end + 1; }
+    ret view.view(value.data, end);
+}
+
+fun number_of(value: view.View) u64 {
+    var number: u64   = 0;
+    var i:      usize = 0;
+    for (i < value.len) {
+        val digit: u8 = value.data[i] - '0';
+        if (digit > 9 || number > (UNKNOWN_LENGTH - 9) / 10) { ret UNKNOWN_LENGTH; }
+        number = number * 10 + digit::u64;
+        i      = i + 1;
+    }
+    if (value.len == 0) { ret UNKNOWN_LENGTH; }
+    ret number;
+}
+
+fun named(item: *field.Field, name: str) bool {
+    ret field.name_equal(item.name, service.text_view(name));
+}
+
+fun read_head(fields: *field.Fields) Head {
+    var head: Head  = Head{length: UNKNOWN_LENGTH};
+    var i:    usize = 0;
+    for (i < fields.len) {
+        val item: *field.Field = ?fields.items[i];
+        if (named(item, field.CONTENT_TYPE))   { head.media = media_of(item.value); }
+        or (named(item, field.CONTENT_LENGTH)) { head.length = number_of(item.value); }
+        or (named(item, field.ETAG))           { head.etag = item; }
+        or (named(item, field.VARY)) {
+            head.vary   = item;
+            head.varies = head.varies || lists(item.value, "*")
+                || lists(item.value, field.ACCEPT_ENCODING);
+        }
+        or (named(item, field.CONTENT_ENCODING) || named(item, "content-range")
+            || named(item, "content-digest") || named(item, "repr-digest")
+            || named(item, "digest") || named(item, "content-md5")) { head.settled = true; }
+        i = i + 1;
+    }
+    ret head;
+}
+
+fun compressed_type(configured: *schema.Service, media: view.View) bool {
+    var count: usize = configured.compress_type_count;
+    if (count == 0) { count = DEFAULT_TYPE_COUNT; }
+    var i: usize = 0;
+    for (i < count) {
+        var entry: str = DEFAULT_TYPES[i & (DEFAULT_TYPE_COUNT - 1)];
+        if (configured.compress_type_count != 0)               { entry = schema.text(?configured.compress_types[i]); }
+        if (field.name_equal(media, service.text_view(entry))) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the coding a client weighs highest, or nil when it weighs none of them above zero and
+# at least as high as no coding at all
+fun choose(fields: *field.Fields) *coding.Coding {
+    var best:   *coding.Coding = nil;
+    var weight: usize          = 0;
+    var i:      usize          = 0;
+    for (i < CODINGS) {
+        val wanted: *coding.Coding = offered(i);
+        val given:  usize          = accept_encoding.weight_of(fields, wanted.name);
+        if (given > weight) {
+            best   = wanted;
+            weight = given;
+        }
+        i = i + 1;
+    }
+    if (weight < accept_encoding.weight_of(fields, accept_encoding.IDENTITY)) { ret nil; }
+    ret best;
+}
+
+# joins two texts in the call's memory
+# ---
+# ret: the joined text, empty when there was no memory for it
+fun joined(active: *call.Call, first: view.View, second: view.View) view.View {
+    val output: *u8 = service.arena_bytes(active, first.len + second.len);
+    if (output == nil) { ret view.view(nil, 0); }
+    memory.raw_copy(output, first.data, first.len);
+    memory.raw_copy(?output[first.len], second.data, second.len);
+    ret view.view(output, first.len + second.len);
+}
+
+# has the response vary on Accept-Encoding, in the Vary field it has where there is one
+fun add_vary(active: *call.Call, head: *Head) bool {
+    if (head.varies) { ret true; }
+    if (head.vary != nil && head.vary.value.len != 0) {
+        val merged: view.View = joined(active, head.vary.value, service.text_view(", accept-encoding"));
+        if (merged.len != 0) { ret call.set_field_value(active, head.vary, merged); }
+    }
+    ret service.add_field(active, field.VARY, field.ACCEPT_ENCODING);
+}
+
+# the weak form of the response's tag. it says that two bodies mean the same, not that
+# their bytes are, so a range of one is never joined to the other
+# ---
+# ret: the tag to send, empty when there is none to change or no memory for it
+fun weakened(active: *call.Call, head: *Head) view.View {
+    if (head.etag == nil || validator.weak(head.etag.value)) { ret view.view(nil, 0); }
+    ret joined(active, view.view("W/", 2), head.etag.value);
+}
+
+# whether the client holds a response under the weak form of a tag, which is the
+# compressed one
+fun holds_weak(request: *message.Request, tag: view.View) bool {
+    val fields: *field.Fields = ?request.fields;
+    var i:      usize         = 0;
+    for (i < fields.len) {
+        if (named(?fields.items[i], field.IF_NONE_MATCH)
+            && validator.lists_weak(fields.items[i].value, tag)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+fun transform(context: ptr, active: *call.Call) call.Transformation {
+    val binding:  *Binding          = context::*Binding;
+    val request:  *message.Request  = call.request(active);
+    val response: *message.Response = call.response(active);
+    # for the two fields it may add, so that the ones it finds stay where they are
+    if (!call.reserve_fields(active, 2)) { ret call.TRANSFORM_KEPT; }
+    var head: Head = read_head(?response.fields);
+
+    # a 304 may leave the type out, and is then taken for one of a compressed response
+    val untouched: bool = response.status == status.NOT_MODIFIED;
+    if (!untouched || head.media.len != 0) {
+        if (!compressed_type(binding.configured, head.media)) { ret call.TRANSFORM_KEPT; }
+    }
+    if (cache_control.parse(?response.fields).no_transform) { ret call.TRANSFORM_KEPT; }
+    if (untouched)                                          { ret revalidated(active, ?head); }
+
+    # a HEAD request is told what a GET would be
+    var kind: method.Kind = request.method.kind;
+    val told: bool        = kind == method.HEAD;
+    if (told) { kind = method.GET; }
+    if (!status.permits_content(kind, response.status)
+        || (!told && response.body_kind != message.BODY_READER)) { ret call.TRANSFORM_KEPT; }
+
+    # a part of the plain body says that there is another form of it
+    if (response.status == status.PARTIAL_CONTENT) {
+        if (!add_vary(active, ?head)) { ret call.TRANSFORM_FAILED; }
+        ret call.TRANSFORM_CHANGED;
+    }
+    if (!told && response.body_reader.has_length) { head.length = response.body_reader.declared_length; }
+    if (head.settled || head.length < binding.configured.compress_min_bytes::u64) {
+        ret call.TRANSFORM_KEPT;
+    }
+
+    if (!add_vary(active, ?head)) { ret call.TRANSFORM_FAILED; }
+    val wanted: *coding.Coding = choose(?request.fields);
+    if (wanted == nil || !can_stream(request)) { ret call.TRANSFORM_CHANGED; }
+
+    # everything that can be refused is had before anything of the head is changed
+    val tag: view.View = weakened(active, ?head);
+    if (tag.len == 0 && head.etag != nil && !validator.weak(head.etag.value)) { ret call.TRANSFORM_CHANGED; }
+    if (!told && !compress_body(binding, active, wanted))                     { ret call.TRANSFORM_CHANGED; }
+
+    if (tag.len != 0 && !call.set_field_value(active, head.etag, tag)) { ret call.TRANSFORM_FAILED; }
+    call.remove_field(active, service.text_view(field.CONTENT_LENGTH));
+    call.remove_field(active, service.text_view(ACCEPT_RANGES));
+    if (!service.add_field(active, field.CONTENT_ENCODING, wanted.name)) { ret call.TRANSFORM_FAILED; }
+    ret call.TRANSFORM_CHANGED;
+}
+
+# a client that holds the compressed response is told of it by the tag it came with
+fun revalidated(active: *call.Call, head: *Head) call.Transformation {
+    if (!add_vary(active, head)) { ret call.TRANSFORM_FAILED; }
+    if (head.etag == nil || !holds_weak(call.request(active), head.etag.value)) {
+        ret call.TRANSFORM_CHANGED;
+    }
+    val tag: view.View = weakened(active, head);
+    if (tag.len != 0 && !call.set_field_value(active, head.etag, tag)) { ret call.TRANSFORM_FAILED; }
+    ret call.TRANSFORM_CHANGED;
+}
+
+# whether the client can be sent a body whose length is not known. HTTP/1.0 only has the
+# end of the connection for that, which a body that broke off has too
+fun can_stream(request: *message.Request) bool {
+    val version: message.Version = request.metadata.version;
+    ret version.wire != message.WIRE_H1 || version.minor != 0;
+}
+
+# puts the compressed body in place of the response's
+# ---
+# ret: false when there is no memory for it, which leaves the response as it was
+fun compress_body(binding: *Binding, active: *call.Call, wanted: *coding.Coding) bool {
+    val source: *allocator.Allocator = call.allocator_of(active);
+    if (source == nil) { ret false; }
+    val made: res[*body.Body, allocator.Error] = allocator.allocate[body.Body](source, 1);
+    if (sel made.err) { ret false; }
+    val stream: *store.Stream = store.open(binding.encoders, wanted, body.INPUT_BYTES);
+    if (stream == nil) { ret false; }
+    if (!body.make(made.ok, active, stream)
+        || message.set_body_reader(call.response(active), ?made.ok.reader, call.limits(active))
+        != message.RESPONSE_OK) {
+        store.close(stream);
+        ret false;
+    }
+    call.record_within(active);
+    ret true;
+}

@@ -1,0 +1,240 @@
+# the body of a compressed response: a reader over the reader of the service's own body
+#
+# it reads the service's body into a buffer of its own and gives what the coding makes of
+# it. the bytes go to the call's recorder before they are compressed, so a cache keeps
+# the form its service made.
+#
+# output is flushed when the service's body has nothing more ready, and only then: what a
+# service produced before it had to wait is on its way to the client at once, as with
+# server-sent events, while a body that is there to be read is compressed as one.
+#
+# compressing is slow beside everything else a worker does, so a body takes no more than
+# `PASS_BYTES` each time the worker passes over its connections. past that it waits for a
+# wake it asked for itself, and every other connection that is ready goes first.
+
+use hedge.compress.coding;
+use hedge.compress.store;
+use hedge.dispatch.call;
+use hedge_memory: hedge.memory;
+use http.core.body;
+use http.core.field;
+use std.allocator;
+use io_wake: std.io.wake;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the buffer the service's body is read into. with the stream's own record it fills a
+# chunk of `CHUNK_BYTES` from the worker's pool
+pub val INPUT_BYTES: usize = 7680;
+val     CHUNK_BYTES: usize = 8192;
+# how much of the service's body is compressed before another connection has its go
+pub val PASS_BYTES: usize = 2 * INPUT_BYTES;
+
+# ---
+# reader:   what the connection reads. it is in the call's memory, where it outlives the
+#           rest
+# active:   the call it is the response of
+# inner:    the service's body
+# stream:   the compressed stream, and the memory `input` is in. nil once released
+# input:    what was read of the service's body
+# first:    the first byte of it that is not compressed yet
+# length:   how many it holds
+# complete: the service's body has ended
+# spent:    how much was compressed since it last let the others go first
+# wakes:    how many wakes the call had by then
+# asked:    it asked for the next one
+# output:   where a read that waits writes to
+# room:     how much it may
+# token:    names the operation that waits
+pub rec Body {
+    reader:   body.Reader;
+    active:   *call.Call;
+    inner:    *body.Reader;
+    stream:   *store.Stream;
+    input:    *u8;
+    first:    usize;
+    length:   usize;
+    complete: bool;
+    spent:    usize;
+    wakes:    u64;
+    asked:    bool;
+    output:   *u8;
+    room:     usize;
+    token:    u64;
+}
+
+# makes the compressed body of a response
+# ---
+# state:  where it is made, in the call's memory
+# active: the call, whose response has the service's body
+# stream: an open stream with `INPUT_BYTES` of room, which the body closes when it is done
+# ret:    false when the reader is not valid, which leaves the stream to its owner
+pub fun make(state: *Body, active: *call.Call, stream: *store.Stream) bool {
+    val inner: *body.Reader = call.response(active).body_reader;
+    @state = Body{
+        active: active,
+        inner:  inner,
+        stream: stream,
+        input:  stream.room,
+        wakes:  call.wakes(active),
+    };
+    state.reader = body.init_reader(state::ptr, read, finish, complete, release,
+        body.OWNER_APPLICATION, inner.generation, false, 0,
+        call.limits(active).response_body, nil, call.scope(active));
+    ret state.reader.valid;
+}
+
+# reports the read, or the end of the service's body, as waiting
+fun wait(state: *Body) body.Progress {
+    state.token = state.token + 1;
+    ret body.pending(state.token);
+}
+
+# ends the body on a failure of its own. the service's body goes with it
+fun fail(state: *Body, reason: str) body.Progress {
+    if (!body.reader_terminal_state(state.inner)) { body.cancel_reader(state.inner); }
+    ret body.failed(reason, body.REUSE_FORBIDDEN);
+}
+
+# reads on in the service's body, whether or not the last read is still open
+fun read_inner(state: *Body) body.Progress {
+    val inner: *body.Reader = state.inner;
+    if (inner.pending_kind == body.OP_READ) { ret body.complete_reader(inner, inner.pending_token); }
+    ret body.read(inner, state.input, INPUT_BYTES);
+}
+
+# takes the next of the service's body into the empty input
+# ---
+# ret: how the read ended. anything but data and completion ends or parks this body too
+fun fill(state: *Body) body.Progress {
+    val got: body.Progress = read_inner(state);
+    if (got.status == body.COMPLETE) { state.complete = true; }
+    if (got.status == body.DATA) {
+        state.first  = 0;
+        state.length = got.count;
+        state.spent  = state.spent + got.count;
+        call.record_body(state.active, state.input, got.count);
+    }
+    ret got;
+}
+
+# what is given of the output, once it has all it can have now
+fun give(state: *Body, written: usize) body.Progress {
+    if (written != 0) { ret body.data(written); }
+    # an output too small to write anything in is one that a limit cut
+    ret fail(state, "compressed body has no room to go on");
+}
+
+# compresses into the output until it is full, the body ends or it has to wait
+fun advance(state: *Body, output: *u8, room: usize) body.Progress {
+    state.output = output;
+    state.room   = room;
+    # a wake has been through the worker, and the others with it
+    val wakes: u64 = call.wakes(state.active);
+    if (wakes != state.wakes) {
+        state.wakes = wakes;
+        state.spent = 0;
+        state.asked = false;
+    }
+
+    var written: usize = 0;
+    for {
+        # what has come is compressed, and then either ended or read further
+        var op: coding.Op = coding.ENCODE;
+        if (state.complete && state.first == state.length) { op = coding.FINISH; }
+        val done: coding.Step = store.run(state.stream, op, ?state.input[state.first],
+            state.length - state.first, ?output[written], room - written);
+        state.first = state.first + done.taken;
+        written     = written + done.written;
+        if (done.status == coding.FAILED) { ret fail(state, "body could not be compressed"); }
+        if (done.status == coding.FULL)   { ret give(state, written); }
+        if (op == coding.FINISH) {
+            if (written != 0) { ret body.data(written); }
+            ret body.complete(state.inner.reuse);
+        }
+        if (state.complete) { cnt; }
+
+        if (state.spent >= PASS_BYTES) {
+            if (written != 0) { ret body.data(written); }
+            if (!state.asked) {
+                val waker: io_wake.Waker        = call.waker(state.active);
+                val woken: err[allocator.Error] = io_wake.wake(?waker);
+                if (sel woken.err) { ret fail(state, "compressed body could not ask to go on"); }
+                state.asked = true;
+            }
+            ret wait(state);
+        }
+
+        val got: body.Progress = fill(state);
+        if (got.status == body.PENDING) {
+            val flushed: coding.Step = store.run(state.stream, coding.FLUSH, nil, 0,
+                ?output[written], room - written);
+            written = written + flushed.written;
+            if (flushed.status == coding.FAILED) { ret fail(state, "body could not be compressed"); }
+            if (written != 0)                    { ret body.data(written); }
+            if (flushed.status == coding.FULL)   { ret give(state, 0); }
+            ret wait(state);
+        }
+        if (got.status == body.INVALID)                             { ret fail(state, got.error); }
+        if (got.status != body.DATA && got.status != body.COMPLETE) { ret got; }
+    }
+}
+
+fun read(context: ptr, output: *u8, room: usize, trailers: *field.Fields) body.Progress {
+    ret advance(context::*Body, output, room);
+}
+
+# how a body that was not read to its end ends
+fun ending(mode: body.Mode) body.Progress {
+    if (mode == body.CANCEL)  { ret body.cancelled(body.REUSE_FORBIDDEN); }
+    if (mode == body.TIMEOUT) { ret body.timed_out(body.REUSE_FORBIDDEN); }
+    if (mode == body.REJECT)  { ret body.rejected(body.REUSE_ALLOWED); }
+    ret body.complete(body.REUSE_ALLOWED);
+}
+
+# passes on how the service's body ended, once it has
+fun settle(state: *Body, ended: body.Progress) body.Progress {
+    if (ended.status == body.PENDING) { ret wait(state); }
+    if (ended.status == body.INVALID) { ret body.failed(ended.error, body.REUSE_FORBIDDEN); }
+    ret ended;
+}
+
+fun finish(context: ptr, mode: body.Mode, trailers: *field.Fields) body.Progress {
+    val state: *Body = context::*Body;
+    state.output = nil;
+    state.room   = 0;
+    val inner: *body.Reader = state.inner;
+    if (body.reader_terminal_state(inner)) { ret ending(mode); }
+    if (mode == body.CANCEL)               { ret settle(state, body.cancel_reader(inner)); }
+    if (mode == body.TIMEOUT)              { ret settle(state, body.timeout_reader(inner)); }
+    if (mode == body.REJECT)               { ret settle(state, body.reject(inner)); }
+    ret settle(state, body.drain(inner));
+}
+
+# goes on with what waits: the read, or the end of the service's body
+fun complete(context: ptr, token: u64, trailers: *field.Fields) body.Progress {
+    val state: *Body = context::*Body;
+    if (token != state.token) {
+        ret fail(state, "unknown compressed body completion");
+    }
+    if (state.reader.pending_kind == body.OP_FINISH) {
+        ret settle(state, body.complete_reader(state.inner, state.inner.pending_token));
+    }
+    ret advance(state, state.output, state.room);
+}
+
+fun release(context: ptr) {
+    val state: *Body = context::*Body;
+    store.close(state.stream);
+    state.stream = nil;
+}
+
+test input__fills_a_chunk_with_the_stream {
+    if ($size_of(store.Stream) + INPUT_BYTES > CHUNK_BYTES)                        { ret 1; }
+    if (hedge_memory.charged($size_of(store.Stream) + INPUT_BYTES) != CHUNK_BYTES) { ret 2; }
+    ret 0;
+}
