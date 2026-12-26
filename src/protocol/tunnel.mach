@@ -4,10 +4,11 @@
 # HTTP/1.1 that stream is the whole connection, over HTTP/2 and HTTP/3 it is one stream
 # of many. A `Run` is what both hold of it: the owner, what it is told, when it must be
 # entered again, and how long its bytes may stand still. Whoever holds the run carries
-# the bytes, and says what becomes of the stream once the owner is done.
+# the bytes, tells its clock what the client took of them, and says what becomes of the
+# stream once the owner is done.
 
-use hedge.clock;
 use hedge.dispatch.call;
+use hedge.dispatch.patience;
 use hedge.storage;
 use http.core.transport;
 use std.allocator;
@@ -33,25 +34,23 @@ pub rec Counters {
 }
 
 # ---
-# owner:       who runs it, or no owner
-# tunnel:      what the owner sees of it
-# live:        the owner runs it
-# stirred:     the owner is to be entered
-# scope:       what the owner's operations run under
-# timeout_ns:  how long its bytes may stop moving before it is to be cut, zero for never
-# wake_ns:     the monotonic instant the owner asked to be entered at, zero for none
-# deadline_ns: the one its bytes have stood still too long at, zero for never
+# owner:   who runs it, or no owner
+# tunnel:  what the owner sees of it
+# live:    the owner runs it
+# stirred: the owner is to be entered
+# scope:   what the owner's operations run under
+# clock:   how long its bytes may stand still before it is to be cut
+# wake_ns: the monotonic instant the owner asked to be entered at, zero for none
 pub rec Run {
-    owner:       call.TunnelOwner;
-    tunnel:      call.Tunnel;
-    counters:    *Counters;
-    live:        bool;
-    stirred:     bool;
-    scope:       cancel.Scope;
-    scope_live:  bool;
-    timeout_ns:  u64;
-    wake_ns:     u64;
-    deadline_ns: u64;
+    owner:      call.TunnelOwner;
+    tunnel:     call.Tunnel;
+    counters:   *Counters;
+    live:       bool;
+    stirred:    bool;
+    scope:      cancel.Scope;
+    scope_live: bool;
+    clock:      patience.Patience;
+    wake_ns:    u64;
 }
 
 # what a run begins with
@@ -78,14 +77,13 @@ pub rec Opening {
 # counters:   where its tunnel is counted
 # timeout_ns: how long its bytes may stop moving, zero for never
 pub fun reset(run: *Run, counters: *Counters, timeout_ns: u64) {
-    run.owner       = call.no_tunnel_owner();
-    run.counters    = counters;
-    run.live        = false;
-    run.stirred     = false;
-    run.scope_live  = false;
-    run.timeout_ns  = timeout_ns;
-    run.wake_ns     = 0;
-    run.deadline_ns = 0;
+    run.owner      = call.no_tunnel_owner();
+    run.counters   = counters;
+    run.live       = false;
+    run.stirred    = false;
+    run.scope_live = false;
+    run.clock      = patience.make(timeout_ns, 0);
+    run.wake_ns    = 0;
 }
 
 # takes the owner a service named. from here on `release` tells it when it is over
@@ -98,19 +96,12 @@ pub fun named(run: *Run) bool {
     ret run.owner.drive::usize != 0;
 }
 
-fun arm(run: *Run, now: time.Instant) {
-    run.deadline_ns = 0;
-    if (run.timeout_ns != 0) {
-        run.deadline_ns = clock.after_ns(time.instant_to_nsec(now), run.timeout_ns);
-    }
-}
-
 fun end(run: *Run) {
     run.live           = false;
     run.stirred        = false;
     run.wake_ns        = 0;
-    run.deadline_ns    = 0;
     run.counters.ended = run.counters.ended + 1;
+    patience.forget(?run.clock);
 }
 
 # makes the stream the owner's, who is entered next
@@ -136,7 +127,7 @@ pub fun begin(run: *Run, opening: Opening, now: time.Instant) bool {
     run.live            = true;
     run.stirred         = true;
     run.counters.opened = run.counters.opened + 1;
-    arm(run, now);
+    run.clock           = patience.make(run.clock.limit_ns, time.instant_to_nsec(now));
     ret true;
 }
 
@@ -145,14 +136,18 @@ pub fun begin(run: *Run, opening: Opening, now: time.Instant) bool {
 # settled: the operation of its own that settled, nil when it was woken
 # ret:     what it answered. any answer but TUNNEL_PENDING ends the run
 pub fun drive(run: *Run, settled: *transport.Completion, now: time.Instant) call.TunnelStatus {
+    val now_ns: u64 = time.instant_to_nsec(now);
     if (settled == nil)                                                { run.stirred = false; }
-    or (settled.status == transport.IO_COMPLETE && settled.count != 0) { arm(run, now); }
+    or (settled.status == transport.IO_COMPLETE && settled.count != 0) { patience.moved(?run.clock, now_ns); }
     run.tunnel.wake_at = opt[time.Instant].none{};
     run.wake_ns        = 0;
     val driven: call.TunnelStatus = run.owner.drive(run.owner.ctx, ?run.tunnel, settled);
     if (driven != call.TUNNEL_PENDING) {
         end(run);
         ret driven;
+    }
+    if (run.owner.look::usize != 0) {
+        patience.pass(?run.clock, run.owner.ctx, run.owner.look, now_ns);
     }
     if (sel run.tunnel.wake_at.some) {
         run.wake_ns = time.instant_to_nsec(run.tunnel.wake_at.some);
@@ -182,17 +177,17 @@ pub fun drain(run: *Run, drain_at_ns: u64) {
     run.stirred         = true;
 }
 
-# when the run must have a turn for its time alone, in monotonic nanoseconds, zero for
-# never
+# when the run must have a turn for its time alone or for a look at its bytes, in monotonic
+# nanoseconds, zero for never
 pub fun due_of(run: *Run) u64 {
     if (!run.live) { ret 0; }
-    if (run.wake_ns != 0 && (run.deadline_ns == 0 || run.wake_ns < run.deadline_ns)) {
-        ret run.wake_ns;
-    }
-    ret run.deadline_ns;
+    val due: u64 = patience.next(?run.clock);
+    if (run.wake_ns != 0 && (due == 0 || run.wake_ns < due)) { ret run.wake_ns; }
+    ret due;
 }
 
-# stirs the run when the owner asked for this instant
+# stirs the run when the owner asked for this instant. whoever carries its bytes has looked
+# at them, where that was due
 # ---
 # ret: true when its bytes have stood still too long, and it is to be cut
 pub fun expire(run: *Run, now_ns: u64) bool {
@@ -201,7 +196,7 @@ pub fun expire(run: *Run, now_ns: u64) bool {
         run.wake_ns = 0;
         run.stirred = true;
     }
-    ret run.deadline_ns != 0 && now_ns >= run.deadline_ns;
+    ret patience.over(?run.clock, now_ns);
 }
 
 # lets the owner go, once nothing it started can touch its memory any more, and then the
@@ -231,6 +226,16 @@ rec Probe {
     driven:    usize;
     abandoned: usize;
     released:  usize;
+    looked:    usize;
+    moved_ns:  u64;
+}
+
+#[testing]
+fun probe_look(context: ptr, now_ns: u64, moved_ns: *u64) bool {
+    val probe: *Probe = context::*Probe;
+    probe.looked = probe.looked + 1;
+    @moved_ns    = probe.moved_ns;
+    ret probe.moved_ns != 0;
 }
 
 #[testing]
@@ -287,6 +292,17 @@ test run__times_its_owner_and_releases_it_once {
     moved = transport.completed(transport.Token{}, transport.READ, 1);
     drive(?run, ?moved, time.instant_from_nsec(160));
     if (due_of(?run) != 260 || expire(?run, 259) || !expire(?run, 260)) { ret 7; }
+
+    # an owner that sends bytes on is asked for those until it has no more
+    run.owner.look = probe_look;
+    probe.moved_ns = 190;
+    drive(?run, nil, time.instant_from_nsec(170));
+    if (due_of(?run) != 172) { ret 11; }
+    patience.look(?run.clock, false, patience.Reading{}, 200);
+    if (probe.looked != 1 || run.clock.moved_ns != 190 || due_of(?run) >= 290) { ret 12; }
+    probe.moved_ns = 0;
+    patience.look(?run.clock, false, patience.Reading{}, 210);
+    if (probe.looked != 2 || due_of(?run) != 290) { ret 13; }
 
     abandon(?run);
     abandon(?run);
