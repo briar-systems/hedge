@@ -25,7 +25,9 @@ Pebble picks between its `default` (90-day) and `shortlived` (6-day)
 certificate profile when an order names neither, so the issued lifetime varies
 between runs. A test that compares a renewal lead against the issued lifetime
 is a coin toss, and it presents as flakiness rather than as a configuration
-problem. State the lead in the test instead.
+problem. A lead is also held to a part of the lifetime, so a long one brings no
+renewal about. A test that wants one polls the manager at the end of the
+certificate's life instead, as `outlive` does.
 
 `harness/by-name.sh` runs the built hedge itself, against an authority that it knows
 only by name and reaches over HTTPS, first with a name server that never answers. It
