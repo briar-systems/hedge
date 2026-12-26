@@ -9,6 +9,7 @@ use hedge.clock;
 use hedge.config.schema;
 use hedge.dispatch.call;
 use hedge.dispatch.middleware;
+use hedge.dispatch.patience;
 use hedge.dispatch.plan;
 use hedge.service;
 use hedge.storage;
@@ -218,6 +219,8 @@ pub fun serve(active_plan: *plan.Plan, active: *call.Call, captures: *router.Cap
     })) {
         ret result(FAILED, matched.source_index, exchange.SERVICE_FAILED);
     }
+    val allowed: opt[u64] = plan.request_time_for(active_plan, selected);
+    if (sel allowed.some) { call.allow(active, allowed.some); }
     val handler: service.Handler = plan.handler_for(active_plan, selected);
     if (!service.has_handler(handler)
         || !call.bound_memory(active, plan.memory_for(active_plan, selected))) {
@@ -257,10 +260,19 @@ pub fun serve(active_plan: *plan.Plan, active: *call.Call, captures: *router.Cap
     ret result(SERVED, matched.source_index, served);
 }
 
+# enter a service that reported itself pending once more, to see that its exchange is over.
+# what it says to that changes nothing. one that waits for its budget has never been entered
+# ---
+# held: the request's share of its route's budgets
+pub fun tell_cancelled(active_plan: *plan.Plan, active: *call.Call, held: *budget.Charge) {
+    if (held.live && held.outcome == budget.QUEUED) { ret; }
+    resume(active_plan, active, nil, nil, time.Instant{sec: 0, nsec: 0});
+}
+
 # re-enter a service that reported itself pending
 #
 # the boundary is not crossed again: the route was selected once, and the
-# deadline, cancellation, arena, telemetry context, and body disposition were
+# cancellation, arena, telemetry context, and body disposition were
 # established once. this only gives the same service another turn.
 pub fun resume(active_plan: *plan.Plan, active: *call.Call, budgets: *budget.Set,
     held: *budget.Charge, now: time.Instant) Result {
@@ -307,6 +319,7 @@ pub fun resume(active_plan: *plan.Plan, active: *call.Call, budgets: *budget.Set
 #[testing]
 rec Fixture {
     scope:             cancel.Scope;
+    patience:          patience.Patience;
     reader:            body.Reader;
     request:           message.Request;
     response:          message.Response;
@@ -370,7 +383,8 @@ fun finalize_probe(owner: ptr, active: *call.Call) bool {
 fun make_fixture(fixture: *Fixture, generation: u64, path: str, host: str) bool {
     val configured: message.Limits = message.limits_default();
     if (!operation_ok(cancel.make_root(?fixture.scope, opt[time.Instant].none{}))) { ret false; }
-    fixture.reader = body.empty_reader(generation);
+    fixture.patience = patience.make(5000, 1000);
+    fixture.reader   = body.empty_reader(generation);
     var fields: field.Fields = field.init(?fixture.request_fields[0], 8, configured.request_fields);
     if (field.append(?fields, field.Field{
         name:      service.text_view("host"),
@@ -401,7 +415,7 @@ fun make_fixture(fixture: *Fixture, generation: u64, path: str, host: str) bool 
         || !call.make_memory(?fixture.memory, ?fixture.chunks, storage.MIN_CHUNK)) { ret false; }
     if (!telemetry_trace.make_root(?fixture.trace, false)) { ret false; }
     io_wake.init(?fixture.wakes, ?fixture.heap);
-    ret call.bind(?fixture.call, ?fixture.exchange, ?fixture.memory, ?fixture.trace, generation, "test", false,
+    ret call.bind(?fixture.call, ?fixture.exchange, ?fixture.memory, ?fixture.trace, ?fixture.patience, generation, "test", false,
         io_wake.waker(?fixture.wakes, 1));
 }
 
@@ -618,7 +632,7 @@ test serve__cancelled_scope_rejected {
 rec Recorder {
     calls:        usize;
     saw_route:    bool;
-    saw_deadline: bool;
+    saw_deadline: u64;
     decision:     middleware.Decision;
 }
 
@@ -629,8 +643,9 @@ fun application_handler(context: ptr, active: *call.Call) exchange.ServiceStatus
     state.calls     = state.calls + 1;
     state.saw_route = str_equals(active.route.name, "root");
     var when: time.Instant;
-    state.saw_deadline = call.deadline(active, ?when);
-    if (call.cancelled(active)) { ret exchange.SERVICE_FAILED; }
+    state.saw_deadline = 0;
+    if (call.deadline(active, ?when)) { state.saw_deadline = time.instant_to_nsec(when); }
+    if (call.cancelled(active))       { ret exchange.SERVICE_FAILED; }
     if (message.set_status(call.response(active), status.ACCEPTED) != message.RESPONSE_OK) {
         ret exchange.SERVICE_FAILED;
     }
@@ -657,7 +672,7 @@ test serve__registered_application {
     sample_graph(?planned.graph);
     planned.graph.services[0].kind = schema.SERVICE_APPLICATION;
     schema.set_text(?planned.graph.services[0].target, "site");
-    var observed: Recorder = Recorder{calls: 0, saw_route: false, saw_deadline: false, decision: middleware.CONTINUE};
+    var observed: Recorder = Recorder{calls: 0, saw_route: false, saw_deadline: 0, decision: middleware.CONTINUE};
     var slots:    [2]service.Application;
     var registry: service.Applications;
     if (!service.make_applications(?registry, ?slots[0], 2)) { ret 1; }
@@ -675,6 +690,39 @@ test serve__registered_application {
     if (served.outcome != SERVED || observed.calls != 1 || !observed.saw_route) { ret 5; }
     if (fixture.response.status != status.ACCEPTED)                             { ret 6; }
     if (call.disposition(?fixture.call) != call.BODY_REJECT)                    { ret 7; }
+    if (observed.saw_deadline != 6000)                                          { ret 8; }
+    ret 0;
+}
+
+# a service that sets its own time has it before its handler is entered
+test serve__takes_the_time_of_the_service {
+    val planned: *PlanFixture = testing.heap[PlanFixture](1);
+    sample_graph(?planned.graph);
+    planned.graph.services[0].kind       = schema.SERVICE_APPLICATION;
+    planned.graph.services[0].request_ms = opt[u64].some{2};
+    schema.set_text(?planned.graph.services[0].target, "site");
+    var observed: Recorder = Recorder{calls: 0, saw_route: false, saw_deadline: 0, decision: middleware.CONTINUE};
+    var slots:    [1]service.Application;
+    var registry: service.Applications;
+    if (!service.make_applications(?registry, ?slots[0], 1)
+        || !service.register_application(?registry, "site", service.Handler{
+        ctx: (?observed)::ptr, serve: application_handler
+    }, 0)) { ret 1; }
+    var resolver: service.Resolver = service.no_resolver();
+    resolver.applications = ?registry;
+    if (make_plan(planned, 11, ?planned.graph, ?resolver, nil).status != plan.PLAN_OK) { ret 2; }
+    var fixture:  Fixture;
+    var captures: [4]router.Capture;
+    if (!make_fixture(?fixture, 11, "/greet", "example.test")
+        || serve(?planned.plan, ?fixture.call, ?captures[0], 4, nil, nil, clock.instant()).outcome != SERVED
+        || observed.saw_deadline != 2001000) { ret 3; }
+
+    # zero is no limit at all
+    planned.plan.services[0].request_ns = opt[u64].some{0};
+    var endless: Fixture;
+    if (!make_fixture(?endless, 11, "/greet", "example.test")
+        || serve(?planned.plan, ?endless.call, ?captures[0], 4, nil, nil, clock.instant()).outcome != SERVED
+        || observed.saw_deadline != 0) { ret 4; }
     ret 0;
 }
 
@@ -682,7 +730,7 @@ test serve__middleware_short_circuit {
     val planned: *PlanFixture = testing.heap[PlanFixture](1);
     sample_graph(?planned.graph);
     var resolver: service.Resolver = service.no_resolver();
-    var guard:    Recorder         = Recorder{calls: 0, saw_route: false, saw_deadline: false, decision: middleware.RESPOND};
+    var guard:    Recorder         = Recorder{calls: 0, saw_route: false, saw_deadline: 0, decision: middleware.RESPOND};
     var items:    [1]middleware.Middleware;
     items[0] = middleware.Middleware{
         ctx:      (?guard)::ptr,

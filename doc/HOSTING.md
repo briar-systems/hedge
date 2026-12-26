@@ -4,7 +4,7 @@ hedge hosts applications in-process. A hosted application is Mach code linked in
 
 This document is the **host contract**: the part of hedge's public surface a hosted application, or a binding that adapts a framework to hedge, may depend on. It says which items the contract is made of, what hedge promises about each, and what it asks of the code it hosts. Anything it does not name is internal to hedge, even when it is declared `pub`.
 
-This is **host contract version 2.2**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)), version 2.1 tells a tunnel's owner when hedge is done with it ([Upgrades](#upgrades)), and version 2.2 opens tunnels on HTTP/2 and HTTP/3 streams ([Upgrades](#upgrades)).
+This is **host contract version 3.0**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)), version 2.1 tells a tunnel's owner when hedge is done with it ([Upgrades](#upgrades)), version 2.2 opens tunnels on HTTP/2 and HTTP/3 streams ([Upgrades](#upgrades)), and version 3.0 lets a request go on for as long as it moves, so its deadline does too ([Moving from version 2](#moving-from-version-2)).
 
 ## Roles
 
@@ -388,9 +388,10 @@ Any thread may read. A read never waits on anything but a short lock, since a ge
 
 ## Cancellation rules
 
-- **One authority.** The exchange's `cancel.Scope` (`call.scope`) is the single authority on whether a request is still wanted and by when. A client that goes away, a request timeout, a drain past its deadline: each cancels the scope. A handler with a shorter deadline of its own parks with it, and when it passes times the scope out (`cancel.timeout`), so hedge and the handler agree on the request's fate.
+- **One authority.** The exchange's `cancel.Scope` (`call.scope`) is the single authority on whether a request is still wanted. A client that goes away, a request that stood still for too long, a drain past its deadline: each cancels the scope. A handler with a shorter deadline of its own parks with it, and when it passes times the scope out (`cancel.timeout`), so hedge and the handler agree on the request's fate.
+- **The deadline moves with the request.** `call.deadline` is when hedge gives the request up if nothing of it moves until then: `request_ms` of its service or the server after the last bytes of its body arrived or its client last took some of the answer. It answers `false` where the service has no such time. It only moves later, so a handler asks again instead of keeping what it was told, and the scope has no deadline set. While a handler only waits or works, nothing moves and the deadline stands. A handler that parks until `call.deadline` has the last word: hedge enters it before it cancels anything, and an answer it commits then is sent. If the deadline has moved on by then, it parks again. hedge cancels the scope with the timed-out reason (`cancel.timeout`), so work that was started under it, or under a child of it, ends as well.
 - **Cancellation reaches a parked handler.** hedge enters a parked handler again when its exchange is cancelled, and `call.cancelled(active)` is then true. The handler gives the request up and returns `SERVICE_FAILED`. Its finalizer still runs.
-- **Deadlines are monotonic.** Every deadline hedge hands out or accepts, a scope's, a park's or a drain's, is an instant on `hedge.clock`'s monotonic clock. Wall time is for dates only.
+- **Deadlines are monotonic.** Every deadline hedge hands out or accepts, a request's, a park's or a drain's, is an instant on `hedge.clock`'s monotonic clock. Wall time is for dates only.
 - **Waking from another thread.** `wake.wake` touches the worker's queue without a lock, so it is called only on the worker that owns the call. Work finishing on any other thread hands the worker a `wake.Posted` with `wake.post`. Its `settle` runs on the worker's thread before the handler is entered again, which is where a result is handed over. A wake is a hint: waking a request that has since gone costs one wasted entry and nothing else.
 - **Drain is cooperative.** hedge stops accepting and waits, it never interrupts a handler or a lifecycle step. An application that must not overrun the drain deadline checks it.
 
@@ -409,6 +410,14 @@ Any thread may read. A read never waits on anything but a short lock, since a ge
 | `hedge.wake.Waker`, `Posted` | the same names in `std.io.wake` |
 | `wake.wake` and `wake.post`, which answer a `bool` | the same calls, which answer an `err` |
 | `clock.to_ns`, `clock.from_ns` | `time.instant_to_nsec`, `time.instant_from_nsec` from `std.chrono.time` |
+
+## Moving from version 2
+
+| Version 2 | Version 3 |
+|---|---|
+| `call.deadline` is `request_ms` after the request began and never changes | it is `request_ms` after the request last moved, so ask for it when it is needed |
+| `call.deadline` always answers | it answers `false` where the service has `request_ms = 0` |
+| the exchange's scope and the request's metadata carry that deadline | neither has one, and the scope is cancelled when the time runs out. Work that needs an instant to end by takes `call.deadline` |
 
 ## Writing a hedge binding
 

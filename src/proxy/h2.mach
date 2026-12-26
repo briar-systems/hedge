@@ -88,10 +88,9 @@ pub rec Session {
 # It is what a served connection runs with the two directions changed over: what comes in
 # is held to what an upstream may answer, and what goes out to what a client may ask with
 # hedge's own fields beside.
-# ---
-# request_ns: the most time a request has, zero for no limit. a header block, a write and
-#             an upstream that takes no more of a body are held to it
-fun engine_config(limits: *schema.Limits, streams: usize, request_ns: u64) engine_h2.Config {
+# How long an exchange may take is its request's to say, so of the engine's timeouts only the
+# idle one, which runs while there is none, is set.
+fun engine_config(limits: *schema.Limits, streams: usize) engine_h2.Config {
     var bounds:   message.Limits = message.limits_default();
     val answered: usize          = limits.max_response_header_bytes;
     val asked:    field.Limits   = lanes.request_fields(limits);
@@ -102,10 +101,8 @@ fun engine_config(limits: *schema.Limits, streams: usize, request_ns: u64) engin
     bounds.response_fields = field.limits(asked.max_count + call.OWN_FIELDS
         + pseudo.REQUEST_PSEUDO_FIELDS + FRAMING_FIELDS, bytes, bytes, bytes);
 
-    var allowed_ns: u64 = request_ns;
-    if (allowed_ns == 0) { allowed_ns = clock.UNBOUNDED_NS; }
     var configured: engine_h2.Config = served.config_from(bounds, streams, served.Timeouts{
-        header_ns: allowed_ns, idle_ns: clock.UNBOUNDED_NS, write_ns: request_ns,
+        header_ns: clock.UNBOUNDED_NS, idle_ns: clock.UNBOUNDED_NS,
     });
     configured.report_oversized             = false;
     configured.local.max_concurrent_streams = 0;
@@ -135,19 +132,17 @@ fun funded(configured: engine_h2.Config, budgets: memory.Budgets) bool {
 
 # how the memory a connection may have is spent on one to an upstream: on as many
 # exchanges at once as a client may have on one, as far as it funds them
-# ---
-# request_ns: the most time a request has, zero for no limit
-pub fun settings(limits: *schema.Limits, request_ns: u64) Settings {
+pub fun settings(limits: *schema.Limits) Settings {
     val total: usize = lanes.connection_bytes(limits);
     var least: usize = 1;
     var most:  usize = limits.max_concurrent_streams;
     for (least < most) {
         val middle:     usize            = least + (most - least + 1) / 2;
-        val configured: engine_h2.Config = engine_config(limits, middle, request_ns);
+        val configured: engine_h2.Config = engine_config(limits, middle);
         if (funded(configured, split(configured, total))) { least = middle; }
         or                                                { most = middle - 1; }
     }
-    val chosen: engine_h2.Config = engine_config(limits, least, request_ns);
+    val chosen: engine_h2.Config = engine_config(limits, least);
     ret Settings{configured: chosen, budgets: split(chosen, total)};
 }
 
@@ -267,7 +262,7 @@ fun send_head(session: *Session, exchange: *link.Exchange, now: time.Instant) bo
         refuse(exchange, fault.OUT_OF_RESOURCES, nil);
         ret true;
     }
-    exchange.exposed = true;
+    link.handed(exchange, now);
     if (ends) { exchange.sent = true; }
     or        { offer(session, exchange, now); }
     ret true;
@@ -330,6 +325,7 @@ fun send_next(owner: *link.Link, session: *Session, now: time.Instant) link.Step
             ret link.STEP_MOVED;
         }
         exchange.piece_offset = exchange.piece_offset + taken.consumed;
+        link.handed(exchange, now);
         if (taken.status == engine_h2.OFFER_DONE) { exchange.sent = true; }
         or (has_trailers(exchange))               { offer(session, exchange, now); }
         if (link.wants_body(exchange))            { link.notice(exchange); }
@@ -503,6 +499,7 @@ fun apply(owner: *link.Link, session: *Session, event: engine_h2.Event,
     }
     if (event.kind == engine_h2.EVENT_SETTINGS && session.engine.peer_settings_received) {
         owner.granted = opt[usize].some{most_streams(session)};
+        link.ready(owner);
         ret link.STEP_MOVED;
     }
     if (event.kind == engine_h2.EVENT_GOAWAY) {
@@ -527,8 +524,13 @@ fun step(owner: *link.Link, now: time.Instant) link.Step {
     val engine:  *engine_h2.Engine = ?session.engine;
     val due:     engine_h2.Event   = engine_h2.tick(engine, now);
     if (due.kind != engine_h2.EVENT_NONE) { ret apply(owner, session, due, now); }
-    # a stream both sides are done with is its exchange's until that is released
-    for (engine_h2.moved_stream(engine) != engine_h2.NO_STREAM) {}
+    var moved: u32 = engine_h2.moved_stream(engine);
+    for (moved != engine_h2.NO_STREAM) {
+        # a stream both sides are done with is its exchange's until that is released
+        val exchange: *link.Exchange = requests.find[link.Exchange](?session.streams, moved);
+        if (exchange != nil) { link.left(exchange, now); }
+        moved = engine_h2.moved_stream(engine);
+    }
 
     if (send(owner, session, now) == link.STEP_MOVED) { ret link.STEP_MOVED; }
     # the engine frames its own preface, settings and window updates, and finds only here
@@ -551,6 +553,13 @@ fun take(owner: *link.Link, exchange: *link.Exchange, output: *u8, capacity: usi
     val count:   usize    = engine_h2.read_data(?session.engine, exchange.id::u32, output, capacity);
     if (count != 0 && engine_h2.pending_work(?session.engine)) { link.stir(owner); }
     ret count;
+}
+
+fun holds(owner: *link.Link, exchange: *link.Exchange) bool {
+    val engine: *engine_h2.Engine = ?of(owner).engine;
+    val stream: *engine_h2.Stream = engine_h2.stream_for(engine, exchange.id::u32);
+    ret stream != nil && (stream.staged || stream.moved || (engine.header_output_active
+        && engine.header_output_stream == exchange.id::u32));
 }
 
 fun left(owner: *link.Link, exchange: *link.Exchange) bool {
@@ -605,6 +614,7 @@ pub val CARRIER: link.Carrier = link.Carrier{
     offered: offered,
     take:    take,
     left:    left,
+    holds:   holds,
     release: release,
     due:     due,
     close:   close,
@@ -616,13 +626,13 @@ test settings__fund_every_stream_they_offer {
     val limits: *schema.Limits = ?graph.limits;
 
     # by default a connection takes as many exchanges as a client may have on one
-    val usual: Settings = settings(limits, 1000000000);
+    val usual: Settings = settings(limits);
     if (usual.configured.max_streams != limits.max_concurrent_streams
         || !funded(usual.configured, usual.budgets)) { ret 1; }
 
     # less memory takes fewer, each of which still has all of its window
     limits.connection_memory_bytes = 2097152;
-    val small: Settings = settings(limits, 0);
+    val small: Settings = settings(limits);
     if (small.configured.max_streams < 4
         || small.configured.max_streams >= usual.configured.max_streams
         || !funded(small.configured, small.budgets)
