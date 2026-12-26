@@ -24,9 +24,11 @@ use hedge.config.schema;
 use hedge.memory;
 use hedge_credentials: hedge.protocol.credentials;
 use hedge.secret_file;
+use hedge.storage;
 use pki.cert;
 use pki.load;
 use A: std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.time;
 use std.filesystem;
@@ -34,6 +36,7 @@ use io_error: std.io.error;
 use std.io.file;
 use std.io.stream;
 use std.memory.buffers;
+use secret_memory: std.memory.secret;
 use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -63,7 +66,6 @@ fun fs_ok(outcome: err[filesystem.FsError]) bool {
     ret sel outcome.ok;
 }
 
-pub val MAX_IDENTITIES: usize = schema.MAX_TLS_IDENTITIES;
 # a DNS name has at most 253 bytes
 val     NAME_BYTES:  usize = 256;
 pub val MAX_CHAIN:   usize = 4;
@@ -113,8 +115,7 @@ rec Identity {
     certificates: [MAX_CHAIN]cert.Certificate;
     chain_len:    usize;
     private_key:  keys.PrivateKey;
-    name:         [NAME_BYTES]u8;
-    name_len:     usize;
+    name:         schema.Text;
     live:         bool;
 }
 
@@ -128,17 +129,14 @@ rec Identity {
 # is still leased is refused rather than allowed to overwrite it.
 pub val BANKS: usize = 2;
 
-# the managed certificates the TLS layer holds, one per configured certificate
-pub val MAX_MANAGED: usize = schema.MAX_ACME_CERTIFICATES;
-# what one generation can publish: every configured identity and every name of
-# every managed certificate
-pub val MAX_PUBLISHED: usize = MAX_IDENTITIES + MAX_MANAGED * schema.MAX_ACME_NAMES;
-# the tls-alpn-01 presentations one listener holds at once, one per managed
-# certificate that could validate through it
-pub val MAX_CHALLENGES: usize = schema.MAX_ACME_CERTIFICATES;
-pub val NO_CHALLENGE:   usize = MAX_CHALLENGES;
+pub val NO_CHALLENGE: usize = (-1)::usize;
 # the largest rfc 8737 certificate a presentation carries
 pub val CHALLENGE_BYTES: usize = challenge.ALPN_CERTIFICATE_BYTES;
+
+rec Name {
+    bytes: [NAME_BYTES]u8;
+    len:   usize;
+}
 
 # one issuance of a managed certificate: its chain, its key, and the names it
 # is published under. every name shares the one chain and key
@@ -147,8 +145,7 @@ rec Issued {
     certificates: [MAX_CHAIN]cert.Certificate;
     chain_len:    usize;
     private_key:  keys.PrivateKey;
-    names:        [schema.MAX_ACME_NAMES][NAME_BYTES]u8;
-    name_lens:    [schema.MAX_ACME_NAMES]usize;
+    names:        [acme.MAX_NAMES]Name;
     name_count:   usize;
     live:         bool;
 }
@@ -178,30 +175,42 @@ rec Challenge {
     retiring:    bool;
 }
 
+# what one generation publishes: every configured identity and every name of every
+# managed certificate installed on the listener
+rec Published {
+    items:    *credentials.Identity;
+    capacity: usize;
+    count:    usize;
+}
+
+# ---
+# memory: holds the names, which are the configuration's and outlive it here
 pub rec Policy {
-    name:     [NAME_BYTES]u8;
-    name_len: usize;
+    memory: arena.Arena;
+    name:   schema.Text;
     # the configured identities, loaded once and served by every generation
     # except under a name a managed certificate has taken over
-    identities:     [MAX_IDENTITIES]Identity;
-    identity_count: usize;
+    identities:        *Identity;
+    identity_capacity: usize;
+    identity_count:    usize;
     # the configured default identity's name, resolved in every generation
-    default_name:     [NAME_BYTES]u8;
-    default_name_len: usize;
-    has_default:      bool;
-    published_counts: [BANKS]usize;
-    published:        [BANKS][MAX_PUBLISHED]credentials.Identity;
-    generations:      [BANKS]credentials.Generation;
+    default_name: schema.Text;
+    has_default:  bool;
+    published:    [BANKS]Published;
+    generations:  [BANKS]credentials.Generation;
     # whether that bank's generation was ever published, which `reclaimable`
     # cannot tell us: it reports false for a generation that was never published
     # and for one still leased alike
     generation_live: [BANKS]bool;
     active:          usize;
     bindings:        hedge_credentials.Bindings;
-    challenges:      [MAX_CHALLENGES]Challenge;
+    # the tls-alpn-01 presentations the listener holds at once: one for each managed
+    # certificate, any of which could validate through it, and none where none does
+    challenges:      *Challenge;
+    challenge_count: usize;
     # beside the slots rather than in them, so the selector walks them as one
     # array from the one store pointer it is handed
-    challenge_stores:    [MAX_CHALLENGES]credentials.Store;
+    challenge_stores:    *credentials.Store;
     challenge_enabled:   bool;
     anchor_der:          [MAX_PEM_BYTES]u8;
     anchor_certificates: [MAX_ANCHORS]cert.Certificate;
@@ -239,16 +248,17 @@ pub rec Policy {
     live:                   bool;
 }
 
-# a policy is secret-welded through its credential store and private keys, so no
-# public record may hold a pointer to one. they live in one bounded table and are
-# named by index, exactly as TLS sessions are.
-pub val MAX_POLICIES: usize = schema.MAX_TLS_POLICIES;
-pub val NO_POLICY:    usize = MAX_POLICIES;
+pub val NO_POLICY: usize = (-1)::usize;
 
-var policies:     [MAX_POLICIES]Policy;
-var policy_count: usize;
-# every managed certificate, by its configured index
-var managed: [MAX_MANAGED]Managed;
+# a policy is secret-welded through its credential store and private keys, so no
+# public record may hold a pointer to one. they live in one table and are named by
+# index, exactly as TLS sessions are. `reset` makes it, and a second one for the
+# managed certificates by their configured index
+var policies:        *Policy;
+var policy_capacity: usize;
+var policy_count:    usize;
+var managed:         *Managed;
+var managed_count:   usize;
 # a parsed private key stores a *pointer* to the allocator that owns its secret
 # memory and calls back through it when destroyed, so the allocator must outlive
 # every key. A stack local in the function that loads them does not: it leaves
@@ -257,47 +267,38 @@ var managed: [MAX_MANAGED]Managed;
 var identity_owner: secret.Allocator;
 var scratch:        [MAX_PEM_BYTES]u8;
 
-fun clear_challenge(slot: *Challenge) {
-    slot.claimed  = false;
-    slot.live     = false;
-    slot.retiring = false;
-    slot.name_len = 0;
+fun table[T](count: usize, output: **T) bool {
+    val made: err[io_error.Error] = secret_memory.allocate_typed[T](count, output);
+    ret sel made.ok;
 }
 
-pub fun reset() {
+# wipes what it frees
+fun free_table[T](held: **T, count: *usize) bool {
+    val freed: err[io_error.Error] = secret_memory.deallocate_typed[T](@held, @count);
+    if (sel freed.err) { ret false; }
+    @held  = nil;
+    @count = 0;
+    ret true;
+}
+
+# nothing published, and room for what a configuration may publish
+# ---
+# listeners:    how many listeners serve TLS at the most
+# certificates: how many certificates are managed
+# ret:          false when there is no memory for them
+pub fun reset(listeners: usize, certificates: usize) bool {
     destroy();
-    var i: usize = 0;
-    for (i < MAX_POLICIES) {
-        policies[i].live                = false;
-        policies[i].identity_count      = 0;
-        policies[i].published_counts[0] = 0;
-        policies[i].published_counts[1] = 0;
-        policies[i].generation_live[0]  = false;
-        policies[i].generation_live[1]  = false;
-        policies[i].challenge_enabled   = false;
-        var j: usize = 0;
-        for (j < MAX_CHALLENGES) {
-            clear_challenge(?policies[i].challenges[j]);
-            j = j + 1;
-        }
-        policies[i].active             = 0;
-        policies[i].name_len           = 0;
-        policies[i].tickets_live       = false;
-        policies[i].ticket_memory_live = false;
-        policies[i].replay_live        = false;
-        policies[i].ticket_rotate_ns   = 0;
-        i                              = i + 1;
-    }
-    i = 0;
-    for (i < MAX_MANAGED) {
-        managed[i].installed      = false;
-        managed[i].policy         = NO_POLICY;
-        managed[i].issued[0].live = false;
-        managed[i].issued[1].live = false;
-        i                         = i + 1;
-    }
-    policy_count   = 0;
     identity_owner = system_allocator.make();
+    if (!table[Policy](listeners, ?policies)) { ret false; }
+    policy_capacity = listeners;
+    if (!table[Managed](certificates, ?managed)) { ret false; }
+    managed_count = certificates;
+    var i: usize = 0;
+    for (i < managed_count) {
+        managed[i].policy = NO_POLICY;
+        i                 = i + 1;
+    }
+    ret true;
 }
 
 pub fun count() usize {
@@ -313,6 +314,7 @@ pub fun policy_at(index: usize) *Policy {
 # to be found
 #[testing]
 pub fun testing_policy() *Policy {
+    if (policies == nil && !reset(1, 0)) { ret nil; }
     policies[0].live = true;
     policy_count     = 1;
     ret policy_at(0);
@@ -359,31 +361,12 @@ pub fun prepare(index: usize) bool {
 
 pub fun find(name: str) usize {
     if (name == nil) { ret NO_POLICY; }
-    val length: usize = str_len(name);
-    var i:      usize = 0;
+    var i: usize = 0;
     for (i < policy_count) {
-        val policy: *Policy = ?policies[i];
-        if (policy.live && policy.name_len == length) {
-            var j: usize = 0;
-            for (j < length && policy.name[j] == name[j]) { j = j + 1; }
-            if (j == length) { ret i; }
-        }
+        if (policies[i].live && schema.text_equals(?policies[i].name, name)) { ret i; }
         i = i + 1;
     }
     ret NO_POLICY;
-}
-
-fun copy_name(output: *u8, length: *usize, value: str) bool {
-    val n: usize = str_len(value);
-    if (n >= NAME_BYTES) { ret false; }
-    var i: usize = 0;
-    for (i < n) {
-        output[i] = value[i];
-        i         = i + 1;
-    }
-    output[n] = 0;
-    @length   = n;
-    ret true;
 }
 
 fun copy_view_name(output: *u8, length: *usize, value: view.View) bool {
@@ -452,11 +435,11 @@ fun wipe(buffer: *u8, length: usize) {
 
 fun load_identity(policy: *Policy, configured: *schema.TlsIdentity,
     owner: *secret.Allocator) Status {
-    if (policy.identity_count >= MAX_IDENTITIES) { ret EXHAUSTED; }
     val identity: *Identity = ?policy.identities[policy.identity_count];
     identity.live = false;
-    if (!copy_name(?identity.name[0], ?identity.name_len,
-        schema.text(?configured.server_name))) { ret INVALID; }
+    if (!schema.keep_text(?policy.memory, ?identity.name, ?configured.server_name)) {
+        ret EXHAUSTED;
+    }
     var pem_length: usize = 0;
     if (!read_file(schema.text(?configured.certificate), ?scratch[0],
         MAX_PEM_BYTES, ?pem_length)) { ret UNREADABLE; }
@@ -551,15 +534,18 @@ fun same_name(first: contracts.Bytes, second: contracts.Bytes) bool {
     ret true;
 }
 
+fun text_bytes(value: *schema.Text) contracts.Bytes {
+    ret contracts.Bytes{data: value.data, len: value.len};
+}
+
 # the published identity the configured default names in `bank`, which may be
 # a managed certificate that took the name over, or none
 fun default_index(policy: *Policy, bank: usize) usize {
     if (!policy.has_default) { ret credentials.NO_DEFAULT; }
-    val wanted: contracts.Bytes = contracts.Bytes{data: ?policy.default_name[0],
-        len: policy.default_name_len};
-    var i: usize = 0;
-    for (i < policy.published_counts[bank]) {
-        val name: contracts.Bytes = policy.published[bank][i].server_name;
+    val wanted: contracts.Bytes = text_bytes(?policy.default_name);
+    var i:      usize           = 0;
+    for (i < policy.published[bank].count) {
+        val name: contracts.Bytes = policy.published[bank].items[i].server_name;
         if ((wanted.len == 0 && name.len == 0)
             || (wanted.len != 0 && name.len != 0 && same_name(name, wanted))) { ret i; }
         i = i + 1;
@@ -764,27 +750,23 @@ fun destroy_issued(issued: *Issued) bool {
 
 # forget what a bank's generation published. its keys belong to the configured
 # identities and the managed certificates, never to the bank
-fun clear_bank(policy: *Policy, bank: usize) {
-    policy.published_counts[bank] = 0;
-    policy.generation_live[bank]  = false;
-    policy.generations[bank]      = credentials.empty_generation();
+fun clear_bank(policy: *Policy, bank: usize) bool {
+    policy.generation_live[bank] = false;
+    policy.generations[bank]     = credentials.empty_generation();
+    policy.published[bank].count = 0;
+    ret free_table[credentials.Identity](?policy.published[bank].items,
+        ?policy.published[bank].capacity);
 }
 
-fun publish_entry(policy: *Policy, bank: usize, name: contracts.Bytes,
-    chain: cert.Chain, private_key: *keys.PrivateKey) bool {
-    val slot: usize = policy.published_counts[bank];
-    if (slot >= MAX_PUBLISHED) { ret false; }
-    var entry: credentials.Identity;
-    entry.server_name             = name;
-    entry.chain                   = chain;
-    entry.private_key             = private_key;
-    policy.published[bank][slot]  = entry;
-    policy.published_counts[bank] = slot + 1;
-    ret true;
+fun publish_entry(published: *Published, name: contracts.Bytes,
+    chain: cert.Chain, private_key: *keys.PrivateKey) {
+    published.items[published.count] = credentials.Identity{server_name: name,
+        chain: chain, private_key: private_key};
+    published.count = published.count + 1;
 }
 
 fun issued_name(issued: *Issued, index: usize) contracts.Bytes {
-    ret contracts.Bytes{data: ?issued.names[index][0], len: issued.name_lens[index]};
+    ret contracts.Bytes{data: ?issued.names[index].bytes[0], len: issued.names[index].len};
 }
 
 # the issuance managed certificate `certificate` publishes on policy `index`:
@@ -801,7 +783,7 @@ fun issuance(index: usize, certificate: usize, replacing: usize,
 fun managed_serves(index: usize, replacing: usize, pending: *Issued,
     name: contracts.Bytes) bool {
     var certificate: usize = 0;
-    for (certificate < MAX_MANAGED) {
+    for (certificate < managed_count) {
         val issued: *Issued = issuance(index, certificate, replacing, pending);
         if (issued != nil) {
             var i: usize = 0;
@@ -818,40 +800,124 @@ fun managed_serves(index: usize, replacing: usize, pending: *Issued,
 # fills `bank` with everything the policy serves: each configured identity
 # whose name no managed certificate has taken over, then every name of every
 # managed certificate on the listener, with `pending` standing in for
-# certificate `replacing`. sni then selects across both
+# certificate `replacing`. sni then selects across both. false when there is no memory
+# for it
 fun compose_bank(index: usize, bank: usize, replacing: usize,
     pending: *Issued) bool {
     val policy: *Policy = ?policies[index];
-    policy.published_counts[bank] = 0;
+    if (!clear_bank(policy, bank)) { ret false; }
+
+    var room:        usize = policy.identity_count;
+    var certificate: usize = 0;
+    for (certificate < managed_count) {
+        val issued: *Issued = issuance(index, certificate, replacing, pending);
+        if (issued != nil) { room = room + issued.name_count; }
+        certificate = certificate + 1;
+    }
+    val published: *Published = ?policy.published[bank];
+    if (!table[credentials.Identity](room, ?published.items)) { ret false; }
+    published.capacity = room;
+
     var i: usize = 0;
     for (i < policy.identity_count) {
         val identity: *Identity       = ?policy.identities[i];
-        var name:     contracts.Bytes = contracts.Bytes{data: nil, len: 0};
-        if (identity.name_len != 0) {
-            name = contracts.Bytes{data: ?identity.name[0], len: identity.name_len};
-        }
+        val name:     contracts.Bytes = text_bytes(?identity.name);
         if (name.len == 0 || !managed_serves(index, replacing, pending, name)) {
-            if (!publish_entry(policy, bank, name, cert.Chain{
+            publish_entry(published, name, cert.Chain{
                 certificates: ?identity.certificates[0], len: identity.chain_len
-            }, ?identity.private_key)) { ret false; }
+            }, ?identity.private_key);
         }
         i = i + 1;
     }
-    var certificate: usize = 0;
-    for (certificate < MAX_MANAGED) {
+    certificate = 0;
+    for (certificate < managed_count) {
         val issued: *Issued = issuance(index, certificate, replacing, pending);
         if (issued != nil) {
             i = 0;
             for (i < issued.name_count) {
-                if (!publish_entry(policy, bank, issued_name(issued, i), cert.Chain{
+                publish_entry(published, issued_name(issued, i), cert.Chain{
                     certificates: ?issued.certificates[0], len: issued.chain_len
-                }, ?issued.private_key)) { ret false; }
+                }, ?issued.private_key);
                 i = i + 1;
             }
         }
         certificate = certificate + 1;
     }
     ret true;
+}
+
+# the presentation slots of a listener that managed certificates validate through
+fun make_challenges(policy: *Policy) Status {
+    if (!table[Challenge](managed_count, ?policy.challenges)) { ret EXHAUSTED; }
+    policy.challenge_count = managed_count;
+    if (!table[credentials.Store](managed_count, ?policy.challenge_stores)) { ret EXHAUSTED; }
+    policy.challenge_enabled = true;
+    var slot: usize = 0;
+    for (slot < policy.challenge_count) {
+        policy.challenges[slot].generation = credentials.empty_generation();
+        policy.challenges[slot].key        = keys.empty_private();
+        policy.challenge_stores[slot]      = credentials.empty_store();
+        if (credentials.initialize_vacant_store(?policy.challenge_stores[slot])
+            != contracts.OK) { ret UNSUPPORTED; }
+        slot = slot + 1;
+    }
+    ret OK;
+}
+
+fun publish_into(index: usize, name: str, configured: *schema.TlsPolicy, protocols: u8,
+    options: PublishOptions) Status {
+    val policy: *Policy = ?policies[index];
+    policy.require_client_auth = configured.client_auth;
+    policy.has_default         = configured.has_default;
+    policy.generations[0]      = credentials.empty_generation();
+    policy.generations[1]      = credentials.empty_generation();
+    if (configured.identity_count == 0) { ret INVALID; }
+
+    storage.renew_region(?policy.memory);
+    var named: schema.Text;
+    schema.set_text(?named, name);
+    if (!schema.keep_text(?policy.memory, ?policy.name, ?named)) { ret EXHAUSTED; }
+    if (configured.has_default && !schema.keep_text(?policy.memory, ?policy.default_name,
+        ?configured.default_name)) { ret EXHAUSTED; }
+    if (options.tls_alpn_challenge) {
+        val presented: Status = make_challenges(policy);
+        if (presented != OK) { ret presented; }
+    }
+
+    policy.entropy = system_entropy.make();
+    policy.clock   = tls_clock.system();
+    val resumable: Status = configure_resumption(policy, ?configured.resumption);
+    if (resumable != OK)                                                 { ret resumable; }
+    if (!table[Identity](configured.identity_count, ?policy.identities)) { ret EXHAUSTED; }
+    policy.identity_capacity = configured.identity_count;
+    var i: usize = 0;
+    for (i < configured.identity_count) {
+        val loaded: Status = load_identity(policy, ?configured.identities[i],
+            ?identity_owner);
+        if (loaded != OK) { ret loaded; }
+        i = i + 1;
+    }
+    var trust: *cert.TrustStore = nil;
+    if (configured.client_auth) {
+        val anchored: Status = load_anchor(policy,
+            schema.text(?configured.client_trust));
+        if (anchored != OK) { ret anchored; }
+        trust = ?policy.client_trust;
+    }
+
+    offer_protocols(policy, protocols);
+    if (policy.challenge_enabled) { offer_protocol(policy, "acme-tls/1"); }
+    # a listener that serves nothing over TLS has nothing to negotiate, and a
+    # client that offers nothing we serve is refused rather than defaulted
+    policy.require_alpn = policy.alpn_len != 0;
+    # no managed certificate is installed on a policy not yet published
+    if (!compose_bank(index, 0, managed_count, nil)) { ret EXHAUSTED; }
+    if (hedge_credentials.publish(?policy.bindings, ?policy.generations[0],
+        policy.published[0].items, policy.published[0].count,
+        default_index(policy, 0), trust,
+        configured.client_auth) != hedge_credentials.OK) { ret UNSUPPORTED; }
+    policy.generation_live[0] = true;
+    ret build_configuration(policy);
 }
 
 # published once per secure listener rather than once per configured policy, and
@@ -862,95 +928,15 @@ fun publish_inner(name: str, configured: *schema.TlsPolicy, protocols: u8,
     options: PublishOptions) Status {
     refused_key_path = nil;
     if (configured == nil || name == nil) { ret INVALID; }
-    if (policy_count >= MAX_POLICIES)     { ret EXHAUSTED; }
+    if (policy_count >= policy_capacity)  { ret EXHAUSTED; }
     identity_owner = system_allocator.make();
-    val index:  usize   = policy_count;
-    val policy: *Policy = ?policies[index];
-    policy.live                = false;
-    policy.identity_count      = 0;
-    policy.published_counts[0] = 0;
-    policy.published_counts[1] = 0;
-    policy.generation_live[0]  = false;
-    policy.generation_live[1]  = false;
-    policy.challenge_enabled   = options.tls_alpn_challenge;
-    var slot: usize = 0;
-    for (slot < MAX_CHALLENGES) {
-        val challenge_slot: *Challenge = ?policy.challenges[slot];
-        clear_challenge(challenge_slot);
-        challenge_slot.generation     = credentials.empty_generation();
-        challenge_slot.key            = keys.empty_private();
-        policy.challenge_stores[slot] = credentials.empty_store();
-        if (policy.challenge_enabled &&
-            credentials.initialize_vacant_store(?policy.challenge_stores[slot]) !=
-            contracts.OK) { ret UNSUPPORTED; }
-        slot = slot + 1;
+    val published: Status = publish_into(policy_count, name, configured, protocols, options);
+    if (published != OK) {
+        destroy_policy(?policies[policy_count]);
+        ret published;
     }
-    policy.active               = 0;
-    policy.alpn_len             = 0;
-    policy.require_client_auth  = configured.client_auth;
-    policy.tickets_live         = false;
-    policy.ticket_memory_live   = false;
-    policy.replay_live          = false;
-    policy.ticket_rotate_ns     = 0;
-    policy.client_trust.anchors = nil;
-    policy.client_trust.len     = 0;
-    policy.has_default          = configured.has_default;
-    policy.default_name_len     = 0;
-    if (!copy_name(?policy.name[0], ?policy.name_len, name)) { ret INVALID; }
-    if (configured.has_default && !copy_name(?policy.default_name[0],
-        ?policy.default_name_len, schema.text(?configured.default_name))) { ret INVALID; }
-    if (configured.identity_count == 0) { ret INVALID; }
-    policy.entropy = system_entropy.make();
-    policy.clock   = tls_clock.system();
-    val resumable: Status = configure_resumption(policy, ?configured.resumption);
-    if (resumable != OK) { ret resumable; }
-    var i: usize = 0;
-    for (i < configured.identity_count) {
-        val loaded: Status = load_identity(policy, ?configured.identities[i],
-            ?identity_owner);
-        if (loaded != OK) {
-            destroy_resumption(policy);
-            destroy_statics(policy);
-            ret loaded;
-        }
-        i = i + 1;
-    }
-    var trust: *cert.TrustStore = nil;
-    if (configured.client_auth) {
-        val anchored: Status = load_anchor(policy,
-            schema.text(?configured.client_trust));
-        if (anchored != OK) {
-            destroy_resumption(policy);
-            destroy_statics(policy);
-            ret anchored;
-        }
-        trust = ?policy.client_trust;
-    }
-    offer_protocols(policy, protocols);
-    if (policy.challenge_enabled) { offer_protocol(policy, "acme-tls/1"); }
-    # a listener that serves nothing over TLS has nothing to negotiate, and a
-    # client that offers nothing we serve is refused rather than defaulted
-    policy.require_alpn   = policy.alpn_len != 0;
-    policy.generations[0] = credentials.empty_generation();
-    # no managed certificate is installed on a policy not yet published
-    if (!compose_bank(index, 0, MAX_MANAGED, nil)
-        || hedge_credentials.publish(?policy.bindings, ?policy.generations[0],
-        ?policy.published[0][0], policy.published_counts[0],
-        default_index(policy, 0), trust,
-        configured.client_auth) != hedge_credentials.OK) {
-        destroy_resumption(policy);
-        destroy_statics(policy);
-        ret UNSUPPORTED;
-    }
-    policy.generation_live[0] = true;
-    val built: Status = build_configuration(policy);
-    if (built != OK) {
-        destroy_resumption(policy);
-        destroy_statics(policy);
-        ret built;
-    }
-    policy.live  = true;
-    policy_count = policy_count + 1;
+    policies[policy_count].live = true;
+    policy_count                = policy_count + 1;
     ret OK;
 }
 
@@ -985,15 +971,15 @@ pub fun servable(index: usize, name: str) bool {
 fun load_issued(issued: *Issued, manager: *acme.Manager) Status {
     val names:     usize = acme.name_count(manager);
     val chain_len: usize = acme.chain_count(manager);
-    if (names == 0 || names > schema.MAX_ACME_NAMES || chain_len == 0
+    if (names == 0 || names > acme.MAX_NAMES || chain_len == 0
         || chain_len > MAX_CHAIN) { ret INVALID; }
     var name_index: usize = 0;
     for (name_index < names) {
-        var length: usize = 0;
-        if (!copy_view_name(?issued.names[name_index][0], ?length,
-            acme.name(manager, name_index))) { ret INVALID; }
-        issued.name_lens[name_index] = length;
-        name_index                   = name_index + 1;
+        val name: *Name = ?issued.names[name_index];
+        if (!copy_view_name(?name.bytes[0], ?name.len, acme.name(manager, name_index))) {
+            ret INVALID;
+        }
+        name_index = name_index + 1;
     }
     var chain_bytes:       usize = 0;
     var certificate_index: usize = 0;
@@ -1033,7 +1019,7 @@ pub fun install_acme(index: usize, manager: *acme.Manager) Status {
     val policy: *Policy = policy_at(index);
     if (policy == nil || !acme.certificate_ready(manager)) { ret INVALID; }
     val certificate: usize = acme.certificate_index(manager);
-    if (certificate >= MAX_MANAGED) { ret INVALID; }
+    if (certificate >= managed_count) { ret INVALID; }
     val held: *Managed = ?managed[certificate];
     if (held.installed && held.policy != index) { ret INVALID; }
     val target: usize = 1 - policy.active;
@@ -1064,7 +1050,7 @@ pub fun install_acme(index: usize, manager: *acme.Manager) Status {
     if (policy.require_client_auth) { trust = ?policy.client_trust; }
     policy.generations[target] = credentials.empty_generation();
     if (credentials.initialize(?policy.generations[target],
-        ?policy.published[target][0], policy.published_counts[target],
+        policy.published[target].items, policy.published[target].count,
         default_index(policy, target), trust,
         policy.require_client_auth) != contracts.OK) {
         destroy_issued(pending);
@@ -1087,7 +1073,8 @@ pub fun install_acme(index: usize, manager: *acme.Manager) Status {
 }
 
 # answers an `acme-tls/1` handshake from whichever presentation slot holds its
-# server name. `store` is the first of the policy's MAX_CHALLENGES stores
+# server name. `store` is the first of the policy's stores, one for
+# each managed certificate
 fun select_tls_alpn(store: *credentials.Store, offer: tls_server.CredentialOffer,
     output: *credentials.Lease) contracts.Error {
     if (store == nil || !tls_server.offered_alpn_exactly(offer,
@@ -1098,7 +1085,7 @@ fun select_tls_alpn(store: *credentials.Store, offer: tls_server.CredentialOffer
     # answers any name. the lease is kept only from the store presenting the
     # name the client asked for
     var i: usize = 0;
-    for (i < MAX_CHALLENGES) {
+    for (i < managed_count) {
         if (credentials.acquire(?store[i], offer.server_name, output) == contracts.OK) {
             if (same_name(output.identity.server_name, offer.server_name)) {
                 ret contracts.OK;
@@ -1114,7 +1101,7 @@ fun select_tls_alpn(store: *credentials.Store, offer: tls_server.CredentialOffer
 pub fun tls_alpn_selector(policy: *Policy) tls_server.CredentialSelector {
     var value: tls_server.CredentialSelector = tls_server.no_credential_selector();
     if (policy == nil || !policy.challenge_enabled) { ret value; }
-    value.store  = ?policy.challenge_stores[0];
+    value.store  = policy.challenge_stores;
     value.select = select_tls_alpn;
     ret value;
 }
@@ -1131,7 +1118,7 @@ pub fun claim_tls_alpn(index: usize) usize {
     val policy: *Policy = policy_at(index);
     if (policy == nil || !policy.challenge_enabled) { ret NO_CHALLENGE; }
     var slot: usize = 0;
-    for (slot < MAX_CHALLENGES) {
+    for (slot < policy.challenge_count) {
         if (!policy.challenges[slot].claimed) {
             policy.challenges[slot].claimed = true;
             ret slot;
@@ -1143,7 +1130,7 @@ pub fun claim_tls_alpn(index: usize) usize {
 
 fun challenge_at(index: usize, slot: usize) *Challenge {
     val policy: *Policy = policy_at(index);
-    if (policy == nil || !policy.challenge_enabled || slot >= MAX_CHALLENGES
+    if (policy == nil || !policy.challenge_enabled || slot >= policy.challenge_count
         || !policy.challenges[slot].claimed) { ret nil; }
     ret ?policy.challenges[slot];
 }
@@ -1248,7 +1235,7 @@ pub fun maintain() bool {
     for (i < policy_count) {
         val policy: *Policy = ?policies[i];
         var slot:   usize   = 0;
-        for (slot < MAX_CHALLENGES) {
+        for (slot < policy.challenge_count) {
             val presented: *Challenge = ?policy.challenges[slot];
             if (presented.live && presented.retiring) {
                 val reaped: Status = reap_tls_alpn(presented);
@@ -1261,35 +1248,51 @@ pub fun maintain() bool {
     ret success;
 }
 
+# everything a policy holds, whether or not it was published whole
+fun destroy_policy(policy: *Policy) bool {
+    var success: bool  = true;
+    var slot:    usize = 0;
+    for (slot < policy.challenge_count) {
+        if (!retire_tls_alpn(policy, slot))                { success = false; }
+        if (reap_tls_alpn(?policy.challenges[slot]) != OK) { success = false; }
+        slot = slot + 1;
+    }
+    var stores: usize = policy.challenge_count;
+    if (policy.challenge_stores == nil) { stores = 0; }
+    if (!free_table[credentials.Store](?policy.challenge_stores, ?stores)
+        || !free_table[Challenge](?policy.challenges, ?policy.challenge_count)) {
+        success = false;
+    }
+    policy.challenge_enabled = false;
+
+    destroy_resumption(policy);
+    if (!destroy_statics(policy)) { success = false; }
+    if (!free_table[Identity](?policy.identities, ?policy.identity_capacity)
+        || !clear_bank(policy, 0) || !clear_bank(policy, 1)) { success = false; }
+    policy.bindings.store = credentials.empty_store();
+    policy.bindings.live  = false;
+    val freed: err[A.Error] = arena.dnit(?policy.memory);
+    policy.live = false;
+    ret success && sel freed.ok;
+}
+
+# forgets every policy and managed certificate. no connection may still be on one
 pub fun destroy() bool {
     var success: bool  = true;
     var i:       usize = 0;
     for (i < policy_count) {
-        val policy: *Policy = ?policies[i];
-        var slot:   usize   = 0;
-        for (slot < MAX_CHALLENGES) {
-            if (!retire_tls_alpn(policy, slot))                { success = false; }
-            if (reap_tls_alpn(?policy.challenges[slot]) != OK) { success = false; }
-            clear_challenge(?policy.challenges[slot]);
-            slot = slot + 1;
-        }
-        destroy_resumption(policy);
-        if (!destroy_statics(policy)) { success = false; }
-        clear_bank(policy, 0);
-        clear_bank(policy, 1);
-        policy.live = false;
-        i           = i + 1;
-    }
-    i = 0;
-    for (i < MAX_MANAGED) {
-        if (!destroy_issued(?managed[i].issued[0])) { success = false; }
-        if (!destroy_issued(?managed[i].issued[1])) { success = false; }
-        managed[i].installed = false;
-        managed[i].policy    = NO_POLICY;
-        i                    = i + 1;
+        if (!destroy_policy(?policies[i])) { success = false; }
+        i = i + 1;
     }
     policy_count = 0;
-    ret success;
+    i            = 0;
+    for (i < managed_count) {
+        if (!destroy_issued(?managed[i].issued[0])) { success = false; }
+        if (!destroy_issued(?managed[i].issued[1])) { success = false; }
+        i = i + 1;
+    }
+    ret free_table[Policy](?policies, ?policy_capacity)
+        && free_table[Managed](?managed, ?managed_count) && success;
 }
 
 test offer_protocols__listener_order {
@@ -1347,7 +1350,7 @@ test build_configuration__bounded_tls13_only {
 }
 
 test publish__unreadable_or_empty_refused {
-    reset();
+    if (!reset(1, 0)) { ret 14; }
     var graph: schema.Graph;
     schema.reset_graph(?graph);
     val configured: *schema.TlsPolicy = schema.add_tls_policies(?graph, 1);
@@ -1416,7 +1419,7 @@ test publish__unreadable_or_empty_refused {
         destroy();
         ret 12;
     }
-    reset();
+    if (!destroy()) { ret 15; }
     ret 0;
 }
 
@@ -1495,7 +1498,7 @@ fun api_policy(configured: *schema.TlsPolicy, dir: str) {
 }
 
 test prepare__ticket_keys_rotate_on_schedule {
-    reset();
+    if (!reset(1, 0)) { ret 8; }
     if (!material_written("out/tls-resumption")) {
         destroy();
         ret 1;
@@ -1552,8 +1555,9 @@ test prepare__ticket_keys_rotate_on_schedule {
         destroy();
         ret 7;
     }
-    reset();
-    if (count() != 0 || policy.tickets_live || policy.replay_live
-        || policy.ticket_memory_live || policy.ticket_ring.initialized) { ret 6; }
+    destroy_resumption(policy);
+    if (policy.tickets_live || policy.replay_live
+        || policy.ticket_memory_live || policy.ticket_ring.initialized
+        || !destroy() || count() != 0) { ret 6; }
     ret 0;
 }
