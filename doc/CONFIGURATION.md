@@ -8,9 +8,9 @@ The primary document is TOML. A deployment may provide explicit environment subs
 
 Configuration accepts no arbitrary code. Application modules are build-time dependencies selected by the site artifact.
 
-Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Include depth and source size are bounded. Missing sources and include cycles are configuration errors.
+Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Includes may be 16 deep, and each document may have 16 MiB. Missing sources and include cycles are configuration errors.
 
-General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. Missing and oversized values fail validation. `${ENV:NAME:-default}` takes the text after the first `:-` when `NAME` is unset or empty, so `address = "${ENV:LISTEN:-127.0.0.1:8000}"` serves where the platform sets `LISTEN` and on a plain local run alike. The default is literal text, and it may itself hold `:`. Secret values use the typed secret provider model below and are never interpolated into the general graph.
+General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. A missing value fails validation. `${ENV:NAME:-default}` takes the text after the first `:-` when `NAME` is unset or empty, so `address = "${ENV:LISTEN:-127.0.0.1:8000}"` serves where the platform sets `LISTEN` and on a plain local run alike. The default is literal text, and it may itself hold `:`. Secret values use the typed secret provider model below and are never interpolated into the general graph.
 
 ## Top-level model
 
@@ -90,7 +90,7 @@ The implemented schema accepts these top-level sections:
 - bounded `telemetry` and isolated `admin` policy
 - `cache` policy and `acme` certificate management
 
-Every collection has a compile-time upper bound. Every string is copied into generation-owned bounded storage. A configuration that exceeds a bound fails before publication.
+There is no limit on how many hosts, names, routes, services, upstreams and secrets a configuration has, or on how long a value is. It takes the memory it needs, and a reload gives that back once the last connection on the old configuration has closed. A configuration may have at most 16 listeners, 16 TLS policies with 8 identities each and 64 budgets. One that has more, or that there is no memory for, is refused with a diagnostic before anything is published.
 
 ### CONNECT routes
 
@@ -1008,11 +1008,11 @@ A `static` service serves the files under `root`. `index` names the file a direc
 
 `cache_control` is the `Cache-Control` field the service sends, and `cache_control_rules` overrides it for the files whose path matches. The rules are tried in order and the first match wins. A file no rule matches carries `cache_control`, and with neither set the field is not sent. The field goes out on `200`, `206` and `304` responses, for GET and HEAD alike, and never on an error or a redirect.
 
-A rule's `path` begins with `/` and is matched against the path of the file served, relative to `root`. That is the index file for a directory request, so `/` is matched as `/index.html`, and it is the file itself for a precompressed variant. `*` matches within one path segment, `**` matches across segments, and `**/` at the start of a segment also matches no segment, so `/**/*.html` covers `/index.html` as well as `/docs/index.html`. Every other byte matches itself. A service holds at most 8 rules. Each value must be a valid HTTP field value, and both options are refused on any service that is not `static`.
+A rule's `path` begins with `/` and is matched against the path of the file served, relative to `root`. That is the index file for a directory request, so `/` is matched as `/index.html`, and it is the file itself for a precompressed variant. `*` matches within one path segment, `**` matches across segments, and `**/` at the start of a segment also matches no segment, so `/**/*.html` covers `/index.html` as well as `/docs/index.html`. Every other byte matches itself. Each value must be a valid HTTP field value, and both options are refused on any service that is not `static`.
 
 `not_found` names a file under `root`, written as a path that begins with `/`, that is served with status `404` whenever a request finds no file: a missing path, a directory with no index, anything that is not a regular file, a symlink, or a target the path checks refuse. It goes out with its own `Content-Type` and `Content-Length`, and HEAD gets the length with no body. It stands in for a representation that does not exist, so it carries no validators or `Cache-Control` and ignores conditions and ranges. Without `not_found`, or when the file cannot be opened at the time of the request, the `404` has an empty body.
 
-A file's `Content-Type` comes from its extension. The built-in table covers `html`/`htm`, `css`, `js`/`mjs`, `json`, `txt`, `md`, `mach`, `sh` (`application/x-sh`), `xml`, `svg`, `png`, `jpg`/`jpeg`, `gif`, `webp`, `ico`, `woff2`, `woff`, `ttf`, `wasm`, `pdf`, `zip` and `gz`, and anything else goes out as `application/octet-stream` rather than a guess. `media_types` adds or overrides types for this service. Each key is an extension without its dot, matched regardless of case, and each value is the field value sent. A configured type is used before the built-in table, a service holds at most 8, an extension may appear once whatever its case, and `media_types` is refused on any service that is not `static`.
+A file's `Content-Type` comes from its extension. The built-in table covers `html`/`htm`, `css`, `js`/`mjs`, `json`, `txt`, `md`, `mach`, `sh` (`application/x-sh`), `xml`, `svg`, `png`, `jpg`/`jpeg`, `gif`, `webp`, `ico`, `woff2`, `woff`, `ttf`, `wasm`, `pdf`, `zip` and `gz`, and anything else goes out as `application/octet-stream` rather than a guess. `media_types` adds or overrides types for this service. Each key is an extension without its dot, matched regardless of case, and each value is the field value sent. A configured type is used before the built-in table, an extension may appear once whatever its case, and `media_types` is refused on any service that is not `static`.
 
 ## Compression
 
@@ -1030,7 +1030,7 @@ With `compress` set, a service of any kind sends its responses compressed with g
 - **It can leak secrets (BREACH).** An encrypted response still shows its length, and a compressed one gets shorter when the same text occurs in it twice. If a response holds both a secret, such as a CSRF token, and something an attacker can choose, such as a search term it repeats, the attacker can recover the secret by having the victim's browser send many requests and watching the lengths. TLS does not prevent this. Do not compress such responses: leave `compress` off for the service, or have the application send `Cache-Control: no-transform` with them. Static files and responses without secrets are safe to compress.
 - **It costs CPU**, on the worker that serves the connection. Files that rarely change are better compressed once and served with `precompressed`.
 
-`compress_types` names the media types to compress, at most 16, in place of the default ones. Each is a type without parameters and matches that type alone, whatever its case. The default is `text/html`, `text/css`, `text/plain`, `text/javascript`, `text/xml`, `application/javascript`, `application/json`, `application/ld+json`, `application/manifest+json`, `application/problem+json`, `application/xml`, `application/xhtml+xml`, `application/rss+xml`, `application/atom+xml`, `application/wasm` and `image/svg+xml`. Server-sent events need `text/event-stream` in the list.
+`compress_types` names the media types to compress, in place of the default ones. Each is a type without parameters and matches that type alone, whatever its case. The default is `text/html`, `text/css`, `text/plain`, `text/javascript`, `text/xml`, `application/javascript`, `application/json`, `application/ld+json`, `application/manifest+json`, `application/problem+json`, `application/xml`, `application/xhtml+xml`, `application/rss+xml`, `application/atom+xml`, `application/wasm` and `image/svg+xml`. Server-sent events need `text/event-stream` in the list.
 
 `compress_min_bytes` is the length below which a response is left alone, 1024 by default. A response that does not say its length is compressed whatever it turns out to be.
 
@@ -1166,7 +1166,7 @@ pool = 8
 password = "${SECRET:database}"
 ```
 
-hedge does not interpret the table. It checks that every key can be addressed, as one of up to 128 bytes of dotted segments that are each printable and hold no space or dot, and flattens it: an array's elements sit under their indices (`peers.0`), a table's members under its key (`database.pool`), and a value may be a string, an integer, a float, a boolean, an array or a table. `${ENV:...}` is not expanded inside it. A string that is exactly `${SECRET:name}` refers to the grant `name` in the same application's `secrets` table, and one that names no grant of that application refuses the configuration. The settings of every section together hold at most 1024 values and 65536 bytes of keys and values. A reload hands the application its new settings with its new generation.
+hedge does not interpret the table. It checks that every key can be addressed, as one of up to 128 bytes of dotted segments that are each printable and hold no space or dot, and flattens it: an array's elements sit under their indices (`peers.0`), a table's members under its key (`database.pool`), and a value may be a string, an integer, a float, a boolean, an array or a table. `${ENV:...}` is not expanded inside it. A string that is exactly `${SECRET:name}` refers to the grant `name` in the same application's `secrets` table, and one that names no grant of that application refuses the configuration. A reload hands the application its new settings with its new generation.
 ## Lightweight behavior
 
 Disabled sections create no worker, timer, cache, or background task. Default configuration does not enable proxying, caching, ACME, admin networking, templates, or application sessions.
