@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- **An HTTP/2 connection no longer fails with `COMPRESSION_ERROR` once its client has sent more than 64 different short fields (#656).** hedge kept 64 entries of the client's field table where HTTP/2 allows up to 128 in the size hedge states. gRPC clients that set deadlines ran into it.
 - HTTP/3 connections that a reload superseded are closed at the end of its drain, as connections over TCP are. They stayed for as long as their clients kept them (#660).
 - **A `proxy` service may name any number of upstreams (#655).** Past 16, or with an address over 63 characters, it was refused with nothing to say why.
 
