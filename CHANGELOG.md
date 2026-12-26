@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- **A `proxy` service passes WebSockets on (#642).** A client's request to open one over HTTP/1.1, in cleartext or over TLS, reaches the upstream with its upgrade, and once the upstream agrees hedge relays the two connections until both have ended. They were answered as ordinary requests before. There is nothing to configure. `server.timeouts.tunnel_ms` and `drain_ms` apply to them, and the `hedge_tunnels_*` metrics count them. See [WebSockets](doc/CONFIGURATION.md#websockets).
+- Host contract 2.1: `TunnelOwner.release` tells an owner when hedge is done with its tunnel, for state that is not in the request's arena. It may be left out (#642).
+
 ### Fixed
+
+- A request that asks to upgrade is never answered from the cache (#642).
 
 - **A proxy no longer answers 503 when more than 8 requests are in flight on a worker (#644).** Each worker had 8 places for upstream connections and refused every request past them, so on a host with 16 CPUs a slow upstream saw at most 128 requests at a time. Connections are now opened as requests need them, up to what the host's memory and open files allow. A route also stopped at 256 requests in flight on a worker and an upstream at 64, which is gone too. A budget's `concurrency` remains the way to set a limit.
 - A turn of a worker costs what the upstream connections that moved cost, and not what all of them would (#644).

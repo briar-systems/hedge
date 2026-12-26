@@ -4,7 +4,7 @@ hedge hosts applications in-process. A hosted application is Mach code linked in
 
 This document is the **host contract**: the part of hedge's public surface a hosted application, or a binding that adapts a framework to hedge, may depend on. It says which items the contract is made of, what hedge promises about each, and what it asks of the code it hosts. Anything it does not name is internal to hedge, even when it is declared `pub`.
 
-This is **host contract version 2.0**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), and version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)).
+This is **host contract version 2.1**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)), and version 2.1 tells a tunnel's owner when hedge is done with it ([Upgrades](#upgrades)).
 
 ## Roles
 
@@ -32,7 +32,7 @@ These are the items of the host contract, by module. Types and constants from ma
 - waiting: `Wait`, `WAIT_BODY`, `WAIT_WAKE`, `park`, `yield_turn`, `waker`
 - cancellation: `scope`, `deadline`, `cancelled`, `entered`
 - per-request state: `Finalizer`, `FinalizeFun`, `attach_finalizer`, `finalizer_state`, `detach_finalizer`
-- upgrades (see [Upgrades](#upgrades)): `tunnel`, `TunnelOwner`, `no_tunnel_owner`, `TunnelFun`, `TunnelAbandonFun`, `Tunnel`, `TunnelStatus`, `TUNNEL_PENDING`, `TUNNEL_DONE`, `TUNNEL_FAILED`, of which a program writes the fields of `TunnelOwner` and `Tunnel.wake_at`, and reads the rest of `Tunnel`
+- upgrades (see [Upgrades](#upgrades)): `tunnel`, `TunnelOwner`, `no_tunnel_owner`, `TunnelFun`, `TunnelAbandonFun`, `TunnelReleaseFun`, `Tunnel`, `TunnelStatus`, `TUNNEL_PENDING`, `TUNNEL_DONE`, `TUNNEL_FAILED`, of which a program writes the fields of `TunnelOwner` and `Tunnel.wake_at`, and reads the rest of `Tunnel`
 
 **`hedge.telemetry.trace`**: `Context`, read-only, of which a handler reads `trace_id`, `parent_id` and `flags`.
 
@@ -126,7 +126,8 @@ A handler can answer a request by giving up HTTP on its connection: a `101 Switc
 ```mach
 pub def TunnelFun:        fun(ptr, *Tunnel, *transport.Completion) TunnelStatus;
 pub def TunnelAbandonFun: fun(ptr, *Tunnel);
-pub rec TunnelOwner { ctx: ptr; drive: TunnelFun; abandon: TunnelAbandonFun; }
+pub def TunnelReleaseFun: fun(ptr);
+pub rec TunnelOwner { ctx: ptr; drive: TunnelFun; abandon: TunnelAbandonFun; release: TunnelReleaseFun; }
 ```
 
 **Asking for one.** Before it commits the response, the handler names who will run the tunnel with `call.tunnel(active, owner)`. It answers false where the connection cannot hand itself over, and the handler then answers without upgrading. Once the response is written and the exchange has settled, finalizer included, hedge hands the stream to `owner` as a `Tunnel`. A response that upgrades nothing, or an exchange that fails before its response is written, never enters the owner, and a `101` whose handler named no owner closes the connection after it. A `CONNECT` reaches a handler through a route that matches its authority-form target (see [CONNECT routes](CONFIGURATION.md#connect-routes)).
@@ -137,7 +138,9 @@ pub rec TunnelOwner { ctx: ptr; drive: TunnelFun; abandon: TunnelAbandonFun; }
 - `waker` wakes the tunnel as a call's waker wakes its handler, by `wake.wake` on the worker and `wake.post` from any other thread. `wake_at` is an instant on `hedge.clock` the owner asks to be entered again at, cleared before every entry.
 - `draining` says the tunnel's generation is shutting down, and `drain_at` is an instant on `hedge.clock` before which hedge does not cut it.
 
-**Driving.** `drive` is entered at the handoff, again with each completion of an operation the owner submitted, and after each wake, `wake_at` or the start of a drain, with a nil completion. It returns `TUNNEL_PENDING` while it runs. `TUNNEL_DONE` hands the stream back with nothing of the owner's in flight, and hedge ends it gracefully. `TUNNEL_FAILED` ends it abortively. `abandon` is called exactly once for a tunnel hedge cuts while `drive` last returned `TUNNEL_PENDING`, and hedge then cancels and settles what the owner left in flight before the tunnel's memory goes. Both run on the worker that owns the connection, and never block it.
+**Driving.** `drive` is entered at the handoff, again with each completion of an operation the owner submitted, and after each wake, `wake_at` or the start of a drain, with a nil completion. It returns `TUNNEL_PENDING` while it runs. `TUNNEL_DONE` hands the stream back with nothing of the owner's in flight, and hedge ends it gracefully. `TUNNEL_FAILED` ends it abortively. `abandon` is called exactly once for a tunnel hedge cuts while `drive` last returned `TUNNEL_PENDING`. In both of those hedge then cancels and settles what the owner left in flight before the tunnel's memory goes. All of them run on the worker that owns the connection, and never block it.
+
+**Releasing.** `release` is the last call an owner gets. Every owner `call.tunnel` accepted gets it exactly once, also when its tunnel never began because the response was not an upgrade or could not be written. After a tunnel it comes when nothing the owner started can touch its memory any more, so an owner that keeps state outside the request arena, or shares it with something else, gives it back there. One whose state is all in the arena leaves it out.
 
 **Bounds.** A tunnel holds its connection, which counts against `max_connections` and the per-peer limit, its request arena within the request memory it was admitted with, and the connection's buffers within the worker's memory. It holds no exchange, so it gives back its route's budget when the upgrading exchange settles. `server.timeouts.tunnel_ms` cuts one whose bytes have stood still in both directions for that long.
 

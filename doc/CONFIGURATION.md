@@ -369,10 +369,11 @@ held back.
 `hedge_timers_claimed` and `hedge_timers_armed` are gauges of the worker's
 timing wheel: the entries a connection or plane has claimed, and those with a
 deadline armed, reported once per loop turn.
-`hedge_tunnels_open` is a gauge of the tunnels hosted applications run on
-connections they upgraded, `hedge_tunnels_total` counts those opened, and
-`hedge_tunnels_abandoned_total` those hedge cut while their owner still ran them:
-at `tunnel_ms`, at a drain deadline, or when the connection failed.
+`hedge_tunnels_open` is a gauge of the upgraded connections, those a hosted
+application runs and the WebSockets a proxy relays. `hedge_tunnels_total` counts
+those opened, and `hedge_tunnels_abandoned_total` those hedge cut while their
+owner still ran them: at `tunnel_ms`, at a drain deadline, or when the
+connection failed.
 
 `server.limits.max_pipeline_depth` bounds HTTP/1 requests admitted into one
 connection before earlier responses release their slots. The default and fixed
@@ -593,10 +594,11 @@ deadline, and is stopped once the last worker has.
 
 A connection a hosted application upgraded is told the drain began and when its
 deadline is, and ends on its owner's terms, a WebSocket with a close for
-instance, until then. It is cut at the deadline like any other, and a reload
-drains the upgraded connections of the generation it supersedes the same way.
-While it runs, `server.timeouts.tunnel_ms` (default 60000, 60 seconds; 0 for
-none) cuts one whose bytes have stood still in both directions for that long.
+instance, until then. A WebSocket a proxy relays goes on meanwhile. Either is
+cut at the deadline like any other, and a reload drains the upgraded connections
+of the generation it supersedes the same way. While it runs,
+`server.timeouts.tunnel_ms` (default 60000, 60 seconds; 0 for none) cuts one
+whose bytes have stood still in both directions for that long.
 
 The exit status reports which of those happened. A clean drain exits 0. A drain
 whose deadline passed with exchanges or a hosted application's drain still
@@ -707,6 +709,29 @@ either one on a service that is not a `proxy` is refused. A pooled connection
 serves only the service that opened it, so each service's settings govern its
 own connections, and a reload that changes them applies to the connections
 the new generation opens.
+
+### WebSockets
+
+A `proxy` service passes WebSockets on with nothing to configure. When a client
+asks to open one over HTTP/1.1, in cleartext or over TLS, hedge sends the
+upstream the request with its upgrade. If the upstream agrees, the two
+connections become one that hedge relays both ways without reading it. Any other
+answer reaches the client as an ordinary response.
+
+- A request that asks for another protocol, or leaves out a part of the
+  handshake, is passed on without its upgrade. So is every request over HTTP/2
+  and HTTP/3. Browsers open their WebSockets over HTTP/1.1, so the listener
+  needs `http/1.1` among its `protocols`.
+- `server.timeouts.tunnel_ms` closes a WebSocket on which neither side has sent
+  anything for that long, 60 seconds unless it is set. An application whose
+  WebSockets are quiet for longer sends pings, or raises it.
+- An open WebSocket holds none of a budget's `concurrency`, and the request's
+  deadline no longer applies to it.
+- A graceful stop lets open WebSockets go on until `server.timeouts.drain_ms`
+  has passed and then closes them. A reload does the same to those of the
+  configuration it replaces. Clients are expected to reconnect.
+- A slow reader on one side slows the other down, and hedge holds at most 8 KiB
+  each way for it.
 
 ## Automatic certificate management
 

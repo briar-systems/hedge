@@ -64,7 +64,9 @@ pub val STREAMING:  State = 5;
 pub val DONE:       State = 6;
 pub val FAILED:     State = 7;
 pub val CLOSED:     State = 8;
-pub val CLOSING:    State = 10;
+# the upstream agreed to upgrade, and the bytes belong to whoever runs the tunnel
+pub val TUNNEL:  State = 9;
+pub val CLOSING: State = 10;
 
 # how long a pooled connection is kept (#332). `idle_ns` bounds the time it
 # waits between exchanges, and past `lifetime_ns` it finishes the exchange it
@@ -97,6 +99,23 @@ pub rec Queue {
     tail:  *Link;
     count: usize;
     plane: wake.Waker;
+}
+
+# told how each operation it started on a tunnel's transport came out, with the
+# transport's side of it settled
+pub def TunnelIoFun: fun(ptr, *transport.Completion);
+
+# what an upgrade leaves, for whoever runs it
+# ---
+# transport:    the connection as a byte stream
+# scope:        what to start its operations under. closing the link cancels it
+# early:        what the upstream sent past its answer, which goes with the link
+# early_length: how much of it there is
+pub rec Tunnel {
+    transport:    *transport.Transport;
+    scope:        *cancel.Scope;
+    early:        *u8;
+    early_length: usize;
 }
 
 pub rec Link {
@@ -150,7 +169,12 @@ pub rec Link {
     ahead:  *Link;
     behind: *Link;
     # the last step stopped for want of memory
-    starving:           bool;
+    starving: bool;
+    # what the upstream sent past its answer to an upgrade, and who runs the tunnel
+    early:              *u8;
+    early_length:       usize;
+    runner:             ptr;
+    run:                TunnelIoFun;
     initialized:        bool;
     close_started:      bool;
     close_failed:       bool;
@@ -198,9 +222,18 @@ pub fun stir(link: *Link) {
 fun settle(context: ptr, token_context: usize, completion: io_runtime.Completion) {
     val link: *Link = context::*Link;
     if (link == nil || !link.initialized) { ret; }
+    var settled:    transport.Completion;
+    val translated: bool = connection.translate(?settled, completion, token_context);
+    # the tunnel's own operations are none of the engine's, nor of the plane's until
+    # the link comes down, which waits for them
+    if (translated && link.runner != nil && !connection.engine_owns(?link.engine, settled.token)) {
+        transport.complete(?link.channel, ?settled);
+        if (link.state == CLOSING) { stir(link); }
+        link.run(link.runner, ?settled);
+        ret;
+    }
     stir(link);
-    var settled: transport.Completion;
-    if (!connection.translate(?settled, completion, token_context)) { ret; }
+    if (!translated) { ret; }
     val was_closing: bool            = link.state == CLOSING;
     val event:       engine_h1.Event = engine_h1.complete_io(?link.engine, ?settled, clock.instant());
     absorb(link, event);
@@ -398,6 +431,10 @@ pub fun make(link: *Link, driver: *net_async.Driver, pool: *memory.Memory,
     link.body_length        = 0;
     link.body_final         = false;
     link.inbound_complete   = false;
+    link.early              = nil;
+    link.early_length       = 0;
+    link.runner             = nil;
+    link.run                = (0::usize)::TunnelIoFun;
     link.connect_binding    = io_route.make((link)::ptr, connect_settled, link.generation::usize);
     if (!operation_ok(cancel.make_root(?link.operation_root, opt[time.Instant].none{}))
         || !operation_ok(cancel.make_root(?link.control_scope, opt[time.Instant].none{}))
@@ -523,6 +560,15 @@ fun step_outbound(link: *Link) Step {
     ret STEP_PROGRESS;
 }
 
+# the upstream's answer upgraded the connection. what it sent past the answer is the
+# engine's to give once
+fun enter_tunnel(link: *Link) {
+    val opened: engine_h1.Event = engine_h1.process(?link.engine, clock.instant());
+    link.early        = opened.body;
+    link.early_length = opened.body_length;
+    link.state        = TUNNEL;
+}
+
 fun absorb(link: *Link, event: engine_h1.Event) {
     if (event.kind == engine_h1.EVENT_RESPONSE_HEADERS) {
         link.have_headers = true;
@@ -533,6 +579,7 @@ fun absorb(link: *Link, event: engine_h1.Event) {
     }
     if (event.kind == engine_h1.EVENT_RESPONSE_COMPLETE) {
         link.inbound_complete = true;
+        if (link.engine.state == engine_h1.TUNNEL) { enter_tunnel(link); }
         ret;
     }
     if (event.kind == engine_h1.EVENT_ERROR || event.kind == engine_h1.EVENT_TIMED_OUT
@@ -565,6 +612,25 @@ pub fun head_fault(link: *Link) call.HeadFault {
         ret call.HEAD_FAULT_BYTES;
     }
     ret call.HEAD_FAULT_NONE;
+}
+
+# whether the upstream has upgraded the connection, as its answer says
+pub fun upgraded(link: *Link) bool {
+    ret link != nil && link.state == TUNNEL;
+}
+
+# hand an upgraded connection to who runs its tunnel. the link stays theirs until they
+# close it, and is never leased again
+# ---
+# runner:  given back with every completion
+# settled: told of each operation they start, which may be after they closed the link
+pub fun run_tunnel(link: *Link, runner: ptr, settled: TunnelIoFun) Tunnel {
+    link.runner = runner;
+    link.run    = settled;
+    ret Tunnel{
+        transport: ?link.channel, scope: ?link.engine_scope,
+        early:     link.early, early_length: link.early_length,
+    };
 }
 
 pub fun response(link: *Link) *parser.Parsed {
@@ -643,7 +709,7 @@ pub fun step(link: *Link, now: time.Instant) Step {
         }
         ret STEP_PROGRESS;
     }
-    if (link.state == DONE) { ret STEP_DONE; }
+    if (link.state == DONE || link.state == TUNNEL) { ret STEP_DONE; }
     ret STEP_BLOCKED;
 }
 
@@ -702,6 +768,9 @@ pub fun close(link: *Link) bool {
                 link.close_failed = true;
             }
         }
+        # what a tunnel left in flight settles before the engine's storage goes
+        if (link.runner != nil
+            && transport.snapshot(?link.channel).lifecycle.outstanding != 0) { ret false; }
         if (!engine_h1.destroy(?link.engine)) { ret false; }
         link.initialized = false;
         if (link.engine_close_owned) { link.has_stream = false; }

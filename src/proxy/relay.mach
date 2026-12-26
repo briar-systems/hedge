@@ -1,0 +1,397 @@
+# an upgraded connection, relayed between a client and an upstream
+#
+# Once an upstream has answered a client's upgrade, the two connections carry bytes
+# hedge doesn't read. A `Relay` owns the tunnel on the client's side and the upstream's
+# connection on the other, and moves what either sends to the other.
+#
+# Each way holds one stage of bytes at most, and reads no more until those are written.
+# So a side that reads slowly slows the other, and a relay's memory is bounded whatever
+# either does. A way with nothing to move waits for its source with no stage at all,
+# since most of an upgraded connection's life is spent silent.
+#
+# The two sides end apart. A client that ends its stream may still be answered, so its
+# end is passed on and the upstream is relayed until its own. An upstream that ends has
+# said all the client will get, and that ends the relay once the client has it.
+#
+# Operations outlive the relay that hedge cuts: the client's settle with its connection
+# and the upstream's with its link, in either order. The record, and the stages they
+# read and write, stay until both have.
+
+use hedge.dispatch.call;
+use hedge.proxy.link;
+use hedge.proxy.links;
+use hedge.proxy.stage;
+use hedge.proxy.upstream;
+use hedge.storage;
+use http.core.transport;
+use std.allocator;
+use std.chrono.time;
+use io_error: std.io.error;
+use std.io.wake;
+use std.memory;
+use std.sync.cancel;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+# one side of a relay
+# ---
+# transport: its byte stream
+# reads:     what its reads run under
+# writes:    what its writes run under
+# reading:   a read, or a wait for one, is in flight
+# ready:     it has bytes, or its end, to be read
+# ended:     it sent the end of its stream
+# writing:   a write, or the end of this stream, is in flight
+# deaf:      it takes no more bytes, having been sent the end or closed its side
+rec Side {
+    transport: *transport.Transport;
+    reads:     *cancel.Scope;
+    writes:    *cancel.Scope;
+    reading:   bool;
+    ready:     bool;
+    ended:     bool;
+    writing:   bool;
+    deaf:      bool;
+}
+
+# the bytes on their way from one side to the other
+#
+# What is written always stands in a stage of the relay's, the bytes that came with the
+# handshake too: those are in the memory of the side that read them, which may be gone
+# before the other side's write has settled.
+# ---
+# stage:      the stage that holds them, NO_INDEX for none
+# offset:     how many have been written
+# length:     how many there are
+# early:      what came with the handshake and has yet to reach a stage
+# early_left: how much of it
+rec Way {
+    stage:      usize;
+    offset:     usize;
+    length:     usize;
+    early:      *u8;
+    early_left: usize;
+}
+
+# ---
+# relays:      where its record is
+# index:       its place there
+# entry:       the upstream's connection, nil once it is let go of
+# pool:        the upstreams it was chosen from
+# chosen:      the upstream's place among them
+# users:       counts the relays on its service generation
+# waker:       has the client's connection drive the tunnel
+# client_wait: what the client's reads run under, so that they can be ended alone
+# begun:       the tunnel has been handed over
+# failed:      a side failed, and nothing more can be relayed
+# released:    the client's connection has let go
+pub rec Relay {
+    relays:      *Relays;
+    index:       usize;
+    entry:       *links.Entry;
+    pool:        *upstream.Pool;
+    chosen:      usize;
+    users:       *usize;
+    client:      Side;
+    upstream:    Side;
+    to_upstream: Way;
+    to_client:   Way;
+    waker:       wake.Waker;
+    client_wait: cancel.Scope;
+    begun:       bool;
+    failed:      bool;
+    released:    bool;
+}
+
+# a worker's relays
+# ---
+# records: every relay's record
+# links:   the connections their upstreams are on
+# stages:  where the bytes they move wait
+# held:    how many a client's connection still holds
+pub rec Relays {
+    records: storage.Table[Relay];
+    links:   *links.Links;
+    stages:  *storage.Table[stage.Stage];
+    held:    usize;
+}
+
+pub fun make(relays: *Relays, a: *allocator.Allocator, connections: *links.Links,
+    stages: *storage.Table[stage.Stage]) bool {
+    relays.links  = connections;
+    relays.stages = stages;
+    relays.held   = 0;
+    ret storage.make_table[Relay](?relays.records, a);
+}
+
+pub fun destroy(relays: *Relays) bool {
+    ret count(relays) == 0 && storage.destroy_table[Relay](?relays.records);
+}
+
+# how many there are, the ones that only wait for their operations included
+pub fun count(relays: *Relays) usize {
+    ret storage.table_live[Relay](?relays.records);
+}
+
+# take over a connection whose upstream has agreed to upgrade, and count it against
+# the upstream until the relay ends
+# ---
+# entry:  the connection
+# pool:   the upstreams it was chosen from
+# chosen: its upstream's place among them
+# users:  counts the relays on the service generation, which this one joins
+# ret:    the relay, whose `owner` is to be named for the client's tunnel, or nil where
+#         there is no memory for one and the connection stays the caller's
+pub fun open(relays: *Relays, entry: *links.Entry, pool: *upstream.Pool, chosen: usize,
+    users: *usize) *Relay {
+    val index: usize = storage.table_claim[Relay](?relays.records);
+    if (index == storage.NO_INDEX) { ret nil; }
+    val relay: *Relay      = storage.table_at[Relay](?relays.records, index);
+    val far:   link.Tunnel = link.run_tunnel(?entry.link, (relay)::ptr, settle_upstream);
+    @relay = Relay{
+        relays:      relays,
+        index:       index,
+        entry:       entry,
+        pool:        pool,
+        chosen:      chosen,
+        users:       users,
+        upstream:    side(far.transport, far.scope, far.scope),
+        to_upstream: way(nil, 0),
+        to_client:   way(far.early, far.early_length),
+    };
+    entry.holder = nil;
+
+    upstream.occupy(pool, chosen);
+    @users      = @users + 1;
+    relays.held = relays.held + 1;
+    ret relay;
+}
+
+pub fun owner(relay: *Relay) call.TunnelOwner {
+    ret call.TunnelOwner{ctx: (relay)::ptr, drive: drive, abandon: abandon, release: release};
+}
+
+fun side(stream: *transport.Transport, reads: *cancel.Scope, writes: *cancel.Scope) Side {
+    ret Side{transport: stream, reads: reads, writes: writes};
+}
+
+fun way(early: *u8, early_length: usize) Way {
+    ret Way{stage: storage.NO_INDEX, early: early, early_left: early_length};
+}
+
+# whether bytes have yet to reach the side they are for
+fun holds(way: *Way) bool {
+    ret way.offset != way.length || way.early_left != 0;
+}
+
+# take the client's side as the tunnel hands it over
+fun begin(relay: *Relay, tunnel: *call.Tunnel) bool {
+    val made: cancel.Operation = cancel.make_child(?relay.client_wait, tunnel.scope,
+        opt[time.Instant].none{});
+    if (!(sel made.ok)) { ret false; }
+    relay.client      = side(tunnel.transport, ?relay.client_wait, tunnel.scope);
+    relay.to_upstream = way(tunnel.input, tunnel.input_length);
+    relay.waker       = tunnel.waker;
+    relay.begun       = true;
+    ret true;
+}
+
+# note what one operation on a side came to
+# ---
+# at:      the side it ran on
+# inbound: the way it reads into
+# outward: the way it writes from
+# ret:     false when the side can't go on
+fun settle(at: *Side, inbound: *Way, outward: *Way, settled: *transport.Completion) bool {
+    val complete: bool = settled.status == transport.IO_COMPLETE;
+    val ended:    bool = settled.status == transport.IO_END;
+    if (settled.kind == transport.READABLE) {
+        at.reading = false;
+        at.ready   = complete;
+        at.ended   = ended;
+        ret complete || ended;
+    }
+    if (settled.kind == transport.READ) {
+        at.reading     = false;
+        inbound.offset = 0;
+        inbound.length = settled.count;
+        # one that filled the stage likely left more
+        at.ready = complete && settled.count == stage.STAGE_BYTES;
+        at.ended = ended;
+        ret ended || (complete && settled.count != 0);
+    }
+
+    at.writing = false;
+    if (settled.kind == transport.SHUTDOWN_WRITE) {
+        at.deaf = true;
+        ret complete;
+    }
+    outward.offset = outward.offset + settled.count;
+    ret complete && settled.count != 0;
+}
+
+# an operation on the upstream's connection has settled. it may be the last that a
+# relay already over waited for, which then goes with it
+fun settle_upstream(context: ptr, settled: *transport.Completion) {
+    val relay: *Relay = context::*Relay;
+    val wrote: bool   = settled.kind == transport.WRITE
+        || settled.kind == transport.SHUTDOWN_WRITE;
+    if (!settle(?relay.upstream, ?relay.to_client, ?relay.to_upstream, settled)) {
+        # one that reads no more may have answered in full before it stopped
+        if (wrote) { relay.upstream.deaf = true; }
+        or         { relay.failed = true; }
+    }
+    if (relay.entry == nil) {
+        reclaim(relay);
+        ret;
+    }
+    if (wake.valid(?relay.waker)) { wake.wake(?relay.waker); }
+}
+
+# whether the way has a stage, claiming one where it has none
+fun staged(stages: *storage.Table[stage.Stage], way: *Way) bool {
+    ret way.stage != storage.NO_INDEX || stage.claim(stages, ?way.stage) != nil;
+}
+
+# move the next of what came with the handshake into the way's stage
+fun stage_early(stages: *storage.Table[stage.Stage], way: *Way) bool {
+    if (!staged(stages, way)) { ret false; }
+    var count: usize = way.early_left;
+    if (count > stage.STAGE_BYTES) { count = stage.STAGE_BYTES; }
+    memory.raw_copy(stage.at(stages, way.stage), way.early, count);
+    way.offset     = 0;
+    way.length     = count;
+    way.early      = ?way.early[count];
+    way.early_left = way.early_left - count;
+    ret true;
+}
+
+# start whatever comes next on one way: writing what it holds, or finding more
+# ---
+# passes_end: whether `to` is told when `from` ends. hedge ends the client's stream
+# ret:        false when that can't be started
+fun advance(relay: *Relay, way: *Way, from: *Side, to: *Side, passes_end: bool) bool {
+    if (from.reading || to.writing) { ret true; }
+    val stages: *storage.Table[stage.Stage] = relay.relays.stages;
+    if (to.deaf) {
+        stage.release(stages, ?way.stage);
+        way.offset     = way.length;
+        way.early_left = 0;
+        ret true;
+    }
+
+    if (holds(way)) {
+        if (way.offset == way.length && !stage_early(stages, way)) { ret false; }
+        val bytes:   *u8                                  = stage.at(stages, way.stage);
+        val written: res[transport.Token, io_error.Error] = transport.write(to.transport,
+            to.writes, ?bytes[way.offset], way.length - way.offset, 0);
+        to.writing = sel written.ok;
+        ret to.writing;
+    }
+
+    if (from.ended) {
+        stage.release(stages, ?way.stage);
+        if (!passes_end) { ret true; }
+        val shut: res[transport.Token, io_error.Error] = transport.shutdown_write(to.transport,
+            to.writes, 0);
+        to.writing = sel shut.ok;
+        ret to.writing;
+    }
+    if (from.ready) {
+        if (!staged(stages, way)) { ret false; }
+        val read: res[transport.Token, io_error.Error] = transport.read(from.transport,
+            from.reads, stage.at(stages, way.stage), stage.STAGE_BYTES, 0);
+        from.reading = sel read.ok;
+        ret from.reading;
+    }
+    stage.release(stages, ?way.stage);
+    val waited: res[transport.Token, io_error.Error] = transport.readable(from.transport,
+        from.reads, 0);
+    if (sel waited.err) {
+        # the end may have come with the bytes that ended HTTP on it
+        from.ended = waited.err.kind == io_error.CLOSED;
+        ret from.ended && advance(relay, way, from, to, passes_end);
+    }
+    from.reading = true;
+    ret true;
+}
+
+# whether the upstream has ended and the client has all it sent
+fun delivered(relay: *Relay) bool {
+    ret relay.upstream.ended && !holds(?relay.to_client) && !relay.client.writing;
+}
+
+# the tunnel's turn on the client's connection
+fun drive(context: ptr, tunnel: *call.Tunnel,
+    completion: *transport.Completion) call.TunnelStatus {
+    val relay: *Relay = context::*Relay;
+    if (!relay.begun && !begin(relay, tunnel)) { ret fail(relay); }
+    if (completion != nil) {
+        val over:    bool = delivered(relay);
+        val taken:   bool = transport.complete(tunnel.transport, completion);
+        val carried: bool = settle(?relay.client, ?relay.to_upstream, ?relay.to_client,
+            completion);
+        # a wait this relay ended itself says nothing about the client
+        if (!taken || (!carried && !over)) { relay.failed = true; }
+    }
+    if (relay.failed) { ret fail(relay); }
+
+    if (!advance(relay, ?relay.to_client, ?relay.upstream, ?relay.client, false)) {
+        ret fail(relay);
+    }
+    if (delivered(relay)) {
+        # the stream goes back to hedge with nothing in flight
+        if (relay.client.reading) {
+            cancel.cancel(?relay.client_wait);
+            ret call.TUNNEL_PENDING;
+        }
+        finish(relay);
+        ret call.TUNNEL_DONE;
+    }
+    if (!advance(relay, ?relay.to_upstream, ?relay.client, ?relay.upstream, true)) {
+        ret fail(relay);
+    }
+    ret call.TUNNEL_PENDING;
+}
+
+fun fail(relay: *Relay) call.TunnelStatus {
+    finish(relay);
+    ret call.TUNNEL_FAILED;
+}
+
+fun abandon(context: ptr, tunnel: *call.Tunnel) {
+    finish(context::*Relay);
+}
+
+# the client's connection is done with the relay, however far it got
+fun release(context: ptr) {
+    val relay: *Relay = context::*Relay;
+    finish(relay);
+    if (relay.begun) { cancel.dnit(?relay.client_wait); }
+    relay.released    = true;
+    relay.relays.held = relay.relays.held - 1;
+    reclaim(relay);
+}
+
+# let go of the upstream, whose connection closes
+fun finish(relay: *Relay) {
+    if (relay.entry == nil) { ret; }
+    val entry: *links.Entry = relay.entry;
+    relay.entry = nil;
+    links.close(relay.relays.links, entry);
+    upstream.vacate(relay.pool, relay.chosen);
+}
+
+# forget a relay that both sides have let go of
+fun reclaim(relay: *Relay) {
+    if (!relay.released || relay.upstream.reading || relay.upstream.writing) { ret; }
+    val relays: *Relays = relay.relays;
+    stage.release(relays.stages, ?relay.to_upstream.stage);
+    stage.release(relays.stages, ?relay.to_client.stage);
+    @relay.users = @relay.users - 1;
+    storage.table_release[Relay](?relays.records, relay.index);
+}

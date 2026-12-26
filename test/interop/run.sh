@@ -130,6 +130,7 @@ echo
 
 # --- the main configuration --------------------------------------------------
 
+export PYTHONDONTWRITEBYTECODE=1
 python3 test/interop/origin.py 9090 test/interop \
     > "$work/origin.log" 2>&1 &
 origin_pid=$!
@@ -186,6 +187,15 @@ check "TLS http/1.1 request body" 200 \
     "$(curl_code --http1.1 --cacert $fixtures/root.pem \
         --resolve api.example.com:9443:127.0.0.1 --data-binary @"$work/upload.bin" \
         https://api.example.com:9443/echo)"
+
+check "cleartext WebSocket to an upstream" ok \
+    "$(timeout 30 python3 test/interop/websocket.py 9080 localhost /public/socket 2>&1 | tail -1)"
+check "TLS WebSocket to an upstream" ok \
+    "$(timeout 30 python3 test/interop/websocket.py 9443 api.example.com /public/socket \
+        $fixtures/root.pem 2>&1 | tail -1)"
+check "a WebSocket its upstream is asked for over HTTP/2 is an ordinary request" 426 \
+    "$(curl_code --http2 --cacert $fixtures/root.pem \
+        --resolve api.example.com:9443:127.0.0.1 https://api.example.com:9443/public/socket)"
 
 check "QUIC TLS ALPN selects h3" 200 \
     "$(curl_code --http3-only --cacert $fixtures/root.pem \
