@@ -28,6 +28,9 @@
 
 ### Fixed
 
+- **HTTP/3 works with a certificate chain of about 4 KB or more (briar-systems/mach-quic#365).** The handshake of such a listener never completed and nothing was logged, so clients fell back to HTTP/2. A handshake also gets through the loss of any one of its packets, and one that fails is closed with its reason instead of timing out.
+- **A certificate that lives for less than `renew_before` is no longer renewed without end (briar-systems/mach-acme#159).** Each new one was due the moment it was issued, until the authority's rate limit stopped it. With the default of 30 days that was every certificate for less than that.
+- A client that has shown nothing yet can no longer have a TLS handshake keep a message that is not due (briar-systems/mach-tls#212).
 - **An HTTP/2 connection no longer fails with `COMPRESSION_ERROR` once its client has sent more than 64 different short fields (#656).** hedge kept 64 entries of the client's field table where HTTP/2 allows up to 128 in the size hedge states. gRPC clients that set deadlines ran into it.
 - HTTP/3 connections that a reload superseded are closed at the end of its drain, as connections over TCP are. They stayed for as long as their clients kept them (#660).
 - An idle upstream connection is closed once `upstream_idle_ms` has passed. With a value below `request_ms` it could stay open longer when the worker had nothing else to do (#657).
