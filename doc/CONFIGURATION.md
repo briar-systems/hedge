@@ -388,9 +388,25 @@ engine reports saturation and leaves later bytes in its bounded read buffer
 until a slot is released.
 
 `server.limits.max_body_bytes` is the longest request body a service may read, 16 MiB
-by default. A request that declares more is answered with 413 before any service sees
-it, and one that grows past it while the proxy forwards it gets 413 as well. Responses
-have no such limit.
+by default. A service may have its own, higher or lower, and 0 is none:
+
+```toml
+[service.uploads]
+kind = "proxy"
+upstream = "127.0.0.1:9000"
+max_body_bytes = 5368709120
+
+[service.calls]
+kind = "proxy"
+upstream = "127.0.0.1:9001"
+upstream_protocol = "h2"
+max_body_bytes = 0
+```
+
+A request that declares more is answered with 413 before its service sees it, and one
+that grows past it while the proxy forwards it gets 413 as well, over HTTP/1.1, HTTP/2
+and HTTP/3. A request with no route is answered 404 whatever it declares. Responses have
+no such limit.
 
 `server.limits.max_header_bytes` is how long the names and values of a request's
 fields may be together, 32768 by default, and `server.limits.max_header_count` how
@@ -742,8 +758,8 @@ did not. A request with a transfer coding other than `chunked` is answered 501.
   sent. An HTTP/1.1 connection is then not used again, and an HTTP/2 upstream is
   told that the stream is over. An HTTP/1.1 upstream that answers with an error
   and `Connection: close` gets no more of the body either.
-- When a client breaks its body off, or sends more than
-  `server.limits.max_body_bytes`, after the answer began, the answer breaks off too.
+- When a client breaks its body off, or sends more than `max_body_bytes`, after the
+  answer began, the answer breaks off too.
 - A client that stops sending is answered 408 once `request_ms` has passed with no
   more of the body (see [Request timeouts](#request-timeouts)). That does not count
   against the upstream.
