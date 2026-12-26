@@ -11,6 +11,10 @@
 # never reaches the session: the protocol lends the request the oldest bytes it holds
 # when a turn begins, a read copies out of the loan, and what was read is credited
 # when the turn ends. a loan never outlives its turn.
+#
+# a request can leave its stream to a tunnel. its exchange ends with the head that says
+# so, and the request then stands for the stream: its turns move bytes between the
+# stream and what the tunnel's owner submitted, and enter the owner.
 
 use hedge.budget;
 use hedge.clock;
@@ -18,9 +22,11 @@ use hedge.dispatch;
 use hedge.dispatch.call;
 use hedge.dispatch.plan;
 use hedge.memory;
+use hedge.protocol.channel;
 use hedge.protocol.declared;
 use hedge.protocol.expect;
 use table: hedge.protocol.requests;
+use hedge.protocol.tunnel;
 use hedge.service;
 use hedge.storage;
 use telemetry_trace: hedge.telemetry.trace;
@@ -31,6 +37,7 @@ use http.core.message;
 use http.core.method;
 use http.core.status;
 use http.core.target;
+use http.core.transport;
 use http.router.router;
 use std.chrono.time;
 use io_wake:    std.io.wake;
@@ -117,6 +124,8 @@ pub rec Loan {
 # closed:      whether both sides of the stream have ended
 # tunnel:      hands the connection to the owner of a finished upgrade. false when
 #              nothing was upgraded, nil when nothing can be
+# carry:       leaves the stream to the tunnel its request opened, whose exchange is
+#              over. false when the stream has gone, nil when a stream carries none
 # release:     gives the stream back. false to be asked again
 pub rec Wire[S] {
     stage_bytes: usize;
@@ -139,15 +148,19 @@ pub rec Wire[S] {
     reset:       fun(*S, *Request, Reset) bool;
     closed:      fun(*S, *Request) bool;
     tunnel:      fun(*S, *Request, call.TunnelOwner) bool;
+    carry:       fun(*S, *Request) bool;
     release:     fun(*S, *Request) bool;
 }
 
 # what every request of a connection is served with
 # ---
-# scope:          the connection's, which outlives its requests
-# source:         where records and stages are borrowed from
-# account:        what they are charged to
-# release_failed: a request's finalizer or charge failed on its way out
+# scope:             the connection's, which outlives its requests
+# source:            where records and stages are borrowed from
+# account:           what they are charged to
+# release_failed:    a request's finalizer or charge failed on its way out
+# tunnel_timeout_ns: how long a tunnel's bytes may stop moving, zero for never
+# tunnels:           where its tunnels are counted
+# drain_at_ns:       when a drain that has begun cuts what is left, zero for none
 pub rec Host {
     plan:               *plan.Plan;
     budgets:            *budget.Set;
@@ -165,6 +178,9 @@ pub rec Host {
     source:             buffers.Source;
     account:            *buffers.Account;
     release_failed:     bool;
+    tunnel_timeout_ns:  u64;
+    tunnels:            *tunnel.Counters;
+    drain_at_ns:        u64;
 }
 
 # a request's head as its protocol read it
@@ -203,12 +219,16 @@ val PHASE_RESPONDING: Phase = 2;
 val PHASE_SETTLING: Phase = 3;
 # the exchange has ended. the stream closes and everything held goes back
 val PHASE_LEAVING: Phase = 4;
+# the exchange has ended, and the stream is a tunnel's
+val PHASE_TUNNEL: Phase = 5;
 
 # the request's body as its reader sees it
 # ---
 # loan:           what this turn has of it
 # taken:          how much of that was read, and is not credited yet
-# ended:          nothing more will come
+# ended:          nothing more will come of it
+# far_ended:      the client has ended its side of the stream, which is the same but for
+#                 a request that may open a tunnel
 # discard:        nobody will read the rest
 # mode:           why
 # told:           the wire knows
@@ -218,6 +238,7 @@ rec Inbound {
     loan:             Loan;
     taken:            usize;
     ended:            bool;
+    far_ended:        bool;
     discard:          bool;
     mode:             body.Mode;
     told:             bool;
@@ -229,6 +250,13 @@ rec Inbound {
     next_token:       u64;
 }
 
+# the tunnel a request leaves its stream to
+rec Carried {
+    chunk:   buffers.Chunk;
+    run:     tunnel.Run;
+    channel: channel.Channel;
+}
+
 # one request being served. it never moves while it lives
 # ---
 # entry, chunk: its place and its memory when it was borrowed for a table
@@ -236,7 +264,10 @@ rec Inbound {
 # lost:     the stream ended under it
 # parked:   its service waits
 # live:     its exchange has begun and not been given back
-# replaced: a 502 stands in for a head that could not be sent
+# replaced: another answer stands in for a head that could not be sent
+# carries:  what comes on the stream is a tunnel's: of one this request may yet open, or
+#           of the one it has
+# carried:  that tunnel, from just before the head that opens it is sent. nil for none
 pub rec Request {
     entry:             table.Entry[Request];
     chunk:             buffers.Chunk;
@@ -249,6 +280,8 @@ pub rec Request {
     parked:            bool;
     live:              bool;
     replaced:          bool;
+    carries:           bool;
+    carried:           *Carried;
     call_released:     bool;
     stream_released:   bool;
     scope:             cancel.Scope;
@@ -462,8 +495,9 @@ fun body_release(context: ptr) {
 
 # whether anyone will read what still comes of the request's body
 pub fun wants(request: *Request) bool {
-    ret request.live && !request.inbound.discard && !request.lost
-        && !body.reader_terminal_state(request.request.body);
+    if (!request.live || request.lost) { ret false; }
+    ret request.carries || (!request.inbound.discard
+        && !body.reader_terminal_state(request.request.body));
 }
 
 # some of the request's body came, so its client waits for nothing
@@ -475,6 +509,7 @@ pub fun arrived(request: *Request) {
 pub fun ended(request: *Request) {
     request.inbound.expectation = expect.NONE;
     request.inbound.ended       = true;
+    request.inbound.far_ended   = true;
 }
 
 # takes the request's trailers from the fields they arrived in, which have to stay
@@ -498,12 +533,19 @@ pub fun lose(request: *Request) {
     request.lost = true;
 }
 
+# the connection ended under the request, and its stream with it. a tunnel's owner has
+# nothing left to hear of
+pub fun sever(request: *Request) {
+    if (request.phase == PHASE_TUNNEL) { tunnel.abandon(?request.carried.run); }
+    lose(request);
+}
+
 # puts the bytes the protocol holds where a reader finds them, and moves a read that
 # waited for them
 fun begin_loan[S](wire: *Wire[S], session: *S, request: *Request) {
     val inbound: *Inbound = ?request.inbound;
     if (!request.live)                                                                 { ret; }
-    if (wants(request))                                                                { inbound.loan = wire.lend(session, request); }
+    if (wants(request) && !request.carries)                                            { inbound.loan = wire.lend(session, request); }
     if (inbound.pending_token == 0 || (inbound.loan.bytes.len == 0 && !inbound.ended)) { ret; }
 
     # a parked service completes its own read when it is entered again
@@ -525,7 +567,7 @@ fun end_loan[S](wire: *Wire[S], session: *S, request: *Request) Turn {
         inbound.taken = 0;
         if (!wire.credit(session, request, taken)) { ret TURN_FAILED; }
     }
-    if (inbound.discard && !inbound.told) {
+    if (inbound.discard && !inbound.told && !request.carries) {
         inbound.told = true;
         if (!wire.unread(session, request, inbound.mode)) { ret TURN_FAILED; }
     }
@@ -557,11 +599,14 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
 
     val taken: declared.Declared = declared.of_request(head.method.kind, head.framing,
         limits.request_body);
+    # what follows the head of a request that may open a tunnel is none of its body
+    request.carries = wire.carry != nil && head.method.kind == method.EXTENDED_CONNECT;
     val inbound: *Inbound = ?request.inbound;
-    var bodied:  bool     = !head.ended;
+    var bodied:  bool     = !head.ended && !request.carries;
     if (sel head.framing.bytes) { bodied = head.framing.bytes != 0; }
-    inbound.ended = head.ended;
-    inbound.reuse = wire.reuse;
+    inbound.ended     = head.ended || request.carries;
+    inbound.far_ended = head.ended;
+    inbound.reuse     = wire.reuse;
     if (!head.begun) {
         inbound.expectation = expect.of_request(head.version, ?head.fields, bodied);
     }
@@ -599,9 +644,9 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
         || !call.bind(?request.active_call, ?request.exchange, ?request.memory, ?request.trace,
         host.plan.generation, host.listener_name, host.vouched,
         io_wake.for_call(host.waker, head.number))) { ret false; }
-    if (head.tunnels)      { call.allow_tunnel(?request.active_call); }
-    if (head.refusal != 0) { call.refuse(?request.active_call, head.refusal); }
-    or                     { call.refuse(?request.active_call, taken.refusal); }
+    if (head.tunnels || request.carries) { call.allow_tunnel(?request.active_call); }
+    if (head.refusal != 0)               { call.refuse(?request.active_call, head.refusal); }
+    or                                   { call.refuse(?request.active_call, taken.refusal); }
     ret true;
 }
 
@@ -664,6 +709,47 @@ fun settle_unwanted[S](wire: *Wire[S], session: *S, request: *Request) bool {
     ret end_loan[S](wire, session, request) != TURN_FAILED;
 }
 
+# puts `code` in the place of a response whose head never left. that is tried once
+# ---
+# fault: what was wrong with that head
+fun replace(request: *Request, code: status.Status, fault: call.HeadFault) bool {
+    if (request.replaced || !service.replace_committed(?request.active_call, code, fault)) {
+        ret false;
+    }
+    request.replaced    = true;
+    request.sent_fields = request.response.fields;
+    ret true;
+}
+
+# whether the response leaves the stream to an owner its service named
+fun opens_tunnel(request: *Request) bool {
+    val owner: call.TunnelOwner = call.tunnel_owner(?request.active_call);
+    ret request.carries && owner.drive::usize != 0 && request.response.status / 100 == 2;
+}
+
+# borrows what a tunnel is run with. a stage is for a response's body, which a tunnel has
+# none of, so its memory goes back first
+# ---
+# ret: false when the account cannot fund it
+fun fund_tunnel(request: *Request) bool {
+    val host: *Host = request.host;
+    release_stage(request);
+    val got: buffers.Acquired = buffers.source_acquire(?host.source, host.account,
+        buffers.Request{bytes: $size_of(Carried), align: $align_of(Carried),
+        lane: memory.LANE_REQUEST, secret: false}, false);
+    if (!(sel got.status.ok)) { ret false; }
+    val carried: *Carried = got.chunk.data::*Carried;
+    std_memory.raw_zero((carried)::ptr, $size_of(Carried));
+    if (!channel.init(?carried.channel, call.waker(?request.active_call))) {
+        buffers.source_release(?host.source, host.account, got.chunk);
+        ret false;
+    }
+    carried.chunk = got.chunk;
+    tunnel.reset(?carried.run, host.tunnels, host.tunnel_timeout_ns);
+    request.carried = carried;
+    ret true;
+}
+
 fun begin_response[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     val response: *message.Response = ?request.response;
     if (!response.committed || response.body_kind == message.BODY_WRITER) {
@@ -674,25 +760,37 @@ fun begin_response[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     var told: Turn = TURN_WAITS;
     if (go_ahead[S](wire, session, request, ?told)) { ret told; }
 
-    val ends: bool = response.body_kind != message.BODY_READER && response.trailers.len == 0;
+    # a tunnel has all it needs before the client is told that there is one, and a client
+    # that would read one into the status of a service that opens none is told so
+    if (request.carries && request.carried == nil) {
+        var instead: status.Status = 0;
+        if (opens_tunnel(request)) {
+            if (!fund_tunnel(request)) { instead = status.SERVICE_UNAVAILABLE; }
+        }
+        or (response.status / 100 == 2) { instead = status.NOT_IMPLEMENTED; }
+        request.carries = request.carried != nil;
+        if (instead != 0 && !replace(request, instead, call.HEAD_FAULT_NONE)) {
+            ret reset_response[S](wire, session, request);
+        }
+    }
+
+    val ends: bool = !request.carries && response.body_kind != message.BODY_READER
+        && response.trailers.len == 0;
     val sent: Sent = wire.head(session, request, ends);
     if (sent == SENT_FAILED) {
         # none of it has reached the client, which is owed a status for its request, so
         # it is answered 502, as by a gateway that could not relay what it received
-        # (rfc 9110 section 15.6.3). that is tried once
-        if (request.replaced
-            || !service.replace_committed(?request.active_call, status.BAD_GATEWAY)) {
+        # (rfc 9110 section 15.6.3)
+        if (!replace(request, status.BAD_GATEWAY, call.HEAD_FAULT_REFUSED)) {
             ret reset_response[S](wire, session, request);
         }
-        request.replaced    = true;
-        request.sent_fields = response.fields;
         ret begin_response[S](wire, session, request);
     }
     if (sent != SENT_TAKEN) { ret of_sent(sent); }
 
     request.phase = PHASE_RESPONDING;
-    if (ends)                 { request.phase = PHASE_SETTLING; }
-    or (wire.schedule != nil) { wire.schedule(session, request, true); }
+    if (ends || request.carries) { request.phase = PHASE_SETTLING; }
+    or (wire.schedule != nil)    { wire.schedule(session, request, true); }
     ret TURN_MOVED;
 }
 
@@ -832,7 +930,7 @@ fun wait_on_service[S](wire: *Wire[S], session: *S, request: *Request, now: time
 
 # the client is told to stop when it still sends a body nobody reads
 fun stop_unread[S](wire: *Wire[S], session: *S, request: *Request) Turn {
-    if (wire.stop == nil || request.inbound.ended || !request.inbound.discard) {
+    if (wire.stop == nil || request.inbound.far_ended || !request.inbound.discard) {
         ret TURN_WAITS;
     }
     if (!wire.stop(session, request)) { ret TURN_WAITS; }
@@ -841,7 +939,7 @@ fun stop_unread[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 }
 
 # ends the exchange once the response has left and the request's body has ended
-fun settle[S](wire: *Wire[S], session: *S, request: *Request) Turn {
+fun settle[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
     val reader: *body.Reader = request.request.body;
     if (!body.reader_terminal_state(reader)) {
         # nobody is left to read it, whatever its service said
@@ -856,8 +954,171 @@ fun settle[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     if (finished != exchange.FINISH_OK && finished != exchange.FINISH_ALREADY_COMPLETE) {
         ret TURN_FAILED;
     }
+    if (request.carries) { ret begin_tunnel[S](wire, session, request, now); }
     request.phase = PHASE_LEAVING;
     ret leave[S](wire, session, request);
+}
+
+# hands the stream to the owner of the tunnel that the response opened. the request's
+# call is over, and so is its share of its route's budgets, however long the tunnel lasts
+fun begin_tunnel[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
+    val host:    *Host    = request.host;
+    val carried: *Carried = request.carried;
+    if (request.exchange.state != exchange.COMPLETE_STATE || !wire.carry(session, request)) {
+        ret cut_tunnel[S](wire, session, request);
+    }
+
+    tunnel.name(?carried.run, call.tunnel_owner(?request.active_call));
+    val waker: io_wake.Waker = call.waker(?request.active_call);
+    request.call_released = true;
+    if (!call.release_to_tunnel(?request.active_call) || !release_charge(request)) {
+        host.release_failed = true;
+        ret TURN_FAILED;
+    }
+    # a tunnel ends as a stream does, with nothing after its bytes
+    request.response.trailers.len = 0;
+    request.phase                 = PHASE_TUNNEL;
+    request.deadline_ns           = 0;
+    if (!tunnel.begin(?carried.run, tunnel.Opening{
+        transport:   ?carried.channel.transport,
+        root:        ?carried.channel.root,
+        allocator:   ?request.memory.allocator,
+        waker:       waker,
+        drain_at_ns: host.drain_at_ns,
+    }, now)) { ret cut_tunnel[S](wire, session, request); }
+    ret TURN_MOVED;
+}
+
+# what comes on the stream is nobody's any more
+fun leave_tunnel(request: *Request) {
+    request.carries         = false;
+    request.inbound.discard = true;
+}
+
+# ends a tunnel short, and its stream with it
+fun cut_tunnel[S](wire: *Wire[S], session: *S, request: *Request) Turn {
+    tunnel.abandon(?request.carried.run);
+    leave_tunnel(request);
+    if (!wire.reset(session, request, RESET_CANCELLED)) { ret TURN_FAILED; }
+    lose(request);
+    ret cancelled[S](wire, session, request);
+}
+
+# ends the stream of a tunnel whose owner is done with it, as the end of a response that
+# has the time of one to leave
+fun end_tunnel[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
+    leave_tunnel(request);
+    if (request.host.request_timeout_ns != 0) {
+        request.deadline_ns = clock.after_ns(time.instant_to_nsec(now),
+            request.host.request_timeout_ns);
+    }
+    request.phase = PHASE_SETTLING;
+    if (request.carried.channel.shut) { ret TURN_MOVED; }
+    request.phase = PHASE_RESPONDING;
+    schedule[S](wire, session, request, true);
+    ret TURN_MOVED;
+}
+
+# answers what a tunnel's owner reads with what the client has sent
+# ---
+# ret: false when the connection cannot go on
+fun receive[S](wire: *Wire[S], session: *S, request: *Request) bool {
+    val stream: *channel.Channel = ?request.carried.channel;
+    if (!channel.reads(stream)) { ret true; }
+    val loan:  Loan  = wire.lend(session, request);
+    val count: usize = channel.feed(stream, loan.bytes, request.inbound.far_ended && !loan.more);
+    ret count == 0 || wire.credit(session, request, count);
+}
+
+# sends what a tunnel's owner writes, as much of it as the client has room for
+# ---
+# ret: false when the stream cannot take it, and never will
+fun transmit[S](wire: *Wire[S], session: *S, request: *Request) bool {
+    val stream: *channel.Channel = ?request.carried.channel;
+    val bytes:  view.View        = channel.unsent(stream);
+    if (bytes.len != 0) {
+        val offered: Offer = wire.body(session, request, bytes.data, bytes.len);
+        if (offered.count != 0) { channel.sent(stream, offered.count); }
+        ret offered.sent != SENT_FAILED;
+    }
+    if (!channel.ends(stream)) { ret true; }
+    val sent: Sent = wire.end(session, request);
+    if (sent == SENT_TAKEN) { channel.ended(stream); }
+    ret sent != SENT_FAILED;
+}
+
+# a turn of a tunnel: what its stream can do for its owner by now, and then the owner,
+# with one operation that settled or because something woke it
+# ---
+# sends: whether the stream may send in this turn
+# ret:   MOVED when the owner was entered
+fun turn_tunnel[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant,
+    sends: bool) Turn {
+    val run:    *tunnel.Run      = ?request.carried.run;
+    val stream: *channel.Channel = ?request.carried.channel;
+    channel.expire(stream, now);
+    if (!run.live || tunnel.expire(run, time.instant_to_nsec(now))) {
+        ret cut_tunnel[S](wire, session, request);
+    }
+
+    if (!request.lost) {
+        if (!receive[S](wire, session, request)) { ret TURN_FAILED; }
+        if (sends && !transmit[S](wire, session, request)) {
+            if (!wire.reset(session, request, RESET_INTERNAL)) { ret TURN_FAILED; }
+            lose(request);
+        }
+    }
+    if (request.lost) { channel.break_off(stream); }
+
+    var settled: transport.Completion;
+    var heard:   *transport.Completion = nil;
+    if (channel.take(stream, ?settled)) { heard = ?settled; }
+    or (!run.stirred) {
+        # an owner that waits for nothing of its stream's would never hear that it has gone
+        if (request.lost) { ret cut_tunnel[S](wire, session, request); }
+        schedule[S](wire, session, request, channel.sends(stream));
+        ret TURN_WAITS;
+    }
+
+    val driven: call.TunnelStatus = tunnel.drive(run, heard, now);
+    if (driven == call.TUNNEL_PENDING) {
+        schedule[S](wire, session, request, channel.sends(stream));
+        ret TURN_MOVED;
+    }
+    if (driven == call.TUNNEL_DONE && !request.lost) {
+        ret end_tunnel[S](wire, session, request, now);
+    }
+    ret cut_tunnel[S](wire, session, request);
+}
+
+# lets a tunnel go with everything it holds, once. what its owner left in flight is
+# settled without it
+# ---
+# ret: false when its owner still held a part of it
+fun release_tunnel(request: *Request) bool {
+    val carried: *Carried = request.carried;
+    if (carried == nil) { ret true; }
+    request.carried = nil;
+    tunnel.abandon(?carried.run);
+
+    val stream: *channel.Channel = ?carried.channel;
+    channel.break_off(stream);
+    var settled: transport.Completion;
+    for (channel.take(stream, ?settled)) { transport.complete(?stream.transport, ?settled); }
+
+    val released: bool          = tunnel.release(?carried.run, ?request.memory);
+    val closed:   bool          = channel.destroy(stream);
+    val chunk:    buffers.Chunk = carried.chunk;
+    buffers.source_release(?request.host.source, request.host.account, chunk);
+    ret released && closed;
+}
+
+# gives the request's share of its route's budgets back, once
+fun release_charge(request: *Request) bool {
+    val live: bool = request.charge.live;
+    val done: bool = !live || budget.release(request.host.budgets, ?request.charge);
+    request.charge.live = false;
+    ret done;
 }
 
 # cancels the exchange, or goes on cancelling it
@@ -908,15 +1169,13 @@ pub fun finalize[S](wire: *Wire[S], session: *S, request: *Request) bool {
 # ret: GONE, or RETRIES while something still holds a part of it
 pub fun release[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     val finalized: bool = finalize[S](wire, session, request);
+    if (!release_tunnel(request)) { request.host.release_failed = true; }
     release_stage(request);
     if (!request.stream_released) {
         if (!wire.release(session, request)) { ret TURN_RETRIES; }
         request.stream_released = true;
     }
-    if (request.charge.live && !budget.release(request.host.budgets, ?request.charge)) {
-        request.host.release_failed = true;
-    }
-    request.charge.live = false;
+    if (!release_charge(request)) { request.host.release_failed = true; }
     if (request.scope_live) {
         if (!operation_ok(cancel.dnit(?request.scope))) { ret TURN_RETRIES; }
         request.scope_live = false;
@@ -935,6 +1194,9 @@ fun leave[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 }
 
 fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
+    if (request.phase == PHASE_TUNNEL) {
+        ret turn_tunnel[S](wire, session, request, now, wire.schedule == nil);
+    }
     if (request.phase == PHASE_LEAVING) { ret leave[S](wire, session, request); }
     if (request.lost || request.cancelling || !request.live) {
         ret cancelled[S](wire, session, request);
@@ -958,7 +1220,7 @@ fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Insta
         wire.schedule(session, request, true);
         ret TURN_WAITS;
     }
-    ret settle[S](wire, session, request);
+    ret settle[S](wire, session, request, now);
 }
 
 # gives the request a turn: as far as it goes in one step, with the bytes of its body
@@ -975,10 +1237,13 @@ pub fun turn[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instan
     ret stepped;
 }
 
-# sends the next piece of the response a scheduling protocol chose
+# sends the next piece of the response a scheduling protocol chose, or of the tunnel
 # ---
 # ret: as `turn`. WAITS when it has nothing to send yet, and is out of the schedule
-pub fun send[S](wire: *Wire[S], session: *S, request: *Request) Turn {
+pub fun send[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
+    if (request.phase == PHASE_TUNNEL) {
+        ret turn_tunnel[S](wire, session, request, now, true);
+    }
     if (request.phase != PHASE_RESPONDING || request.lost || request.cancelling) {
         wire.schedule(session, request, false);
         ret TURN_WAITS;
@@ -996,6 +1261,10 @@ pub fun send[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 # something woke the request's call
 pub fun stir(request: *Request) {
     if (!request.live) { ret; }
+    if (request.phase == PHASE_TUNNEL) {
+        tunnel.stir(?request.carried.run);
+        ret;
+    }
     call.note_wake(?request.active_call);
     if (request.parked) { call.stir(?request.active_call, call.WAIT_WAKE); }
 }
@@ -1015,9 +1284,37 @@ pub fun answered(request: *Request) bool {
     ret request.phase == PHASE_SETTLING || request.phase == PHASE_LEAVING;
 }
 
-# when the request must have a turn for a deadline alone, zero for never: its own, or
-# a parked service's
+# whether a tunnel has the request's stream
+pub fun tunnels(request: *Request) bool {
+    ret request.phase == PHASE_TUNNEL;
+}
+
+# tells the tunnels among a connection's requests, and the ones they have yet to open,
+# that hedge drains. of several drains the one that ends first counts
+# ---
+# drain_at_ns: when what is left of them is cut
+pub fun drain(host: *Host, live: *table.Table[Request], drain_at_ns: u64) {
+    if (host.drain_at_ns != 0 && host.drain_at_ns <= drain_at_ns) { ret; }
+    host.drain_at_ns = drain_at_ns;
+    var entry: *table.Entry[Request] = table.first[Request](live);
+    for (entry != nil) {
+        if (tunnels(entry.record)) {
+            tunnel.drain(?entry.record.carried.run, drain_at_ns);
+            table.ready[Request](live, entry);
+        }
+        entry = table.next[Request](entry);
+    }
+}
+
+# when the request must have a turn for a deadline alone, zero for never: its own, a
+# parked service's, or its tunnel's
 pub fun due_of(request: *Request) u64 {
+    if (request.phase == PHASE_TUNNEL) {
+        val run_due:    u64 = tunnel.due_of(?request.carried.run);
+        val stream_due: u64 = channel.due_of(?request.carried.channel);
+        if (run_due == 0 || (stream_due != 0 && stream_due < run_due)) { ret stream_due; }
+        ret run_due;
+    }
     if (!request.live || request.lost || request.cancelling || request.phase == PHASE_LEAVING) {
         ret 0;
     }

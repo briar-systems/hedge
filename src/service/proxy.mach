@@ -16,6 +16,7 @@ use hedge.proxy.links;
 use hedge.proxy.relay;
 use hedge.proxy.stage;
 use hedge.proxy.upstream;
+use hedge.proxy.websocket;
 use hedge.service;
 use hedge.storage;
 use hedge.telemetry.trace;
@@ -53,7 +54,8 @@ val LINK_SETTLE_STEPS: usize = 4;
 # steps one link takes in a turn before the others have theirs
 val LINK_TURN_STEPS: usize = 16;
 # the fields hedge writes itself into a request it passes on: host, traceparent,
-# tracestate, forwarded, via, the one that frames the body, and the two that upgrade
+# tracestate, forwarded, via, and the one that frames the body or the three that open a
+# WebSocket
 val ADDED_FIELDS: usize = 8;
 
 # an attempt never receives the whole request deadline: the remainder has to
@@ -61,18 +63,6 @@ val ADDED_FIELDS: usize = 8;
 pub val ATTEMPT_NUMERATOR:   u64 = 1;
 pub val ATTEMPT_DENOMINATOR: u64 = 2;
 pub val MIN_ATTEMPT_NS:      u64 = 100000000;
-
-# the fields that upgrade a connection, which are each hop's own to state
-val UPGRADE: field.Field = field.Field{
-    name:      view.View{data: "upgrade", len: 7},
-    value:     view.View{data: "websocket", len: 9},
-    sensitive: false,
-};
-val CONNECTION_UPGRADE: field.Field = field.Field{
-    name:      view.View{data: "connection", len: 10},
-    value:     view.View{data: "Upgrade", len: 7},
-    sensitive: false,
-};
 
 pub def QuiesceStatus: u8;
 pub val QUIESCED:        QuiesceStatus = 1;
@@ -97,12 +87,11 @@ pub rec Attempt {
     selection: upstream.Selection;
     held:      *links.Entry;
     # `held` was opened for an earlier request
-    reused:   bool;
-    attempts: usize;
-    replay:   forward.Replay;
-    framing:  forward.Framing;
-    # the request opens a WebSocket, which its upstream may agree to
-    websocket:        bool;
+    reused:           bool;
+    attempts:         usize;
+    replay:           forward.Replay;
+    framing:          forward.Framing;
+    websocket:        websocket.Opening;
     has_deadline:     bool;
     attempt_deadline: time.Instant;
     attempt_scope:    cancel.Scope;
@@ -630,10 +619,7 @@ fun build_outbound(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
             sensitive: false,
         }) != field.ADD_OK) { ret false; }
     }
-    if (attempt.websocket) {
-        ret field.append(?attempt.outbound, UPGRADE) == field.ADD_OK
-            && field.append(?attempt.outbound, CONNECTION_UPGRADE) == field.ADD_OK;
-    }
+    if (attempt.websocket.asked) { ret websocket.ask(?attempt.websocket, ?attempt.outbound); }
     if (attempt.framing == forward.FRAMING_CHUNKED) {
         ret field.append(?attempt.outbound, field.Field{
             name:      view.view("transfer-encoding", 17),
@@ -781,22 +767,30 @@ fun commit_response(attempt: *Attempt, active: *call.Call,
     val response:   *message.Response = call.response(active);
     val configured: message.Limits    = call.limits(active);
     if (parsed == nil || response == nil) { ret exchange.SERVICE_FAILED; }
-    if (message.set_status(response, parsed.status) != message.RESPONSE_OK) {
-        ret exchange.SERVICE_FAILED;
-    }
+    if (message.set_status(response, websocket.status_of(?attempt.websocket, parsed.status))
+        != message.RESPONSE_OK) { ret exchange.SERVICE_FAILED; }
     if (!call.reserve_fields(active, parsed.fields.len + call.OWN_FIELDS)) {
         ret exchange.SERVICE_FAILED;
     }
     var i: usize = 0;
     for (i < parsed.fields.len) {
         val item: *field.Field = ?parsed.fields.items[i];
-        if (forward.forwardable(?parsed.fields, item.name) && !call.add_field(active, @item)) {
+        if (forward.forwardable(?parsed.fields, item.name)
+            && websocket.passes(?attempt.websocket, item.name)
+            && !call.add_field(active, @item)) {
             ret exchange.SERVICE_FAILED;
         }
         i = i + 1;
     }
-    if (link.upgraded(answered) && (!call.add_field(active, UPGRADE)
-        || !call.add_field(active, CONNECTION_UPGRADE))) { ret exchange.SERVICE_FAILED; }
+    if (link.upgraded(answered)) {
+        var confirmed: [2]field.Field;
+        val count:     usize = websocket.confirm(?attempt.websocket, ?confirmed[0]);
+        i = 0;
+        for (i < count) {
+            if (!call.add_field(active, confirmed[i])) { ret exchange.SERVICE_FAILED; }
+            i = i + 1;
+        }
+    }
     if (!call.resolve_body(active, call.BODY_DRAIN)) { ret exchange.SERVICE_FAILED; }
     if (!status.permits_content(call.request(active).method.kind, parsed.status)) {
         if (service.commit(active) != message.RESPONSE_OK) { ret exchange.SERVICE_FAILED; }
@@ -877,7 +871,16 @@ fun refusal(active: *call.Call) fault.Reason {
 # whether the upstream answered the WebSocket this request opens with a 101
 fun switches(attempt: *Attempt) bool {
     val parsed: *parser.Parsed = link.response(?attempt.held.link);
-    ret attempt.websocket && parsed != nil && parsed.status == status.SWITCHING_PROTOCOLS;
+    ret attempt.websocket.asked && parsed != nil && parsed.status == status.SWITCHING_PROTOCOLS;
+}
+
+# the upstream took the opening of a WebSocket for an ordinary request, and answered it.
+# that is no fault of its health, and nothing the client can be told as it stands
+fun refuse_answer(attempt: *Attempt, active: *call.Call, now: time.Instant) exchange.ServiceStatus {
+    report_fault(attempt, active, fault.RESPONSE_INVALID);
+    settle_attempt(attempt, upstream.SUCCESS, now);
+    attempt.phase = PHASE_SETTLED;
+    ret bad_gateway(active, status.BAD_GATEWAY);
 }
 
 # a transport failure before any response byte is replayable only when the
@@ -921,7 +924,6 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         };
         attempt.replay        = forward.classify_replay(call.request(active), false);
         attempt.framing       = framing;
-        attempt.websocket     = forward.opens_websocket(call.request(active));
         attempt.request_token = 0;
         attempt.staged        = false;
         arm_deadline(attempt, active, now);
@@ -937,6 +939,10 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
             attempt.owner_generation = 0;
             release_attempt(attempt);
             ret exchange.SERVICE_FAILED;
+        }
+        if (!websocket.read(?attempt.websocket, call.request(active))) {
+            attempt.phase = PHASE_SETTLED;
+            ret bad_gateway(active, status.INTERNAL_SERVER_ERROR);
         }
         if (framing != forward.FRAMING_CHUNKED) {
             ret begin_attempt(attempt, active, runtime, now);
@@ -1072,9 +1078,13 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         # a 101 that doesn't answer this request's own key is not passed on. it leaves the
         # link finished with nothing to say, as an upstream that failed does
         if (link.upgraded(?attempt.held.link)
-            && forward.accepts_websocket(?link.response(?attempt.held.link).fields,
-            call.request(active))) { ret open_relay(attempt, active, now); }
+            && websocket.agreed(?attempt.websocket,
+            ?link.response(?attempt.held.link).fields)) { ret open_relay(attempt, active, now); }
         if (link.headers_ready(?attempt.held.link) && !switches(attempt)) {
+            if (websocket.misleads(?attempt.websocket,
+                link.response(?attempt.held.link).status)) {
+                ret refuse_answer(attempt, active, now);
+            }
             val committed: exchange.ServiceStatus = commit_response(attempt, active,
                 ?attempt.held.link);
             if (committed != exchange.SERVICE_COMPLETE) {
@@ -1092,7 +1102,8 @@ fun advance(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
         # a connected link is only useful once this request has been written to
         # it, and only this function knows the request
         if (attempt.phase == PHASE_CONNECT && attempt.held.link.state == link.READY) {
-            if (!link.send(?attempt.held.link, call.request(active).method,
+            if (!link.send(?attempt.held.link,
+                websocket.method_of(?attempt.websocket, call.request(active)),
                 outbound_target(active), ?attempt.outbound, carries_body(attempt, active), now)) {
                 ret fail_over(attempt, active, runtime, now);
             }

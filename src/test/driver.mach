@@ -15,6 +15,7 @@ use hedge.protocol.declared;
 use hedge.protocol.driver;
 use hedge.protocol.pseudo;
 use table: hedge.protocol.requests;
+use hedge.protocol.tunnel;
 use hedge.service;
 use hedge.storage;
 use hedge.testing;
@@ -24,11 +25,13 @@ use http.core.field;
 use http.core.message;
 use http.core.method;
 use http.core.status;
+use http.core.transport;
 use http.router.router;
 use A: std.allocator;
 use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.time;
+use io_error:   std.io.error;
 use io_wake:    std.io.wake;
 use std_memory: std.memory;
 use std.memory.buffers;
@@ -37,6 +40,7 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.view;
 
@@ -51,6 +55,7 @@ val STAGE: usize = 64;
 # refused:     how many heads cannot be sent
 # held:        how many releases are refused first
 # client_open: the client may still send
+# gone:        the stream closed before it could be left to a tunnel
 rec Line {
     input:       *u8;
     runs:        [4]usize;
@@ -66,6 +71,8 @@ rec Line {
     refused:     usize;
     held:        usize;
     client_open: bool;
+    gone:        bool;
+    carried:     usize;
     answered:    bool;
     interims:    usize;
     unexpected:  usize;
@@ -172,6 +179,11 @@ fun line_closed(line: *Line, request: *driver.Request) bool {
     ret line.answered && !line.client_open;
 }
 
+fun line_carry(line: *Line, request: *driver.Request) bool {
+    line.carried = line.carried + 1;
+    ret !line.gone;
+}
+
 fun line_release(line: *Line, request: *driver.Request) bool {
     if (line.held != 0) {
         line.held = line.held - 1;
@@ -197,6 +209,7 @@ val WIRE: driver.Wire[Line] = driver.Wire[Line]{
     stop:        line_stop,
     reset:       line_reset,
     closed:      line_closed,
+    carry:       line_carry,
     release:     line_release,
 };
 
@@ -213,6 +226,8 @@ val WAITS: Act = 4;
 val CLOSES: Act = 5;
 # answers with a body that never comes, and that lets go only when asked twice
 val LINGERS: Act = 6;
+# opens a tunnel, where it may
+val TUNNELS: Act = 7;
 
 # the service under every request here
 rec Service {
@@ -225,6 +240,31 @@ rec Service {
     lingering: body.Reader;
     asked:     usize;
     let_go:    usize;
+    owner:     Owner;
+}
+
+# the owner of a tunnel, which writes back what it reads
+# ---
+# writes:    how much of what it holds has been written
+# length:    how much it holds
+# in_flight: a read, a wait or a write
+# heard:     what the last operations came to, oldest first
+# finishes:  it is done once the client has ended
+# mute:      it submits nothing
+rec Owner {
+    bytes:     [16]u8;
+    written:   usize;
+    length:    usize;
+    in_flight: bool;
+    heard:     [8]transport.Completion;
+    count:     usize;
+    entered:   usize;
+    draining:  bool;
+    wake_at:   opt[time.Instant];
+    mute:      bool;
+    fails:     bool;
+    abandoned: usize;
+    released:  usize;
 }
 
 fun lingering_read(context: ptr, output: *u8, capacity: usize,
@@ -263,6 +303,53 @@ fun linger(state: *Service, active: *call.Call) exchange.ServiceStatus {
     ret exchange.SERVICE_COMPLETE;
 }
 
+# what the owner does next: write what it holds, or read, or end its side
+fun owner_goes_on(owner: *Owner, tunnel: *call.Tunnel) call.TunnelStatus {
+    if (owner.mute || owner.in_flight) { ret call.TUNNEL_PENDING; }
+    var submitted: res[transport.Token, io_error.Error];
+    if (owner.written != owner.length) {
+        submitted = transport.write(tunnel.transport, tunnel.scope, ?owner.bytes[owner.written],
+            owner.length - owner.written, 0);
+    }
+    or                     { submitted = transport.read(tunnel.transport, tunnel.scope, ?owner.bytes[0], 16, 0); }
+    if (sel submitted.err) { ret call.TUNNEL_FAILED; }
+    owner.in_flight = true;
+    ret call.TUNNEL_PENDING;
+}
+
+fun owner_drive(context: ptr, tunnel: *call.Tunnel,
+    completion: *transport.Completion) call.TunnelStatus {
+    val owner: *Owner = context::*Owner;
+    owner.entered  = owner.entered + 1;
+    owner.draining = tunnel.draining;
+    tunnel.wake_at = owner.wake_at;
+    if (completion != nil) {
+        if (!transport.complete(tunnel.transport, completion)) { ret call.TUNNEL_FAILED; }
+        owner.heard[owner.count % 8] = @completion;
+        owner.count                  = owner.count + 1;
+        owner.in_flight              = false;
+        if (completion.status == transport.IO_END)      { ret call.TUNNEL_DONE; }
+        if (completion.status != transport.IO_COMPLETE) { ret call.TUNNEL_FAILED; }
+        if (completion.kind == transport.READ) {
+            owner.written = 0;
+            owner.length  = completion.count;
+        }
+        or (completion.kind == transport.WRITE) { owner.written = owner.written + completion.count; }
+    }
+    if (owner.fails) { ret call.TUNNEL_FAILED; }
+    ret owner_goes_on(owner, tunnel);
+}
+
+fun owner_abandon(context: ptr, tunnel: *call.Tunnel) {
+    val owner: *Owner = context::*Owner;
+    owner.abandoned = owner.abandoned + 1;
+}
+
+fun owner_release(context: ptr) {
+    val owner: *Owner = context::*Owner;
+    owner.released = owner.released + 1;
+}
+
 fun finish(context: ptr, active: *call.Call) bool {
     val state: *Service = context::*Service;
     state.finishes = state.finishes + 1;
@@ -299,6 +386,10 @@ fun act(context: ptr, active: *call.Call) exchange.ServiceStatus {
     if (message.set_status(call.response(active), status.OK) != message.RESPONSE_OK) {
         ret exchange.SERVICE_FAILED;
     }
+    if (state.act == TUNNELS && !call.tunnel(active, call.TunnelOwner{ctx: (?state.owner)::ptr,
+        drive: owner_drive, abandon: owner_abandon, release: owner_release})) {
+        ret service.respond(active, status.NOT_IMPLEMENTED);
+    }
     if (state.act == CLOSES) { ret service.commit_bodyless(active, call.BODY_CLOSE); }
     ret service.commit_bodyless(active, call.BODY_DELIVER);
 }
@@ -322,6 +413,7 @@ rec Rig {
     now:          time.Instant;
     fields:       [2]field.Field;
     line:         Line;
+    tunnels:      tunnel.Counters;
     request:      driver.Request;
 }
 
@@ -383,6 +475,8 @@ fun make_rig(chosen: Act) *Rig {
         scope:              ?rig.scope,
         source:             memory.borrowed_source(?rig.lender),
         account:            ?rig.account,
+        tunnel_timeout_ns:  500,
+        tunnels:            ?rig.tunnels,
     };
     rig.line.room = 64;
     ret rig;
@@ -391,6 +485,11 @@ fun make_rig(chosen: Act) *Rig {
 # opens a request whose head left its body to come. `expects` is for a client that
 # holds the body back
 fun open_as(rig: *Rig, request: *driver.Request, number: u32, expects: bool) bool {
+    ret open_with(rig, request, number, method.from_kind(method.POST), expects);
+}
+
+fun open_with(rig: *Rig, request: *driver.Request, number: u32, asked: method.Method,
+    expects: bool) bool {
     var fields: field.Fields = field.init(?rig.fields[0], 2, rig.host.limits.request_fields);
     if (field.append(?fields, field.Field{name: view.view("host", 4),
         value: view.view("example.test", 12), sensitive: false}) != field.ADD_OK
@@ -401,7 +500,7 @@ fun open_as(rig: *Rig, request: *driver.Request, number: u32, expects: bool) boo
         generation: 1,
         index:      1,
         version:    message.version_h2(),
-        method:     method.from_kind(method.POST),
+        method:     asked,
         target:     pseudo.target_of(view.view("/", 1)),
         fields:     fields,
         framing:    declared.Framing.open{},
@@ -651,10 +750,10 @@ test send__goes_when_it_is_chosen {
     if (rig == nil || driver.turn[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_MOVED
         || driver.turn[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_WAITS
         || !rig.line.scheduled || rig.line.length != 0) { ret 1; }
-    if (driver.send[Line](?chosen, ?rig.line, ?rig.request) != driver.TURN_MOVED
+    if (driver.send[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_MOVED
         || !wrote(?rig.line, "hello", 5) || !rig.line.scheduled
         || driver.answered(?rig.request)) { ret 2; }
-    if (driver.send[Line](?chosen, ?rig.line, ?rig.request) != driver.TURN_MOVED
+    if (driver.send[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_MOVED
         || rig.line.scheduled || rig.line.ends != 1 || !driver.answered(?rig.request)) { ret 3; }
     ret 0;
 }
@@ -729,5 +828,212 @@ test borrow__takes_all_a_request_needs_or_nothing {
 # a byte more than its pool class and every request costs the next
 test request__fits_its_pool_class {
     if (memory.charged($size_of(driver.Request)) > 16384) { ret 1; }
+    ret 0;
+}
+
+#[testing]
+fun tunnelled() *Rig {
+    val rig: *Rig = make_rig(TUNNELS);
+    if (rig == nil) { ret nil; }
+    driver.reset(?rig.request);
+    if (!open_with(rig, ?rig.request, 1, method.extended_connect(view.view("websocket", 9)),
+        true)) { ret nil; }
+    ret rig;
+}
+
+# the client sends `length` more bytes of its stream
+fun send_more(rig: *Rig, data: *u8, length: usize) {
+    rig.line.input   = data;
+    rig.line.offset  = 0;
+    rig.line.runs[0] = length;
+    rig.line.run     = 0;
+    rig.line.count   = 1;
+    driver.arrived(?rig.request);
+}
+
+# whether the owner heard of `count` operations, the last of them as given
+fun heard(rig: *Rig, count: usize, kind: transport.Kind, outcome: transport.Status) bool {
+    val owner: *Owner                = ?rig.service.owner;
+    val last:  *transport.Completion = ?owner.heard[(count - 1) % 8];
+    ret owner.count == count && last.kind == kind && last.status == outcome;
+}
+
+# whether nothing of a tunnel is left, and its owner was let go once
+fun tunnel_gone(rig: *Rig, abandoned: usize) bool {
+    ret gave_back(rig) && rig.service.owner.released == 1
+        && rig.service.owner.abandoned == abandoned && rig.request.carried == nil
+        && rig.tunnels.opened == 1 && rig.tunnels.ended == 1
+        && rig.tunnels.abandoned == abandoned::u64;
+}
+
+# what comes on the stream is the tunnel's from its first byte, and the exchange is over
+# from its head: the tunnel holds no stage and none of the request's time
+test tunnel__carries_both_ways_until_the_client_ends {
+    val rig: *Rig = tunnelled();
+    if (rig == nil) { ret 1; }
+    send_more(rig, "early", 5);
+    if (run(rig) != driver.TURN_WAITS || rig.line.code != status.OK || rig.line.interims != 0
+        || rig.line.unread != 0 || rig.line.ends != 0 || rig.line.carried != 1
+        || !driver.tunnels(?rig.request) || rig.service.finishes != 1) { ret 2; }
+    if (!wrote(?rig.line, "early", 5) || rig.line.credited != 5 || rig.request.stage_held
+        || rig.request.charge.live || rig.tunnels.opened != 1 || rig.tunnels.ended != 0
+        || rig.account.held == 0) { ret 3; }
+
+    # what the wire leaves of a write is written again, in the turns after it
+    rig.line.room    = 2;
+    rig.line.blocked = 1;
+    send_more(rig, "abcde", 5);
+    if (run(rig) != driver.TURN_WAITS || rig.line.length != 5 || rig.line.credited != 10) { ret 4; }
+    if (run(rig) != driver.TURN_WAITS || !wrote(?rig.line, "earlyabcde", 10))             { ret 5; }
+
+    rig.line.client_open = false;
+    driver.ended(?rig.request);
+    if (run(rig) != driver.TURN_GONE || !heard(rig, 7, transport.READ, transport.IO_END)
+        || rig.line.ends != 1 || rig.line.resets != 0 || rig.line.stops != 0
+        || !tunnel_gone(rig, 0)) { ret 6; }
+    ret 0;
+}
+
+# a client that is reset is told to its owner by what the owner waits for, and one that
+# waits for nothing is abandoned. so is every one whose connection ended
+test tunnel__ends_with_its_stream {
+    val reset: *Rig = tunnelled();
+    if (reset == nil || run(reset) != driver.TURN_WAITS) { ret 1; }
+    reset.line.answered    = true;
+    reset.line.client_open = false;
+    driver.lose(?reset.request);
+    if (run(reset) != driver.TURN_GONE || !heard(reset, 1, transport.READ, transport.IO_CLOSED)
+        || !tunnel_gone(reset, 0)) { ret 2; }
+
+    val mute: *Rig = tunnelled();
+    if (mute == nil) { ret 3; }
+    mute.service.owner.mute = true;
+    if (run(mute) != driver.TURN_WAITS) { ret 4; }
+    driver.lose(?mute.request);
+    if (run(mute) != driver.TURN_GONE || mute.service.owner.count != 0
+        || !tunnel_gone(mute, 1)) { ret 5; }
+
+    val severed: *Rig = tunnelled();
+    if (severed == nil || run(severed) != driver.TURN_WAITS) { ret 6; }
+    driver.sever(?severed.request);
+    if (run(severed) != driver.TURN_GONE || severed.service.owner.count != 0
+        || !tunnel_gone(severed, 1)) { ret 7; }
+
+    # a connection torn down gives it back without a turn
+    val torn: *Rig = tunnelled();
+    if (torn == nil || run(torn) != driver.TURN_WAITS) { ret 8; }
+    if (driver.release[Line](?WIRE, ?torn.line, ?torn.request) != driver.TURN_GONE
+        || !tunnel_gone(torn, 1)) { ret 9; }
+    ret 0;
+}
+
+# an owner that fails has its stream reset, and one whose bytes stand still is cut
+test tunnel__is_reset_when_it_is_cut_short {
+    val failed: *Rig = tunnelled();
+    if (failed == nil) { ret 1; }
+    failed.service.owner.fails = true;
+    if (run(failed) != driver.TURN_GONE || failed.line.resets != 1
+        || failed.line.why != driver.RESET_CANCELLED || !tunnel_gone(failed, 0)) { ret 2; }
+
+    val still: *Rig = tunnelled();
+    if (still == nil || run(still) != driver.TURN_WAITS
+        || driver.due_of(?still.request) != 1500) { ret 3; }
+    # the request's own time passes and is none of the tunnel's. bytes put its end off
+    still.now = time.instant_from_nsec(1400);
+    send_more(still, "x", 1);
+    if (run(still) != driver.TURN_WAITS || driver.due_of(?still.request) != 1900) { ret 4; }
+    still.now = time.instant_from_nsec(1899);
+    if (run(still) != driver.TURN_WAITS) { ret 5; }
+    still.now = time.instant_from_nsec(2500);
+    if (run(still) != driver.TURN_GONE || still.line.resets != 1 || still.line.ends != 0
+        || !tunnel_gone(still, 1)) { ret 6; }
+    ret 0;
+}
+
+# an owner is entered for its wake, the instant it asked for and a drain, one at a time
+test tunnel__enters_its_owner_when_something_moved {
+    val rig: *Rig = tunnelled();
+    if (rig == nil) { ret 1; }
+    val owner: *Owner = ?rig.service.owner;
+    owner.wake_at = opt[time.Instant].some{time.instant_from_nsec(1200)};
+    if (run(rig) != driver.TURN_WAITS || owner.entered != 1
+        || driver.due_of(?rig.request) != 1200) { ret 2; }
+    if (turn(rig) != driver.TURN_WAITS || owner.entered != 1) { ret 3; }
+    rig.now       = time.instant_from_nsec(1200);
+    owner.wake_at = opt[time.Instant].none{};
+    if (run(rig) != driver.TURN_WAITS || owner.entered != 2
+        || driver.due_of(?rig.request) != 1500) { ret 4; }
+    driver.stir(?rig.request);
+    if (run(rig) != driver.TURN_WAITS || owner.entered != 3 || owner.draining) { ret 5; }
+
+    # the drain that ends first is the one it is told of
+    var live: table.Table[driver.Request];
+    table.reset[driver.Request](?live);
+    table.add[driver.Request](?live, ?rig.request.entry, ?rig.request, 1);
+    driver.drain(?rig.host, ?live, 1400);
+    driver.drain(?rig.host, ?live, 1450);
+    if (rig.host.drain_at_ns != 1400 || run(rig) != driver.TURN_WAITS || owner.entered != 4
+        || !owner.draining) { ret 6; }
+    table.remove[driver.Request](?live, ?rig.request.entry);
+    if (driver.release[Line](?WIRE, ?rig.line, ?rig.request) != driver.TURN_GONE
+        || !tunnel_gone(rig, 1)) { ret 7; }
+    ret 0;
+}
+
+# a protocol that chooses which stream sends lets a tunnel write only when it was chosen
+test tunnel__writes_when_it_is_chosen {
+    var chosen: driver.Wire[Line] = WIRE;
+    chosen.schedule = line_schedule;
+    val rig: *Rig = tunnelled();
+    if (rig == nil) { ret 1; }
+    send_more(rig, "abc", 3);
+    var turns: usize = 0;
+    for (driver.turn[Line](?chosen, ?rig.line, ?rig.request, rig.now) == driver.TURN_MOVED) {
+        turns = turns + 1;
+        if (turns == 32) { ret 2; }
+    }
+    if (rig.line.length != 0 || !rig.line.scheduled || rig.line.credited != 3) { ret 3; }
+    if (driver.send[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_MOVED
+        || !wrote(?rig.line, "abc", 3) || rig.line.scheduled) { ret 4; }
+    if (driver.send[Line](?chosen, ?rig.line, ?rig.request, rig.now) != driver.TURN_WAITS) { ret 5; }
+    if (driver.release[Line](?WIRE, ?rig.line, ?rig.request) != driver.TURN_GONE
+        || !tunnel_gone(rig, 1)) { ret 6; }
+    ret 0;
+}
+
+# a request that could have opened one and did not is answered as any other, except that no
+# success is said of what was not done, and what its client sent for the tunnel is dropped
+test tunnel__that_never_opened {
+    val refused: *Rig = make_rig(ANSWERS);
+    if (refused == nil) { ret 1; }
+    driver.reset(?refused.request);
+    refused.service.act = CLOSES;
+    if (!open_with(refused, ?refused.request, 1,
+        method.extended_connect(view.view("websocket", 9)), false)) { ret 2; }
+    send_more(refused, "abc", 3);
+    if (run(refused) != driver.TURN_GONE || refused.line.carried != 0
+        || refused.line.code != status.NOT_IMPLEMENTED
+        || refused.line.unread != 1 || refused.line.stops != 1 || !gave_back(refused)) { ret 3; }
+
+    # the stream went before it could be left to its owner, who is let go all the same
+    val gone: *Rig = tunnelled();
+    if (gone == nil) { ret 4; }
+    gone.line.gone = true;
+    if (run(gone) != driver.TURN_GONE || !gave_back(gone) || gone.service.owner.released != 1
+        || gone.service.owner.entered != 0 || gone.tunnels.opened != 0) { ret 5; }
+
+    # no memory for it is said in the place of the answer that would have opened it
+    val broke: *Rig = tunnelled();
+    if (broke == nil) { ret 6; }
+    broke.account.budgets[memory.LANE_REQUEST::usize] = 0;
+    if (run(broke) != driver.TURN_GONE || broke.line.code != status.SERVICE_UNAVAILABLE
+        || broke.line.carried != 0 || !gave_back(broke) || broke.service.owner.released != 1
+        || broke.service.owner.entered != 0 || broke.tunnels.opened != 0) { ret 7; }
+
+    # another method is never given one
+    val other: *Rig = opened(TUNNELS, false);
+    if (other == nil || run(other) != driver.TURN_GONE
+        || other.line.code != status.NOT_IMPLEMENTED || other.line.carried != 0
+        || !gave_back(other)) { ret 8; }
     ret 0;
 }

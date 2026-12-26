@@ -24,6 +24,7 @@ use hedge.protocol.secure;
 use hedge.protocol.selection;
 use hedge_tls: hedge.protocol.tls;
 use hedge.protocol.trust;
+use hedge.protocol.tunnel;
 use hedge_socket: hedge.socket;
 use hedge.storage;
 use hedge.testing;
@@ -136,19 +137,13 @@ pub rec Storage {
     h2_sessions: storage.Table[h2.Session];
     chunks:      storage.Chunks;
     worker:      usize;
-    # tunnels this worker's connections opened, the ones that ended, and of
-    # those the ones cut while their owner still ran them
-    tunnels_opened:    u64;
-    tunnels_ended:     u64;
-    tunnels_abandoned: u64;
+    tunnels:     tunnel.Counters;
 }
 
 pub fun make_storage(shared: *Storage, a: *A.Allocator, worker: usize) bool {
     if (shared == nil || worker >= secure.MAX_TABLES) { ret false; }
-    shared.worker            = worker;
-    shared.tunnels_opened    = 0;
-    shared.tunnels_ended     = 0;
-    shared.tunnels_abandoned = 0;
+    shared.worker  = worker;
+    shared.tunnels = tunnel.Counters{};
     ret storage.make_table[h2.Session](?shared.h2_sessions, a)
         && storage.make_chunks(?shared.chunks, a);
 }
@@ -325,19 +320,12 @@ pub rec Connection {
     proxy_scratch:        [PROXY_SCRATCH_BYTES]u8;
     # the tunnel a 101 or a 2xx to CONNECT leaves: reported by the engine with
     # the bytes past the request, opened once the upgrading exchange settled,
-    # and live while its owner runs it
-    tunnel_owner:      call.TunnelOwner;
-    tunnel:            call.Tunnel;
-    tunnel_reported:   bool;
-    tunnel_open:       bool;
-    tunnel_live:       bool;
-    tunnel_stirred:    bool;
-    tunnel_scope:      cancel.Scope;
-    tunnel_scope_live: bool;
-    # monotonic nanoseconds, zero for none: when the owner asked to be entered
-    # again, and when its bytes have stood still too long
-    tunnel_wake_ns:     u64;
-    tunnel_deadline_ns: u64;
+    # and run by its owner
+    tunnel:              tunnel.Run;
+    tunnel_reported:     bool;
+    tunnel_open:         bool;
+    tunnel_input:        *u8;
+    tunnel_input_length: usize;
     # the drain deadline the connection was signalled with, zero before
     drain_at_ns: u64;
 }
@@ -725,30 +713,25 @@ pub fun make(
     owner.prologue_ended       = false;
     bind_policy(owner, owned, source);
     record_observed(owner, source);
-    owner.plan               = active_plan;
-    owner.budgets            = budgets;
-    owner.configured         = configured;
-    owner.limits             = limits;
-    owner.exchange_live      = false;
-    owner.file_sends         = 0;
-    owner.now                = now;
-    owner.requests           = 0;
-    owner.last_event         = connection.EVENT_NONE;
-    owner.last_step          = STEP_IDLE;
-    owner.pending_slot       = 0;
-    owner.has_pending        = false;
-    owner.rejecting          = false;
-    owner.rejected_slot      = no_slot();
-    owner.tunnel_owner       = call.no_tunnel_owner();
-    owner.tunnel_reported    = false;
-    owner.tunnel_open        = false;
-    owner.tunnel_live        = false;
-    owner.tunnel_stirred     = false;
-    owner.tunnel_scope_live  = false;
-    owner.tunnel_wake_ns     = 0;
-    owner.tunnel_deadline_ns = 0;
-    owner.drain_at_ns        = 0;
-    owner.initialized        = false;
+    owner.plan            = active_plan;
+    owner.budgets         = budgets;
+    owner.configured      = configured;
+    owner.limits          = limits;
+    owner.exchange_live   = false;
+    owner.file_sends      = 0;
+    owner.now             = now;
+    owner.requests        = 0;
+    owner.last_event      = connection.EVENT_NONE;
+    owner.last_step       = STEP_IDLE;
+    owner.pending_slot    = 0;
+    owner.has_pending     = false;
+    owner.rejecting       = false;
+    owner.rejected_slot   = no_slot();
+    owner.tunnel_reported = false;
+    owner.tunnel_open     = false;
+    owner.drain_at_ns     = 0;
+    owner.initialized     = false;
+    tunnel.reset(?owner.tunnel, ?owner.shared.tunnels, configured.tunnel_timeout_ns);
     # every connection is a cancel root of its own. mach-http's transport requires
     # it, and it means no two connections, let alone two workers, share a lock
     if (!operation_ok(cancel.make_root(?owner.operation_root, opt[time.Instant].none{}))
@@ -826,7 +809,7 @@ pub fun pending_work(owner: *Connection) bool {
     if (owner.h2_session != h2.NO_SESSION) { ret h2.pending_work(h2_of(owner)); }
     if (!owner.engine_live)                { ret false; }
     # a tunnel whose owner was woken, or one waiting only to be handed over
-    if (owner.tunnel_live)                                                   { ret owner.tunnel_stirred; }
+    if (owner.tunnel.live)                                                   { ret owner.tunnel.stirred; }
     if (owner.tunnel_reported && !owner.tunnel_open && !owner.exchange_live) { ret true; }
     # bytes the engine holds to write and has not submitted
     if (owner.engine.write_length != 0 && !owner.engine.write_pending) { ret true; }
@@ -857,7 +840,7 @@ pub fun stir(owner: *Connection, woken_call: u32) {
         ret;
     }
     if (woken_call == EXCHANGE_CALL && owner.exchange_live) { driver.stir(?owner.active); }
-    if (woken_call == TUNNEL_CALL && owner.tunnel_live)     { owner.tunnel_stirred = true; }
+    if (woken_call == TUNNEL_CALL)                          { tunnel.stir(?owner.tunnel); }
 }
 
 # whether a close left waiting would progress with nothing else happening: the
@@ -892,11 +875,8 @@ pub fun next_deadline(owner: *Connection, output: *u64) bool {
     if (owner.memory_deadline_ns != 0) {
         found = earliest(found, owner.memory_deadline_ns, output);
     }
-    if (owner.tunnel_live && owner.tunnel_wake_ns != 0) {
-        found = earliest(found, owner.tunnel_wake_ns, output);
-    }
-    if (owner.tunnel_live && owner.tunnel_deadline_ns != 0) {
-        found = earliest(found, owner.tunnel_deadline_ns, output);
+    if (tunnel.due_of(?owner.tunnel) != 0) {
+        found = earliest(found, tunnel.due_of(?owner.tunnel), output);
     }
     var engine_at: u64 = 0;
     if (owner.h2_session != h2.NO_SESSION) {
@@ -925,14 +905,8 @@ pub fun expire(owner: *Connection, now_ns: u64) {
         && now_ns >= owner.prologue_deadline_ns) {
         cancel.timeout(?owner.prologue_scope);
     }
-    if (owner.tunnel_live && owner.tunnel_wake_ns != 0 && now_ns >= owner.tunnel_wake_ns) {
-        owner.tunnel_wake_ns = 0;
-        owner.tunnel_stirred = true;
-    }
-    # a tunnel whose bytes stood still past the tunnel timeout is cut
-    if (owner.tunnel_live && owner.tunnel_deadline_ns != 0
-        && now_ns >= owner.tunnel_deadline_ns) {
-        abandon_tunnel(owner);
+    if (tunnel.expire(?owner.tunnel, now_ns)) {
+        tunnel.abandon(?owner.tunnel);
         owner.state = FAILED;
     }
     # shedding a connection that cannot get memory is deliberate: under
@@ -957,7 +931,7 @@ fun serving(owner: *Connection) bool {
     if (owner.h2_session != h2.NO_SESSION) {
         ret h2.snapshot(h2_of(owner)).active_streams != 0;
     }
-    ret owner.exchange_live || owner.has_pending || owner.tunnel_live || owner.rejecting
+    ret owner.exchange_live || owner.has_pending || owner.tunnel.live || owner.rejecting
         || (owner.engine_live && owner.engine.write_pending);
 }
 
@@ -1061,6 +1035,9 @@ fun bind_host(owner: *Connection) {
         source:             owner.source,
         account:            ?owner.account,
         release_failed:     false,
+        tunnel_timeout_ns:  owner.configured.tunnel_timeout_ns,
+        tunnels:            ?owner.shared.tunnels,
+        drain_at_ns:        owner.drain_at_ns,
     };
 }
 
@@ -1474,7 +1451,7 @@ fun wire_closed(owner: *Connection, request: *driver.Request) bool {
 # named, which keeps the request's arena
 fun wire_tunnel(owner: *Connection, request: *driver.Request, named: call.TunnelOwner) bool {
     if (owner.engine.state != connection.TUNNEL) { ret false; }
-    owner.tunnel_owner = named;
+    tunnel.name(?owner.tunnel, named);
     ret true;
 }
 
@@ -1659,8 +1636,8 @@ fun apply(owner: *Connection, event: connection.Event, now: time.Instant) Step {
     # follows once the upgrading exchange has settled
     if (event.kind == connection.EVENT_TUNNEL) {
         owner.tunnel_reported     = true;
-        owner.tunnel.input        = event.body;
-        owner.tunnel.input_length = event.body_length;
+        owner.tunnel_input        = event.body;
+        owner.tunnel_input_length = event.body_length;
         ret STEP_PROGRESS;
     }
     if (event.kind == connection.EVENT_CLOSED || event.kind == connection.EVENT_PEER_CLOSED
@@ -1692,48 +1669,12 @@ pub fun engine_owns(engine: *connection.Engine, token: transport.Token) bool {
         || (engine.close_pending && transport.token_equal(engine.close_token, token));
 }
 
-fun arm_tunnel_timeout(owner: *Connection, now: time.Instant) {
-    owner.tunnel_deadline_ns = 0;
-    if (owner.configured.tunnel_timeout_ns != 0) {
-        owner.tunnel_deadline_ns = clock.after_ns(time.instant_to_nsec(now),
-            owner.configured.tunnel_timeout_ns);
-    }
-}
-
-fun end_tunnel_run(owner: *Connection) {
-    owner.tunnel_live          = false;
-    owner.tunnel_stirred       = false;
-    owner.tunnel_wake_ns       = 0;
-    owner.tunnel_deadline_ns   = 0;
-    owner.shared.tunnels_ended = owner.shared.tunnels_ended + 1;
-}
-
-# hedge cuts a tunnel its owner still runs: its timeout, a connection failure,
-# or the drain deadline. what the owner left in flight settles through close
-fun abandon_tunnel(owner: *Connection) {
-    if (!owner.tunnel_live) { ret; }
-    end_tunnel_run(owner);
-    owner.shared.tunnels_abandoned = owner.shared.tunnels_abandoned + 1;
-    val running: call.TunnelOwner = owner.tunnel_owner;
-    if (running.abandon::usize != 0) { running.abandon(running.ctx, ?owner.tunnel); }
-}
-
 # one turn of the tunnel's owner. once it is done the engine closes the
 # connection, gracefully after TUNNEL_DONE and abortively otherwise
 fun drive_tunnel(owner: *Connection, completion: *transport.Completion,
     now: time.Instant) Step {
-    val running: call.TunnelOwner = owner.tunnel_owner;
-    owner.tunnel.wake_at = opt[time.Instant].none{};
-    owner.tunnel_wake_ns = 0;
-    val driven: call.TunnelStatus = running.drive(running.ctx, ?owner.tunnel, completion);
-    if (driven == call.TUNNEL_PENDING) {
-        if (sel owner.tunnel.wake_at.some) {
-            owner.tunnel_wake_ns = time.instant_to_nsec(owner.tunnel.wake_at.some);
-            if (owner.tunnel_wake_ns == 0) { owner.tunnel_wake_ns = 1; }
-        }
-        ret STEP_BLOCKED;
-    }
-    end_tunnel_run(owner);
+    val driven: call.TunnelStatus = tunnel.drive(?owner.tunnel, completion, now);
+    if (driven == call.TUNNEL_PENDING) { ret STEP_BLOCKED; }
     if (driven == call.TUNNEL_DONE && connection.end_tunnel(?owner.engine)) {
         ret STEP_PROGRESS;
     }
@@ -1745,30 +1686,19 @@ fun drive_tunnel(owner: *Connection, completion: *transport.Completion,
 # when it named none
 fun begin_tunnel(owner: *Connection, now: time.Instant) Step {
     owner.tunnel_open = true;
-    if (owner.tunnel_owner.drive::usize == 0
-        || !operation_ok(cancel.make_child(?owner.tunnel_scope, ?owner.operation_root,
-        opt[time.Instant].none{}))) {
+    val begun: bool = tunnel.begin(?owner.tunnel, tunnel.Opening{
+        transport:    ?owner.channel,
+        root:         ?owner.operation_root,
+        input:        owner.tunnel_input,
+        input_length: owner.tunnel_input_length,
+        allocator:    ?owner.active.memory.allocator,
+        waker:        io_wake.for_call(owner.waker, TUNNEL_CALL),
+        drain_at_ns:  owner.drain_at_ns,
+    }, now);
+    if (!begun) {
         owner.state = CLOSING;
         ret STEP_DONE;
     }
-    owner.tunnel_scope_live = true;
-    val input:        *u8   = owner.tunnel.input;
-    val input_length: usize = owner.tunnel.input_length;
-    owner.tunnel = call.Tunnel{
-        transport:    ?owner.channel,
-        scope:        ?owner.tunnel_scope,
-        input:        input,
-        input_length: input_length,
-        allocator:    ?owner.active.memory.allocator,
-        waker:        io_wake.for_call(owner.waker, TUNNEL_CALL),
-        wake_at:      opt[time.Instant].none{},
-        draining:     owner.drain_at_ns != 0,
-        drain_at:     time.instant_from_nsec(owner.drain_at_ns),
-    };
-    owner.tunnel_live           = true;
-    owner.tunnel_stirred        = false;
-    owner.shared.tunnels_opened = owner.shared.tunnels_opened + 1;
-    arm_tunnel_timeout(owner, now);
     ret drive_tunnel(owner, nil, now);
 }
 
@@ -1777,13 +1707,8 @@ fun begin_tunnel(owner: *Connection, now: time.Instant) Step {
 fun route_tunnel_io(owner: *Connection, settled: *transport.Completion,
     now: time.Instant) bool {
     if (!owner.tunnel_open || engine_owns(?owner.engine, settled.token)) { ret false; }
-    if (owner.tunnel_live) {
-        if (settled.status == transport.IO_COMPLETE && settled.count != 0) {
-            arm_tunnel_timeout(owner, now);
-        }
-        drive_tunnel(owner, settled, now);
-    }
-    or { transport.complete(?owner.channel, settled); }
+    if (owner.tunnel.live)                                               { drive_tunnel(owner, settled, now); }
+    or                                                                   { transport.complete(?owner.channel, settled); }
     ret true;
 }
 
@@ -1857,12 +1782,11 @@ pub fun step(owner: *Connection, now: time.Instant) Step {
         ret STEP_DONE;
     }
     # a live tunnel is its owner's until it ends, entered only when woken
-    if (owner.tunnel_live) {
-        if (!owner.tunnel_stirred) {
+    if (owner.tunnel.live) {
+        if (!owner.tunnel.stirred) {
             owner.last_step = STEP_BLOCKED;
             ret STEP_BLOCKED;
         }
-        owner.tunnel_stirred = false;
         val driven: Step = drive_tunnel(owner, nil, now);
         owner.last_step = driven;
         ret driven;
@@ -1963,11 +1887,8 @@ pub fun drain_toward(owner: *Connection, drain_at_ns: u64) {
     if (owner == nil || !owner.initialized)                         { ret; }
     if (owner.drain_at_ns != 0 && owner.drain_at_ns <= drain_at_ns) { ret; }
     owner.drain_at_ns = drain_at_ns;
-    if (owner.tunnel_live) {
-        owner.tunnel.draining = true;
-        owner.tunnel.drain_at = time.instant_from_nsec(drain_at_ns);
-        owner.tunnel_stirred  = true;
-    }
+    tunnel.drain(?owner.tunnel, drain_at_ns);
+    if (owner.h2_session != h2.NO_SESSION) { h2.drain(h2_of(owner), drain_at_ns); }
 }
 
 pub fun begin_graceful(owner: *Connection, drain_at_ns: u64) bool {
@@ -2079,7 +2000,7 @@ fun close_exchange(owner: *Connection) bool {
 pub fun close(owner: *Connection) bool {
     if (owner == nil || !owner.initialized || owner.state == CLOSED) { ret false; }
     owner.close_wait = CLOSE_READY;
-    abandon_tunnel(owner);
+    tunnel.abandon(?owner.tunnel);
     if (!owner.close_started) {
         owner.close_started = true;
         owner.state         = CLOSING;
@@ -2140,17 +2061,8 @@ pub fun close(owner: *Connection) bool {
         owner.account_live = false;
     }
     release_prologue_scope(owner);
-    # nothing of a tunnel's owner can run any more, so it lets go, and then the arena it
-    # kept goes back
-    if (owner.tunnel_owner.drive::usize != 0) {
-        call.release_owner(owner.tunnel_owner);
-        owner.tunnel_owner = call.no_tunnel_owner();
-        if (!call.reset_memory(?owner.active.memory, 0)) { owner.close_failed = true; }
-    }
-    if (owner.tunnel_scope_live) {
-        if (!operation_ok(cancel.dnit(?owner.tunnel_scope))) { owner.close_failed = true; }
-        owner.tunnel_scope_live = false;
-    }
+    # nothing of a tunnel's owner can run any more
+    if (!tunnel.release(?owner.tunnel, ?owner.active.memory)) { owner.close_failed = true; }
     if (!operation_ok(cancel.dnit(?owner.engine_scope))
         || !operation_ok(cancel.dnit(?owner.control_scope))
         || !operation_ok(cancel.dnit(?owner.operation_root))) { owner.close_failed = true; }
