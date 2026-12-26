@@ -8,7 +8,7 @@ The primary document is TOML. A deployment may provide explicit environment subs
 
 Configuration accepts no arbitrary code. Application modules are build-time dependencies selected by the site artifact.
 
-Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Includes may be 16 deep, and each document may have 16 MiB. Missing sources and include cycles are configuration errors.
+Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Missing sources and include cycles are configuration errors.
 
 General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. A missing value fails validation. `${ENV:NAME:-default}` takes the text after the first `:-` when `NAME` is unset or empty, so `address = "${ENV:LISTEN:-127.0.0.1:8000}"` serves where the platform sets `LISTEN` and on a plain local run alike. The default is literal text, and it may itself hold `:`. Secret values use the typed secret provider model below and are never interpolated into the general graph.
 
@@ -239,7 +239,7 @@ listener trusts no peer, so HTTP/3 requests always have their forwarding fields
 dropped. A listener that only fronts an HTTP proxy can name it in
 `trusted_peers` with `proxy_protocol` left `off`.
 
-Each listener configures a native `backlog` and a pre-submitted `accept_depth`. Defaults are 256 and 8. Backlog is limited to the native signed 32-bit range. Accept depth is limited to 64 per listener. Process-wide connection and per-peer limits come from `server.limits` and are reloadable.
+Each listener configures a native `backlog` and a pre-submitted `accept_depth`. Defaults are 256 and 8. Backlog is limited to the native signed 32-bit range. Each worker keeps `accept_depth` accepts pending on a listener it accepts from, and each takes about 200 bytes. Process-wide connection and per-peer limits come from `server.limits` and are reloadable.
 
 A QUIC listener sizes its UDP socket's buffers with `receive_buffer_bytes` and `send_buffer_bytes`. When they are absent it asks for 4 MiB to receive and 1 MiB to send, because the kernel default (212 KiB on Linux, about 166 full-size datagrams) overflows under a burst of handshakes, and every dropped Initial costs a client a retransmission timeout. The kernel decides what it grants: Linux doubles the request and caps it at `net.core.rmem_max` and `net.core.wmem_max`. So hedge reads the size back and logs both at startup, as `hedge: socket buffers <listener> receive <granted> (asked <requested>) send <granted> (asked <requested>)`. If the granted size is well below the request, raise those sysctls. Either key on a TCP or local listener is a configuration error, as are zero and sizes past the native signed 32-bit range. Changing either needs a restart, like `backlog`, because the size is applied when the socket is bound.
 
@@ -266,7 +266,7 @@ token_previous <generation> <64 hex>
 
 - A codepoint is 0 to 6 (QUIC-LB's config rotation bits, with 7 reserved as unroutable). Each has a CID key, a stateless reset key, and the length of the host ID its connection IDs carry, 0 to 2 octets. `current` names the codepoint new connection IDs are minted under.
 - `token` is the Retry and NEW_TOKEN key, and `token_previous` is the one before it, which still opens tokens. Each carries its generation, because the generation is sealed into every token. Generations are positive, and `token`'s is greater than `token_previous`'s. `token_previous` may be left out.
-- `quic_host_id` must fit the host ID length of every codepoint in the file, so it is 0 when every length is 0. The QUIC-LB server ID is the host ID followed by the worker.
+- `quic_host_id` must fit the host ID length of every codepoint in the file, so it is 0 when every length is 0. The QUIC-LB server ID is the host ID followed by the worker, which takes one octet, and two in a process of more than 256 workers.
 - To rotate, add a codepoint and make it `current`, then drop the old one on a later reload. A codepoint that leaves the file keeps decoding until no connection holds it and its Retries have expired, as a rotation without a file does. To rotate the token key, move `token` to `token_previous` and add a new `token` with a higher generation.
 - The file is refused if it is malformed, defines a codepoint twice, names a `current` it does not define, orders its token generations wrongly, or can be read by group or other. A reload also refuses a file that changes the keys of a codepoint still keyed, or the key of a token generation still held, because that would orphan every connection ID or token minted under it. To re-key, move to a retired codepoint or a new generation.
 - At start a refused file is a configuration error. On reload the listener keeps its keys, and hedge logs `hedge: reload kept the QUIC keys of listener <name>, <reason>`.
@@ -455,7 +455,7 @@ What bounds a request is how many bytes of chunk it may hold:
 - `service.<name>.memory_bytes` overrides both, for a service whose needs depend
   on how it is configured.
 
-Every bound must be between 16384 (16 KiB) and 268435456 (256 MiB). A request
+Every bound must be at least 16384 (16 KiB), the smallest chunk. A request
 budget's `memory_bytes` is charged this bound, not what the request goes on to use,
 because the charge is taken before the handler runs.
 

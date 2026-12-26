@@ -35,6 +35,9 @@
 - **Metrics take about 1.8 MB less memory for each worker (#672).** Room for every series was held from the start, once for each worker. A series now takes memory when it is registered.
 - `telemetry.log_queue_depth` and `telemetry.metric_series` may be as high as there is memory for, and a managed certificate's id may have 255 characters (#672). They were limited to 65536, 1048576 and 48.
 - A bearer token for the administration endpoints may be of any length (#672). One over 1017 bytes never matched.
+- **A process runs a worker for every CPU it may use, past 256 as well (#672).** On a larger machine hedge ran 256 and said nothing. `server.workers` takes up to 65536.
+- `accept_depth`, `call_memory_bytes`, a service's `memory_bytes`, a configuration's length and how deep its includes go are no longer limited (#672). They were limited to 64, 256 MiB, 16 MiB and 16.
+- With QUIC, a worker takes the memory for datagrams it hands to other workers, about 1.6 MB, when it first hands one over (#672). Every worker held it from the start.
 - **Breaking: host contract 4.0 (#672).** The constants for what hosted code was limited to are gone, and with them the limits. See [Moving from version 3](doc/HOSTING.md#moving-from-version-3).
 - A worker stores as many responses at once, and reads as many off the disk, as its memory allows (#672). It was limited to 16 of each, and the process to 64.
 - A name listed twice in one managed certificate is refused at load (#667). Every order for such a certificate failed.

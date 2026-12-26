@@ -48,7 +48,10 @@ use io_route:   std.io.route;
 use io_runtime: std.io.runtime;
 use io_wake:    std.io.wake;
 use std.memory.buffers;
+use secret_memory: std.memory.secret;
+use std.sync.atomic;
 use std.sync.cancel;
+use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -175,7 +178,7 @@ rec Session {
 # handshake records live in their own secret table and are returned as soon as
 # the TLS stream finishes the handshake into its established core.
 #
-# the tables are module storage addressed by the worker's index, not thread
+# the tables are the module's own, addressed by the worker's index, not thread
 # local state: a session is welded, so a callback context cannot reach a table
 # through a pointer, and the worker index a handle carries is how every call,
 # callbacks included, names the one its session lives in. only that worker
@@ -191,7 +194,36 @@ rec Table {
 # one table per worker
 pub val MAX_TABLES: usize = schema.MAX_WORKERS;
 
-var tables: [MAX_TABLES]Table;
+# the tables one directory entry points to
+val GROUP: usize = 64;
+
+# the tables by group, made when a worker of the group first prepares its own and
+# kept for the process's life. `grouped` is set once its group can be read, and
+# `grouping` is held to make one
+var groups:   [MAX_TABLES / GROUP]*Table;
+var grouped:  [MAX_TABLES / GROUP]i64;
+var grouping: mutex.Mutex;
+
+# worker `table`'s table, or nil while its group has none
+fun table_at(table: usize) *Table {
+    if (table >= MAX_TABLES || atomic.load(?grouped[table / GROUP]) == 0) { ret nil; }
+    val group: *Table = groups[table / GROUP];
+    ret ?group[table % GROUP];
+}
+
+# worker `table`'s table with its group made. nil without memory for it
+fun table_made(table: usize) *Table {
+    val there: *Table = table_at(table);
+    if (there != nil || table >= MAX_TABLES) { ret there; }
+    val group: usize = table / GROUP;
+    mutex.lock(?grouping);
+    if (atomic.load(?grouped[group]) == 0) {
+        val made: err[io_error.Error] = secret_memory.allocate_typed[Table](GROUP, ?groups[group]);
+        if (sel made.ok) { atomic.store(?grouped[group], 1); }
+    }
+    mutex.unlock(?grouping);
+    ret table_at(table);
+}
 
 # a session is named by the worker table it lives in and its index there
 pub rec Handle {
@@ -245,8 +277,8 @@ fun reset_channel(value: *Channel, h: Handle) {
 }
 
 fun prepare(table: usize) {
-    if (table >= MAX_TABLES || tables[table].prepared) { ret; }
-    val t: *Table = ?tables[table];
+    val t: *Table = table_made(table);
+    if (t == nil || t.prepared) { ret; }
     page.make(?t.heap);
     storage.make_pair_from[Channel, Session](?t.paired, ?t.heap, 2);
     storage.make_secret_table_from[tls_server.Handshake](?t.handshakes, ?t.heap, 1);
@@ -255,8 +287,9 @@ fun prepare(table: usize) {
 }
 
 fun handshake_at(table: usize, index: usize) *tls_server.Handshake {
-    if (table >= MAX_TABLES || index == storage.NO_INDEX) { ret nil; }
-    ret storage.secret_table_at[tls_server.Handshake](?tables[table].handshakes, index);
+    val t: *Table = table_at(table);
+    if (t == nil || index == storage.NO_INDEX) { ret nil; }
+    ret storage.secret_table_at[tls_server.Handshake](?t.handshakes, index);
 }
 
 fun release_handshake(h: Handle) bool {
@@ -272,23 +305,24 @@ fun release_handshake(h: Handle) bool {
         record.engine_started = false;
     }
     record.handshake_index = storage.NO_INDEX;
-    if (!storage.secret_table_release[tls_server.Handshake](?tables[h.table].handshakes, index)) {
+    if (!storage.secret_table_release[tls_server.Handshake](?table_at(h.table).handshakes, index)) {
         ok = false;
     }
     ret ok;
 }
 
 fun session_at(h: Handle) *Session {
-    ret storage.pair_secret_at[Channel, Session](?tables[h.table].paired, h.index);
+    ret storage.pair_secret_at[Channel, Session](?table_at(h.table).paired, h.index);
 }
 
 fun channel_at(h: Handle) *Channel {
-    ret storage.pair_plain_at[Channel, Session](?tables[h.table].paired, h.index);
+    ret storage.pair_plain_at[Channel, Session](?table_at(h.table).paired, h.index);
 }
 
 # the channel of a claimed session, or nil
 fun claimed(h: Handle) *Channel {
-    if (h.table >= MAX_TABLES || !tables[h.table].prepared) { ret nil; }
+    val t: *Table = table_at(h.table);
+    if (t == nil || !t.prepared) { ret nil; }
     val value: *Channel = channel_at(h);
     if (value == nil || !value.live) { ret nil; }
     ret value;
@@ -311,19 +345,20 @@ fun handle_of(value: *Channel) Handle {
 
 # the sessions live in one worker's table
 pub fun live(table: usize) usize {
-    if (table >= MAX_TABLES) { ret 0; }
     prepare(table);
-    ret tables[table].live_count;
+    val t: *Table = table_at(table);
+    if (t == nil) { ret 0; }
+    ret t.live_count;
 }
 
 # one claim grows both storages in lockstep and hands back one index from the
 # lowest chunk with room, so channel and session always share it; a table that
 # cannot grow refuses the connection rather than overcommitting record storage
 pub fun acquire(table: usize) Handle {
-    if (table >= MAX_TABLES) { ret no_session(); }
     prepare(table);
-    val t:     *Table = ?tables[table];
-    val index: usize  = storage.pair_claim[Channel, Session](?t.paired);
+    val t: *Table = table_at(table);
+    if (t == nil) { ret no_session(); }
+    val index: usize = storage.pair_claim[Channel, Session](?t.paired);
     if (index == storage.NO_INDEX) { ret no_session(); }
     val h:     Handle   = Handle{table: table, index: index};
     val value: *Channel = channel_at(h);
@@ -385,7 +420,7 @@ pub fun release(h: Handle) bool {
     if (!release_handshake(h)) { released = false; }
     destroy_scopes(record);
     reset_channel(value, h);
-    val t: *Table = ?tables[h.table];
+    val t: *Table = table_at(h.table);
     if (t.live_count > 0) { t.live_count = t.live_count - 1; }
     # release the shared index, compacting both tables' trailing empty chunks
     storage.pair_release[Channel, Session](?t.paired, h.index);
@@ -973,7 +1008,7 @@ pub fun begin(h: Handle, policy: *tls.Policy, connection: *cancel.Scope,
     extra.data.data = nil;
     extra.data.len  = 0;
     val hs_index: usize = storage.secret_table_claim[tls_server.Handshake](
-        ?tables[h.table].handshakes);
+        ?table_at(h.table).handshakes);
     if (hs_index == storage.NO_INDEX) {
         destroy_scopes(record);
         ret false;
@@ -1487,7 +1522,7 @@ test acquire__grows_without_moving {
             || channel_at(held[i]) == nil || session_at(held[i]) == nil) { ret 2; }
         i = i + 1;
     }
-    if (storage.pair_capacity[Channel, Session](?tables[0].paired) <= held[199].index) {
+    if (storage.pair_capacity[Channel, Session](?table_at(0).paired) <= held[199].index) {
         ret 10;
     }
     if (live(0) != before + 201)                                                    { ret 3; }
@@ -1520,6 +1555,10 @@ test acquire__table_per_worker {
     if (!release(first) || live(0) != 0 || live(1) != 1) { ret 5; }
     if (!claimed_index(second))                          { ret 6; }
     if (!release(second) || live(1) != 0)                { ret 7; }
+    # a worker far past the first hundreds has one as well
+    val far: Handle = acquire(40000);
+    if (absent(far) || far.table != 40000 || live(40000) != 1 || live(40001) != 0) { ret 9; }
+    if (!release(far) || live(40000) != 0)                                         { ret 10; }
     # a table outside the bound is refused rather than indexed
     if (!absent(acquire(MAX_TABLES)) || live(MAX_TABLES) != 0) { ret 8; }
     ret 0;
@@ -1528,25 +1567,25 @@ test acquire__table_per_worker {
 test handshake__slot_releases_and_compacts {
     val h: Handle = acquire(0);
     if (absent(h)) { ret 1; }
-    if (storage.pair_capacity[Channel, Session](?tables[0].paired) != 4
-        || storage.secret_table_capacity[tls_server.Handshake](?tables[0].handshakes) != 0
+    if (storage.pair_capacity[Channel, Session](?table_at(0).paired) != 4
+        || storage.secret_table_capacity[tls_server.Handshake](?table_at(0).handshakes) != 0
         || session_at(h).handshake_index != storage.NO_INDEX) {
         release(h);
         ret 2;
     }
-    val hs: usize = storage.secret_table_claim[tls_server.Handshake](?tables[0].handshakes);
+    val hs: usize = storage.secret_table_claim[tls_server.Handshake](?table_at(0).handshakes);
     if (hs == storage.NO_INDEX
-        || storage.secret_table_capacity[tls_server.Handshake](?tables[0].handshakes) != 2) {
+        || storage.secret_table_capacity[tls_server.Handshake](?table_at(0).handshakes) != 2) {
         release(h);
         ret 3;
     }
     session_at(h).handshake_index = hs;
     if (!release_handshake(h)
         || session_at(h).handshake_index != storage.NO_INDEX
-        || storage.secret_table_capacity[tls_server.Handshake](?tables[0].handshakes) != 0) {
+        || storage.secret_table_capacity[tls_server.Handshake](?table_at(0).handshakes) != 0) {
         release(h);
         ret 4;
     }
-    if (!release(h) || storage.pair_capacity[Channel, Session](?tables[0].paired) != 0) { ret 5; }
+    if (!release(h) || storage.pair_capacity[Channel, Session](?table_at(0).paired) != 0) { ret 5; }
     ret 0;
 }
