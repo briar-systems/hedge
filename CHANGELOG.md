@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-26
+
 ### Added
 
 - **A `proxy` service passes WebSockets on (#642).** A client's request to open one over HTTP/1.1, in cleartext or over TLS, reaches the upstream with its upgrade, and once the upstream agrees hedge relays the two connections until both have ended. They were answered as ordinary requests before. There is nothing to configure. `server.timeouts.tunnel_ms` and `drain_ms` apply to them, and the `hedge_tunnels_*` metrics count them. See [WebSockets](doc/CONFIGURATION.md#websockets).
