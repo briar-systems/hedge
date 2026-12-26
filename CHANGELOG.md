@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-26
+
+### Fixed
+
+- With an Ed25519 certificate, each TLS handshake left the secret nonce of its signature on the stack, where whoever can read the server's memory can work out the certificate's private key (briar-systems/mach-crypto#247). mach-crypto 0.31.4 wipes it. Certificates with ECDSA and RSA keys are not affected.
+
 ## [0.35.1] - 2026-12-26
 
 ### Added
