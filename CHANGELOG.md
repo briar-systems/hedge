@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- `hedge_requests_closed_memory_total` counts the requests ended for the memory of others, and the `memory_exhausted` record names them as `closed_requests` (#674). The minimum `telemetry.metric_series` is now 54.
+
 ### Changed
 
+- When memory runs low and closing the connections that only wait doesn't free enough, the requests whose clients are the slowest are ended to make room for new clients (#674). Slow is judged against the other clients, and only by the time in which hedge waited for the client. With room to spare nobody is closed for being slow. See [Connection memory](doc/CONFIGURATION.md#connection-memory).
 - **The cache stores a response whatever its fields, its target and its `Vary` are (#672).** One with more than 32 fields, 4 KiB of them, a target over 512 bytes, or a `Vary` of more than 8 names was served without being stored, and nothing said so. An entry now takes what its own fields need, a few hundred bytes for most, where it took 9 KiB. That is part of `cache.memory_bytes`, so a cache that is mostly on disk needs some. See [Caching](doc/CONFIGURATION.md#caching).
 - **Over HTTP/1.1, trailers may be as many and as long as a head's fields (#672).** A message could have 16 of them, of 8 KiB together. A head and its trailers share `max_header_bytes`, or `max_response_header_bytes` for an upstream's answer. Over HTTP/2 and HTTP/3 a message may have 32 trailers, of 4 KiB together. See [Proxied trailers](doc/CONFIGURATION.md#proxied-trailers).
 - A `static` service serves a file however deep it is and however long its path (#672). More than 64 directories, or a path over 1023 bytes, was answered 414, and a `not_found` page with such a path was left out.

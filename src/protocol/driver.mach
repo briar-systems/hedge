@@ -23,6 +23,7 @@ use hedge.dispatch.call;
 use hedge.dispatch.patience;
 use hedge.dispatch.plan;
 use hedge.memory;
+use hedge.pace;
 use hedge.protocol.channel;
 use hedge.protocol.declared;
 use hedge.protocol.expect;
@@ -131,6 +132,10 @@ pub rec Loan {
 #              over. false when the stream has gone, nil when a stream carries none
 # holds:       whether some of the response that was sent has yet to be written, or `left` to
 #              be told of it
+# shut:        whether the client lets no more of the response come, for a protocol whose
+#              clients say how much may. nil for any other
+# taken:       how much of what was sent on the stream the client has. nil where the host is
+#              asked, which knows it of the whole connection
 # release:     gives the stream back. false to be asked again
 pub rec Wire[S] {
     stage_bytes: usize;
@@ -155,6 +160,8 @@ pub rec Wire[S] {
     tunnel:      fun(*S, *Request, call.TunnelOwner) bool;
     carry:       fun(*S, *Request) bool;
     holds:       fun(*S, *Request) bool;
+    shut:        fun(*S, *Request) bool;
+    taken:       fun(*S, *Request) u64;
     release:     fun(*S, *Request) bool;
 }
 
@@ -171,6 +178,7 @@ pub rec Wire[S] {
 # tunnel_timeout_ns:  how long a tunnel's bytes may stop moving, zero for never
 # tunnels:            where its tunnels are counted
 # drain_at_ns:        when a drain that has begun cuts what is left, zero for none
+# client:             how long the connection's client is waited for
 pub rec Host {
     plan:               *plan.Plan;
     budgets:            *budget.Set;
@@ -192,6 +200,7 @@ pub rec Host {
     tunnel_timeout_ns:  u64;
     tunnels:            *tunnel.Counters;
     drain_at_ns:        u64;
+    client:             pace.Client;
 }
 
 # a request's head as its protocol read it
@@ -240,6 +249,7 @@ val PHASE_TUNNEL: Phase = 5;
 # ended:          nothing more will come of it
 # far_ended:      the client has ended its side of the stream, which is the same but for
 #                 a request that may open a tunnel
+# open:           the head does not say how long it is
 # discard:        nobody will read the rest
 # mode:           why
 # told:           the wire knows
@@ -250,6 +260,7 @@ rec Inbound {
     taken:            usize;
     ended:            bool;
     far_ended:        bool;
+    open:             bool;
     discard:          bool;
     mode:             body.Mode;
     told:             bool;
@@ -259,6 +270,19 @@ rec Inbound {
     pending_capacity: usize;
     pending_token:    u64;
     next_token:       u64;
+}
+
+# where the bytes of a response lie among all that its connection wrote
+# ---
+# given: how many the connection was given
+# left:  how many of them the host had when it last took some
+# first: how much the connection had written before
+# last:  how much it had by then
+rec Output {
+    given: u64;
+    left:  u64;
+    first: u64;
+    last:  u64;
 }
 
 # the tunnel a request leaves its stream to
@@ -280,6 +304,8 @@ rec Carried {
 #           of the one it has
 # carried:  that tunnel, from just before the head that opens it is sent. nil for none
 # patience: when it is cut. nothing else ends a request for the time it takes
+# pace:     how fast its client is, and when it is waited for
+# output:   where its response went
 # turn_ns:  the time of its latest turn
 pub rec Request {
     entry:             table.Entry[Request];
@@ -300,6 +326,8 @@ pub rec Request {
     scope:             cancel.Scope;
     scope_live:        bool;
     patience:          patience.Patience;
+    pace:              pace.Pace;
+    output:            Output;
     turn_ns:           u64;
     inbound:           Inbound;
     request:           message.Request;
@@ -414,6 +442,7 @@ pub fun borrow[S](wire: *Wire[S], host: *Host, live: *table.Table[Request], id: 
 # gives a borrowed record and its stage back. it is not to be touched after
 pub fun give_back(host: *Host, live: *table.Table[Request], request: *Request) {
     release_stage(request);
+    pace.leave(?request.pace, request.turn_ns);
     val chunk: buffers.Chunk = request.chunk;
     table.remove[Request](live, ?request.entry);
     buffers.source_release(?host.source, host.account, chunk);
@@ -514,18 +543,126 @@ pub fun wants(request: *Request) bool {
         && !body.reader_terminal_state(request.request.body));
 }
 
+# whether a reader of the request's body has nothing to read. the client may say more once
+# its answer has begun, but nobody waits for it before the answer is whole. an open body of
+# a service that lets its requests stand still is silent for as long as the client likes
+fun awaits_body(request: *Request) bool {
+    val inbound: *Inbound = ?request.inbound;
+    if (inbound.pending_token == 0 || inbound.ended || inbound.expectation != expect.NONE
+        || (request.phase != PHASE_SERVING && request.phase != PHASE_SETTLING)) { ret false; }
+    ret !inbound.open || request.patience.limit_ns != 0;
+}
+
+# whether the client keeps the response back: some of it has yet to be written, or it lets
+# none of what is there come
+fun awaits_taker[S](wire: *Wire[S], session: *S, request: *Request) bool {
+    if (request.phase != PHASE_RESPONDING && request.phase != PHASE_SETTLING) { ret false; }
+    if (wire.holds != nil && wire.holds(session, request))                    { ret true; }
+    ret wire.shut != nil && request.stage_offset < request.stage_length
+        && wire.shut(session, request);
+}
+
+# notes what of the request waits for its client, after anything that may have changed it
+fun note_waits[S](wire: *Wire[S], session: *S, request: *Request, now_ns: u64) {
+    val asks: bool = request.live && !request.lost && !request.cancelling && !request.carries;
+    pace.note(?request.pace, asks && awaits_body(request),
+        asks && awaits_taker[S](wire, session, request), now_ns);
+}
+
 # the client took some of the request's answer
-pub fun moved(request: *Request, now: time.Instant) {
-    patience.moved(?request.patience, time.instant_to_nsec(now));
+pub fun moved[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) {
+    val now_ns: u64 = time.instant_to_nsec(now);
+    patience.moved(?request.patience, now_ns);
+    note_waits[S](wire, session, request, now_ns);
 }
 
 # the host took some of it with a write to `socket`, which has counted it
-pub fun left(request: *Request, now: time.Instant) {
-    patience.left(?request.patience, request.host.socket.flow.written, time.instant_to_nsec(now));
+pub fun left[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) {
+    val now_ns: u64 = time.instant_to_nsec(now);
+    request.output.left = request.output.given;
+    request.output.last = request.host.socket.flow.written;
+    patience.left(?request.patience, request.output.last, now_ns);
+    note_waits[S](wire, session, request, now_ns);
+}
+
+# how much of the response its client has
+#
+# the host only says how much it has of all the connection wrote. a connection's only
+# request had all of that to itself. those of many lie among each other, each spread over
+# the stretch from its first byte to its last
+fun taken[S](wire: *Wire[S], session: *S, request: *Request) u64 {
+    if (wire.taken != nil) { ret wire.taken(session, request); }
+    val output: *Output = ?request.output;
+    var has:    u64     = output.last;
+    if (request.host.socket != nil) { hedge_socket.taken(request.host.socket, ?has); }
+    if (has <= output.first)        { ret 0; }
+    if (wire.schedule == nil)       { ret has - output.first; }
+    if (has >= output.last)         { ret output.left; }
+    ret part_of(output.left, has - output.first, output.last - output.first);
+}
+
+# `whole` * `part` / `all`, where `part` is no more than `all`
+fun part_of(whole: u64, part: u64, all: u64) u64 {
+    if (whole >> 32 == 0 && part >> 32 == 0) { ret whole * part / all; }
+    # a stretch this long is cut finely enough by its thousandths
+    ret whole / 1024 * (part / (all / 1024 + 1));
+}
+
+# how fast the request's client is where it is waited for
+pub fun speed_of[S](wire: *Wire[S], session: *S, request: *Request, now_ns: u64) pace.Speed {
+    if (request.pace.answer.waits) { request.pace.answer.moved = taken[S](wire, session, request); }
+    ret pace.slowest_of(?request.pace, now_ns);
+}
+
+# how fast the client is for one of a connection's requests
+pub fun speed_in[S](wire: *Wire[S], session: *S, live: *table.Table[Request], number: u32,
+    now_ns: u64) pace.Speed {
+    val request: *Request = table.find[Request](live, number);
+    if (request == nil) { ret pace.Speed{}; }
+    ret speed_of[S](wire, session, request, now_ns);
+}
+
+# ends the request, which its next turn sees
+# ---
+# why: what its record says of it
+# ret: false for one that is ending already
+pub fun cut(request: *Request, why: call.Cut) bool {
+    if (!request.live || request.lost || request.cancelling || !scope_active(?request.scope)) {
+        ret false;
+    }
+    request.pace.ending = true;
+    call.note_cut(?request.active_call, why);
+    cancel.cancel(?request.scope);
+    ret true;
+}
+
+# ends one of a connection's requests
+pub fun cut_one(live: *table.Table[Request], number: u32, why: call.Cut) {
+    val request: *Request = table.find[Request](live, number);
+    if (request != nil && cut(request, why)) { table.ready[Request](live, ?request.entry); }
+}
+
+# ends every request of a connection
+# ---
+# ret: how many had not ended yet
+pub fun cut_all(live: *table.Table[Request], why: call.Cut) usize {
+    var count: usize                 = 0;
+    var entry: *table.Entry[Request] = table.first[Request](live);
+    for (entry != nil) {
+        if (cut(entry.record, why)) {
+            table.ready[Request](live, entry);
+            count = count + 1;
+        }
+        entry = table.next[Request](entry);
+    }
+    ret count;
 }
 
 # some of the response was given to a connection that writes it when it can
-fun handed(request: *Request) {
+# ---
+# count: how many bytes of its body
+fun handed(request: *Request, count: usize) {
+    request.output.given = request.output.given + count::u64;
     if (request.host.socket != nil) { patience.handed(?request.patience, request.turn_ns); }
 }
 
@@ -627,7 +764,8 @@ fun end_loan[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     inbound.loan = none;
     if (inbound.taken != 0) {
         val taken: usize = inbound.taken;
-        inbound.taken = 0;
+        inbound.taken              = 0;
+        request.pace.inbound.moved = request.pace.inbound.moved + taken::u64;
         if (!wire.credit(session, request, taken)) { ret TURN_FAILED; }
     }
     if (inbound.discard && !inbound.told && !request.carries) {
@@ -650,6 +788,7 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
     val generation: u64            = head.generation;
     request.host       = host;
     request.generation = generation;
+    request.pace       = pace.make(?host.client, head.number);
 
     # a scope's deadline cannot be put off, so the scope has none and is timed out when the
     # request's patience is over
@@ -666,6 +805,7 @@ pub fun open[S](wire: *Wire[S], session: *S, request: *Request, host: *Host, hea
     if (sel head.framing.bytes) { bodied = head.framing.bytes != 0; }
     inbound.ended     = head.ended || request.carries;
     inbound.far_ended = head.ended;
+    inbound.open      = !taken.known;
     inbound.reuse     = wire.reuse;
     if (!head.begun) {
         inbound.expectation = expect.of_request(head.version, ?head.fields, bodied);
@@ -816,6 +956,7 @@ fun begin_response[S](wire: *Wire[S], session: *S, request: *Request) Turn {
         ret reset_response[S](wire, session, request);
     }
     if (request.sent_fields.items == nil) { request.sent_fields = response.fields; }
+    if (request.host.socket != nil)       { request.output.first = request.host.socket.flow.written; }
     settle_expectation[S](wire, session, request);
     var told: Turn = TURN_WAITS;
     if (go_ahead[S](wire, session, request, ?told)) { ret told; }
@@ -847,7 +988,7 @@ fun begin_response[S](wire: *Wire[S], session: *S, request: *Request) Turn {
         ret begin_response[S](wire, session, request);
     }
     if (sent != SENT_TAKEN) { ret of_sent(sent); }
-    handed(request);
+    handed(request, 0);
 
     request.phase = PHASE_RESPONDING;
     if (ends || request.carries) { request.phase = PHASE_SETTLING; }
@@ -905,7 +1046,7 @@ fun send_piece[S](wire: *Wire[S], session: *S, request: *Request) Turn {
             && !call.records_sent(?request.active_call)) {
             val sent: Sent = wire.file(session, request);
             if (sent == SENT_FAILED) { ret reset_response[S](wire, session, request); }
-            if (sent == SENT_TAKEN)  { handed(request); }
+            if (sent == SENT_TAKEN)  { handed(request, 0); }
             if (sent != SENT_NONE)   { ret of_sent(sent); }
         }
         val filled: Turn = fill_stage[S](wire, session, request);
@@ -921,7 +1062,7 @@ fun send_piece[S](wire: *Wire[S], session: *S, request: *Request) Turn {
             request.stage_length - request.stage_offset);
         if (offered.sent == SENT_FAILED) { ret reset_response[S](wire, session, request); }
         request.stage_offset = request.stage_offset + offered.count;
-        if (offered.count != 0)         { handed(request); }
+        if (offered.count != 0)         { handed(request, offered.count); }
         if (offered.sent != SENT_TAKEN) { ret of_sent(offered.sent); }
         schedule[S](wire, session, request, true);
         ret TURN_MOVED;
@@ -935,7 +1076,7 @@ fun end_response[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     val sent: Sent = wire.end(session, request);
     if (sent == SENT_FAILED) { ret reset_response[S](wire, session, request); }
     if (sent != SENT_TAKEN)  { ret of_sent(sent); }
-    handed(request);
+    handed(request, 0);
     request.phase = PHASE_SETTLING;
     schedule[S](wire, session, request, false);
     ret TURN_MOVED;
@@ -1099,7 +1240,7 @@ fun cut_tunnel[S](wire: *Wire[S], session: *S, request: *Request) Turn {
 # has the time of one to leave
 fun end_tunnel[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
     leave_tunnel(request);
-    moved(request, now);
+    patience.moved(?request.patience, time.instant_to_nsec(now));
     request.phase = PHASE_SETTLING;
     if (request.carried.channel.shut) { ret TURN_MOVED; }
     request.phase = PHASE_RESPONDING;
@@ -1261,6 +1402,7 @@ pub fun finalize[S](wire: *Wire[S], session: *S, request: *Request) bool {
 # ---
 # ret: GONE, or RETRIES while something still holds a part of it
 pub fun release[S](wire: *Wire[S], session: *S, request: *Request) Turn {
+    pace.leave(?request.pace, request.turn_ns);
     val finalized: bool = finalize[S](wire, session, request);
     if (!release_tunnel(request)) { request.host.release_failed = true; }
     release_stage(request);
@@ -1309,7 +1451,7 @@ fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Insta
             if (said == TURN_GONE || said == TURN_FAILED) { ret said; }
             # its answer has the time a request has from the start
             if (!request.parked) {
-                moved(request, now);
+                patience.moved(?request.patience, time.instant_to_nsec(now));
                 ret said;
             }
         }
@@ -1337,6 +1479,12 @@ fun take_step[S](wire: *Wire[S], session: *S, request: *Request, now: time.Insta
 # ret: where it is left. a request that is GONE or RETRIES has ended its exchange
 pub fun turn[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
     request.turn_ns = time.instant_to_nsec(now);
+    val left_at: Turn = take_turn[S](wire, session, request, now);
+    if (left_at != TURN_GONE) { note_waits[S](wire, session, request, request.turn_ns); }
+    ret left_at;
+}
+
+fun take_turn[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instant) Turn {
     begin_loan[S](wire, session, request);
     take_body(request, now);
     val stepped: Turn = take_step[S](wire, session, request, now);
@@ -1358,6 +1506,14 @@ pub fun send[S](wire: *Wire[S], session: *S, request: *Request, now: time.Instan
         ret TURN_WAITS;
     }
     request.turn_ns = time.instant_to_nsec(now);
+    val left_at: Turn = send_loaned[S](wire, session, request);
+    if (left_at != TURN_GONE) { note_waits[S](wire, session, request, request.turn_ns); }
+    ret left_at;
+}
+
+# sends the next piece with what has come of the request's body at hand, which it may be
+# made of
+fun send_loaned[S](wire: *Wire[S], session: *S, request: *Request) Turn {
     begin_loan[S](wire, session, request);
     val stepped: Turn = send_piece[S](wire, session, request);
     if (stepped == TURN_GONE || stepped == TURN_FAILED) { ret stepped; }

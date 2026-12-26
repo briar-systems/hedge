@@ -550,6 +550,16 @@ already serves can finish:
   is a QUIC handshake, which has a deadline of its own. HTTP/2 and HTTP/3 clients
   are sent GOAWAY. This happens only while clients ask to be let in, whatever else
   on the host uses its memory.
+- Where that doesn't free enough, the requests whose clients are the slowest are ended,
+  the slowest first and none whose client is faster than all of them are on the whole. A
+  client's speed is the bytes of the request's body it sent, or of the answer it took,
+  over the time in which it was the one waited for. Time that the service, an upstream or
+  the disk takes doesn't count, neither does a stream with nothing to send, and a
+  WebSocket isn't judged at all. A client has to have been waited for half a second before
+  it is. Requests that share a connection share its time, so taking many answers at once
+  does not make a client slow, and leaving one of them aside does. Over HTTP/2 and HTTP/3
+  one stream is reset where that frees enough, and otherwise the connection is closed with
+  everything on it.
 - A new connection is admitted only while it leaves an eighth of `memory_bytes`,
   or what is said above of the host's memory. The rest is headroom for open
   connections. A refused TCP connection is closed, and a refused QUIC one is told
@@ -566,8 +576,12 @@ already serves can finish:
 `hedge_memory_timeouts_total` report each lane, labelled `lane`.
 `hedge_connections_closed_memory_total` counts the waiting connections closed to
 make room and `hedge_connections_refused_memory_total` the refused ones, TCP and
-QUIC. While a worker refuses, it logs a `memory_exhausted` error at most once a
-second, with the `connections` and `requests` it refused since the last one.
+QUIC. `hedge_requests_closed_memory_total` counts the requests ended because their
+clients were slow, with those that shared a connection with one. While a worker
+refuses or ends requests, it logs a `memory_exhausted` error at most once a second,
+with the `connections` and `requests` it refused since the last one and the
+`closed_requests` it ended. Each of those is also logged as a failed request with
+`code = "memory_exhausted"`.
 `memory_bytes` in it is the most hedge could come to use, as configured or as the
 host says.
 
@@ -598,6 +612,12 @@ kind = "proxy"
 upstream = "127.0.0.1:9000"
 request_ms = 0
 ```
+
+With `request_ms = 0` a body that doesn't state its length may be silent for as long as its
+client likes, and hedge doesn't take that for a slow client when
+[memory runs short](#connection-memory). A body with a `content-length` still has to come,
+and a client that doesn't take what there is of its answer is slow whatever the service's
+time is.
 
 A connection to an upstream that is not made, or over HTTP/2 not spoken on, within
 `server.timeouts.handshake_ms` is given up whatever the service's time is.
@@ -1112,7 +1132,7 @@ A record is one line, as logfmt or, with `log_format = "json"`, as a JSON object
 
 Log records use bounded structured fields and an atomic sink contract. Queued sinks must use exactly `log_queue_depth` caller-owned slots, must reject or drop on overload, and must provide a shutdown flush operation. Request progress never accepts a blocking overload policy, so a record that finds the queue full is lost. At 165,000 requests a second, all the test machine could answer, the default of 512 slots lost up to 0.2% of the records, 256 lost 1% to 2% and 1024 lost none. A slot is 8 KiB, and takes memory from the first time a record uses it: about 2 MiB more for every 256 slots. `log_record_bytes` is at most 8192, and at least 15 for logfmt or 19 for JSON. A longer record keeps the leading fields that fit and ends with `truncated` set to true.
 
-`metric_series` is how many series the process holds, which must cover at least the 53 built-in series. A series takes memory when it is registered, about 200 bytes, its name and its labels. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, and one past it is refused (see [Telemetry](HOSTING.md#telemetry)). A series has as many labels, of any length, and as many histogram buckets as its application gives it.
+`metric_series` is how many series the process holds, which must cover at least the 54 built-in series. A series takes memory when it is registered, about 200 bytes, its name and its labels. With more than one worker hedge adds its handoff series on top, one per worker and one more, so they never take from `metric_series`. Hosted applications register their series from the rest, and one past it is refused (see [Telemetry](HOSTING.md#telemetry)). A series has as many labels, of any length, and as many histogram buckets as its application gives it.
 
 Each background task (see [Background tasks](HOSTING.md#background-tasks)) is reported under a `task` label naming it, read from its report as `/metrics` streams, so these series take nothing from `metric_series`: `hedge_task_runs_total{outcome,task}` (`completed`, `failed`, `abandoned`, the last counting runs cut at the drain deadline), `hedge_task_coalesced_total` (triggers that joined a run already queued), `hedge_task_running` and `hedge_task_queued` (1 or 0), `hedge_task_last_duration_ns` and `hedge_task_max_duration_ns`, `hedge_task_last_success_age_ns` (how long ago the last completed run ended, absent until one has), and `hedge_task_snapshots_published_total` (the sequence of the task's current snapshot).
 
