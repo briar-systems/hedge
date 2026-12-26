@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- An HTTP/2 answer is ended when its last byte uses up the client's window (#679). hedge waited for more of a window that the end doesn't need, so a client that granted just the length of the answer waited until the request timed out. The same held for trailers, and for a request's body sent to an HTTP/2 upstream.
 - A route path with more than 8 parameters answers its requests (#672). Every one of them failed with a 500, and a path with more than 16 was refused as not valid.
 - What a hosted application says of a failed start, reload or stop is printed whole (#672). It was cut at 127 bytes.
 - A proxied request always tells its upstream who asked for what. `Forwarded` was left out where it was longer than 255 bytes, as it is with a long host name (#672).
