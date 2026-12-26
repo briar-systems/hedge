@@ -11,6 +11,7 @@
 # session rather than to a pool of concurrent attempts.
 
 use ac: acme.client;
+use acme.identifier;
 use acme.jose;
 use acme.nonce;
 use acme.problem;
@@ -18,9 +19,11 @@ use crypto.contracts;
 use fetch.client;
 use hedge.acme.keys;
 use hedge.clock;
+use hedge.storage;
 use http.core.field;
 use http.core.retry_after;
 use A: std.allocator;
+use std.allocator.arena;
 use std.allocator.page;
 use std.chrono.time;
 use io_error:   std.io.error;
@@ -39,39 +42,69 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.view;
 
+# nonces kept for the requests to come, of which one is in flight at a time
 pub val NONCE_SLOTS:        usize = 4;
-pub val MAX_NONCE_BYTES:    usize = 128;
-pub val DIRECTORY_BYTES:    usize = 4096;
-pub val CAA_ITEMS:          usize = 8;
-pub val SCRATCH_BYTES:      usize = 32768;
-pub val WORK_BYTES:         usize = 8192;
-pub val WIRE_BYTES:         usize = 16384;
-pub val PROBLEM_BYTES:      usize = 4096;
-pub val SUBPROBLEMS:        usize = 8;
-pub val MAX_URL_BYTES:      usize = 512;
 pub val MAX_NONCE_ATTEMPTS: usize = 4;
 
-# hedge's own ceilings rather than the library defaults. a server does not get
-# to discover at runtime that one certificate renewal wants a megabyte of json
-# scratch, so every bound here is one this process already reserved.
-pub fun limits() ac.Limits {
-    var value: ac.Limits;
-    value.max_request_bytes        = WIRE_BYTES;
-    value.max_response_bytes       = 65536;
-    value.max_problem_bytes        = PROBLEM_BYTES;
-    value.max_nonce_bytes          = MAX_NONCE_BYTES;
-    value.max_url_bytes            = MAX_URL_BYTES;
-    value.max_json_scratch         = SCRATCH_BYTES;
-    value.max_json_depth           = 16;
-    value.max_json_values          = 2048;
-    value.max_json_key_bytes       = 64;
-    value.max_json_key_comparisons = 16384;
-    value.max_caa_identities       = CAA_ITEMS;
-    value.max_problem_subproblems  = SUBPROBLEMS;
-    value.max_bad_nonce_retries    = 3;
-    value.request_timeout_ns       = 30000000000;
-    value.response_fields          = field.limits(64, 16384, 128, 4096);
+# the fields a request's head carries beside its url
+val HEAD_FIELDS_BYTES: usize = 4096;
+# the members of a JWS and of its protected header around their values
+val JWS_FRAME_BYTES: usize = 512;
+# an identifier in a response, around its name
+val IDENTIFIER_FRAME_BYTES: usize = 64;
+# the values and the keys of a response that each name brings
+val VALUES_PER_NAME: usize = 8;
+
+# what a conversation's requests and their responses have to hold
+# ---
+# names:         how many names it is about
+# url_bytes:     the length of the directory's url
+# payload_bytes: the longest payload a request of it carries
+pub rec Shape {
+    names:         usize;
+    url_bytes:     usize;
+    payload_bytes: usize;
+}
+
+fun most(first: usize, second: usize) usize {
+    if (first > second) { ret first; }
+    ret second;
+}
+
+fun encoded_bytes(length: usize) usize {
+    ret length / 3 * 4 + 4;
+}
+
+# the longest request of a conversation, signed, and room enough to sign it in
+fun signed_bytes(shape: Shape, configured: ac.Limits) usize {
+    # the url, the account's url, the nonce and, for a new account, its key
+    val header: usize = 2 * configured.max_url_bytes + configured.max_nonce_bytes +
+        jose.MAX_JWK_BYTES + JWS_FRAME_BYTES;
+    ret jose.MAX_JWK_BYTES + header + encoded_bytes(header) + encoded_bytes(shape.payload_bytes)
+        + 2 * jose.MAX_SIGNATURE_BYTES + JWS_FRAME_BYTES;
+}
+
+# what an authority may answer: mach-acme's own guards against it, raised where a
+# conversation's names need more. none of it is memory until an answer fills it
+pub fun limits(shape: Shape) ac.Limits {
+    var value: ac.Limits = ac.limits_default();
+    value.max_url_bytes     = most(value.max_url_bytes, shape.url_bytes);
+    value.max_request_bytes = signed_bytes(shape, value);
+    # an order answers each name with its identifier and an authorization's url
+    value.max_response_bytes = most(value.max_response_bytes, shape.names *
+        (identifier.MAX_DNS_BYTES + IDENTIFIER_FRAME_BYTES + value.max_url_bytes));
+    value.max_json_scratch         = most(value.max_json_scratch, value.max_response_bytes);
+    value.max_json_values          = most(value.max_json_values, shape.names * VALUES_PER_NAME);
+    value.max_json_key_comparisons = most(value.max_json_key_comparisons,
+        shape.names * VALUES_PER_NAME * VALUES_PER_NAME);
+    # a problem may name each of them
+    value.max_problem_subproblems = most(value.max_problem_subproblems, shape.names);
     ret value;
+}
+
+# the head of any request of a conversation
+pub fun head_bytes(configured: ac.Limits) usize {
+    ret configured.max_url_bytes + HEAD_FIELDS_BYTES;
 }
 
 pub def Status: u8;
@@ -92,25 +125,24 @@ pub val WAIT:          State = 7;
 pub val READY:         State = 8;
 pub val BROKEN:        State = 9;
 
+# one conversation, over buffers that are in its owner's region
 pub rec Session {
-    protocol:    ac.Client;
-    memory:      nonce.Memory;
-    slots:       [NONCE_SLOTS]nonce.Slot;
-    nonce_bytes: [512]u8;
-    configured:  ac.Limits;
+    protocol:   ac.Client;
+    memory:     nonce.Memory;
+    slots:      [NONCE_SLOTS]nonce.Slot;
+    configured: ac.Limits;
 
-    directory:         ac.Directory;
-    directory_bytes:   [DIRECTORY_BYTES]u8;
-    caa:               [CAA_ITEMS]view.View;
-    directory_url:     [MAX_URL_BYTES]u8;
-    directory_url_len: usize;
-    discovered:        bool;
+    directory:       ac.Directory;
+    directory_bytes: *u8;
+    caa:             *view.View;
+    directory_url:   view.View;
+    discovered:      bool;
 
-    scratch:       [SCRATCH_BYTES]u8;
-    work:          [WORK_BYTES]u8;
-    wire:          [WIRE_BYTES]u8;
-    problem_bytes: [PROBLEM_BYTES]u8;
-    subproblems:   [SUBPROBLEMS]problem.Subproblem;
+    scratch:       *u8;
+    work:          *u8;
+    wire:          *u8;
+    problem_bytes: *u8;
+    subproblems:   *problem.Subproblem;
 
     signed:         ac.SignedRequest;
     nonce_attempts: usize;
@@ -123,16 +155,16 @@ pub rec Session {
     live:         bool;
 }
 
-fun storage(session: *Session) ac.DirectoryStorage {
-    ret ac.DirectoryStorage{data: ?session.directory_bytes[0],
-        capacity:     DIRECTORY_BYTES, caa_items: ?session.caa[0],
-        caa_capacity: CAA_ITEMS};
+fun directory_storage(session: *Session) ac.DirectoryStorage {
+    ret ac.DirectoryStorage{data: session.directory_bytes,
+        capacity:     session.configured.max_response_bytes, caa_items: session.caa,
+        caa_capacity: session.configured.max_caa_identities};
 }
 
 fun problem_storage(session: *Session) ac.ProblemStorage {
-    ret ac.ProblemStorage{data: ?session.problem_bytes[0],
-        capacity:            PROBLEM_BYTES, subproblems: ?session.subproblems[0],
-        subproblem_capacity: SUBPROBLEMS};
+    ret ac.ProblemStorage{data: session.problem_bytes,
+        capacity:            session.configured.max_problem_bytes, subproblems: session.subproblems,
+        subproblem_capacity: session.configured.max_problem_subproblems};
 }
 
 fun fail(session: *Session, cause: problem.Error) Status {
@@ -152,26 +184,36 @@ pub rec Link {
     exchange: *client.Exchange;
 }
 
-pub fun make(session: *Session, directory_url: view.View) Status {
-    if (session == nil || directory_url.data == nil
-        || directory_url.len == 0 || directory_url.len > MAX_URL_BYTES) {
-        ret INVALID;
-    }
-    session.live       = false;
-    session.discovered = false;
-    session.state      = IDLE;
-    session.failure    = problem.none();
-    session.configured = limits();
-    var i: usize = 0;
-    for (i < directory_url.len) {
-        session.directory_url[i] = directory_url.data[i];
-        i                        = i + 1;
-    }
-    session.directory_url_len  = directory_url.len;
+# starts a conversation with the authority at `directory_url`
+# ---
+# region:        where its buffers go, which outlives it
+# directory_url: borrowed
+pub fun make(session: *Session, region: *arena.Arena, directory_url: view.View,
+    shape: Shape) Status {
+    if (session == nil || region == nil || directory_url.data == nil
+        || directory_url.len == 0) { ret INVALID; }
+    session.live               = false;
+    session.discovered         = false;
+    session.state              = IDLE;
+    session.failure            = problem.none();
+    session.configured         = limits(shape);
+    session.directory_url      = directory_url;
     session.memory.initialized = false;
+    val configured:  *ac.Limits = ?session.configured;
+    val nonce_bytes: usize      = NONCE_SLOTS * configured.max_nonce_bytes;
+    var nonces:      *u8;
+    if (!storage.region_room[u8](region, nonce_bytes, ?nonces)
+        || !storage.region_room[u8](region, configured.max_response_bytes,
+        ?session.directory_bytes)
+        || !storage.region_room[view.View](region, configured.max_caa_identities, ?session.caa)
+        || !storage.region_room[u8](region, configured.max_json_scratch, ?session.scratch)
+        || !storage.region_room[u8](region, configured.max_request_bytes, ?session.work)
+        || !storage.region_room[u8](region, configured.max_request_bytes, ?session.wire)
+        || !storage.region_room[u8](region, configured.max_problem_bytes, ?session.problem_bytes)
+        || !storage.region_room[problem.Subproblem](region, configured.max_problem_subproblems,
+        ?session.subproblems)) { ret FAILED; }
     val prepared: problem.Error = nonce.init_memory(?session.memory,
-        ?session.slots[0], NONCE_SLOTS, ?session.nonce_bytes[0], 512,
-        MAX_NONCE_BYTES);
+        ?session.slots[0], NONCE_SLOTS, nonces, nonce_bytes, configured.max_nonce_bytes);
     if (problem.failed(prepared)) { ret FAILED; }
     var pool:    nonce.Pool    = nonce.pool(?session.memory);
     val started: problem.Error = ac.init(?session.protocol, ?pool,
@@ -187,10 +229,6 @@ pub fun release(session: *Session) bool {
     nonce.release_memory(?session.memory);
     session.live = false;
     ret true;
-}
-
-pub fun directory_view(session: *Session) view.View {
-    ret view.view(?session.directory_url[0], session.directory_url_len);
 }
 
 pub fun discovered(session: *Session) bool {
@@ -237,7 +275,12 @@ pub fun request(session: *Session) *ac.SignedRequest {
 }
 
 pub fun scratch(session: *Session) *u8 {
-    ret ?session.scratch[0];
+    ret session.scratch;
+}
+
+# the limits the conversation holds the authority to
+pub fun limits_of(session: *Session) ac.Limits {
+    ret session.configured;
 }
 
 # sends the request the caller has already initialized. every byte it points
@@ -306,8 +349,8 @@ fun sign(session: *Session, key: *keys.Key) Status {
     val operation: jose.Operation = ac.prepare_signed(?session.protocol,
         ?session.signed, keys.signer(key), keys.private_key(key),
         jose.no_entropy(),
-        contracts.Buffer{data: ?session.work[0], capacity: WORK_BYTES},
-        contracts.Buffer{data: ?session.wire[0], capacity: WIRE_BYTES});
+        contracts.Buffer{data: session.work, capacity: session.configured.max_request_bytes},
+        contracts.Buffer{data: session.wire, capacity: session.configured.max_request_bytes});
     if (problem.failed(operation.error)) {
         if (session.signed.state == ac.REQUEST_NEEDS_NONCE) {
             ret needs_nonce(session);
@@ -330,7 +373,7 @@ pub fun poll(session: *Session, link: *Link, key: *keys.Key,
     if (session.state == IDLE)   { ret INVALID; }
 
     if (session.state == DISCOVER_SEND) {
-        ret send(session, link, ac.discovery_request(directory_view(session),
+        ret send(session, link, ac.discovery_request(session.directory_url,
             session.configured), now, DISCOVER_WAIT);
     }
     if (session.state == DISCOVER_WAIT) {
@@ -341,7 +384,7 @@ pub fun poll(session: *Session, link: *Link, key: *keys.Key,
         }
         val parsed: problem.Error = ac.parse_directory(
             answer(link), session.configured,
-            ?session.scratch[0], SCRATCH_BYTES, storage(session),
+            session.scratch, session.configured.max_json_scratch, directory_storage(session),
             ?session.directory);
         client.finish(link.exchange);
         if (problem.failed(parsed)) { ret fail(session, parsed); }
@@ -380,7 +423,7 @@ pub fun poll(session: *Session, link: *Link, key: *keys.Key,
         session.answer = answer(link);
         val decision: ac.Decision = ac.accept_signed_response(
             ?session.protocol, ?session.signed, session.answer,
-            ?session.scratch[0], SCRATCH_BYTES, problem_storage(session));
+            session.scratch, session.configured.max_json_scratch, problem_storage(session));
         if (decision.action == ac.ACTION_COMPLETE) {
             session.state = READY;
             ret OK;
@@ -422,6 +465,7 @@ rec Harness {
     exchange: client.Exchange;
     link:     Link;
     session:  Session;
+    memory:   arena.Arena;
     url:      [64]u8;
     reply:    [512]u8;
 }
@@ -533,7 +577,10 @@ test discovery__directory_over_a_socket {
         tcp.listener_close(?server);
         ret 5;
     }
-    if (make(?harness.session, harness_url(?harness)) != OK) {
+    harness.memory = storage.no_region();
+    storage.renew_region(?harness.memory);
+    if (make(?harness.session, ?harness.memory, harness_url(?harness),
+        Shape{names: 1, url_bytes: 24, payload_bytes: 512}) != OK) {
         tcp.listener_close(?server);
         ret 13;
     }
@@ -607,6 +654,7 @@ test discovery__directory_over_a_socket {
         && client.shutdown(?harness.client) == client.OK;
     keys.destroy(?account);
     harness_release(?harness);
+    arena.dnit(?harness.memory);
     if (!destroyed) { ret 16; }
     ret 0;
 }

@@ -877,10 +877,12 @@ service = "acme"
 `[acme]` holds the account: the authority, how it is trusted, the contact,
 where state is stored, and `renew_before`. Each `[acme.certificate.<id>]`
 table declares one managed certificate with its `names`, `challenge` and
-`listener`, and a certificate covers up to eight names, since the messages
-that obtain it have buffers of a fixed size. For the same reason `directory`
-and `contact` have at most 511 bytes and `storage` at most 384. `names`, `challenge` and `listener` directly in `[acme]`
-are refused with a message naming the table. `storage` is a
+`listener`. A certificate covers as many names as it lists, and the authority
+has the last word on how many it accepts: Let's Encrypt takes 100. Each name is
+listed once. `storage` has at most 3712 bytes, which leaves room for its files in the longest path the kernel takes.
+What an issuance works in is sized by the names it is for, and is given back
+once the certificate is issued or the attempt has failed. `names`, `challenge`
+and `listener` directly in `[acme]` are refused with a message naming the table. `storage` is a
 directory the process owns: it is created with owner-only permissions and every
 file in it, including every private key, is written owner-only and replaced
 atomically. Every key file hedge reads back from it goes through the same
@@ -953,7 +955,7 @@ The counters and the timestamp start over when the process does.
 
 `renew_before` is the lead, in seconds, before expiry at which each certificate
 is renewed. It defaults to thirty days, which suits the ninety-day certificates
-public authorities issue, and is bounded at one year.
+public authorities issue.
 
 `challenge` selects `http-01` (the default), `dns-01`, or `tls-alpn-01`.
 
