@@ -4,7 +4,7 @@ hedge hosts applications in-process. A hosted application is Mach code linked in
 
 This document is the **host contract**: the part of hedge's public surface a hosted application, or a binding that adapts a framework to hedge, may depend on. It says which items the contract is made of, what hedge promises about each, and what it asks of the code it hosts. Anything it does not name is internal to hedge, even when it is declared `pub`.
 
-This is **host contract version 3.0**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)), version 2.1 tells a tunnel's owner when hedge is done with it ([Upgrades](#upgrades)), version 2.2 opens tunnels on HTTP/2 and HTTP/3 streams ([Upgrades](#upgrades)), and version 3.0 lets a request go on for as long as it moves, so its deadline does too ([Moving from version 2](#moving-from-version-2)).
+This is **host contract version 4.0**. Version 1.1 added the outbound HTTPS client ([Outbound HTTPS](#outbound-https)), version 1.2 added background tasks ([Background tasks](#background-tasks)), version 1.3 reported where the listeners bound ([Where the listeners bound](#where-the-listeners-bound)), version 1.4 let a handler upgrade its connection ([Upgrades](#upgrades)), version 1.5 added secrets for hosted code ([Secrets](#secrets)), version 1.6 added an application's settings and the lifecycle's reload step ([Settings](#settings)), version 1.7 added logs, metrics and health checks from hosted code ([Telemetry](#telemetry)), version 2.0 leaves the HTTP client, wakers and time conversions to the projects that own them ([Moving from version 1](#moving-from-version-1)), version 2.1 tells a tunnel's owner when hedge is done with it ([Upgrades](#upgrades)), version 2.2 opens tunnels on HTTP/2 and HTTP/3 streams ([Upgrades](#upgrades)), version 3.0 lets a request go on for as long as it moves, so its deadline does too ([Moving from version 2](#moving-from-version-2)), and version 4.0 holds secrets, names and what an application registers to no fixed number ([Moving from version 3](#moving-from-version-3)).
 
 ## Roles
 
@@ -52,14 +52,14 @@ Of these records, a program writes the fields of `Spec`, `Options` and `Resolver
 
 **`hedge.secret`: secrets for hosted code** (see [Secrets](#secrets))
 
-- borrowing: `Source`, `source`, `borrow`, `UseFun`, `Borrow` and its values (`BORROW_OK`, `BORROW_MISSING`, `BORROW_REFUSED`, `BORROW_INVALID`), `name_valid`, `MAX_SECRET_BYTES`, `MAX_NAME_BYTES`
-- providers: `Provider`, `ProvideFun`, `Providers`, `no_providers`, `register_provider`, `unregister_provider`, `MAX_PROVIDERS`
+- borrowing: `Source`, `source`, `borrow`, `UseFun`, `Borrow` and its values (`BORROW_OK`, `BORROW_MISSING`, `BORROW_REFUSED`, `BORROW_INVALID`, `BORROW_NO_MEMORY`), `name_valid`
+- providers: `Provider`, `ProvideFun`, `Providers`, `no_providers`, `register_provider`, `unregister_provider`
 
 Of these records, a program writes the fields of `Provider`. `Source` and `Providers` are hedge's.
 
 **`hedge.settings`: an application's settings** (see [Settings](#settings))
 
-- `Source`, `source`, `View`, `current`, `key_valid`, `MAX_KEY_BYTES`
+- `Source`, `source`, `View`, `current`, `key_valid`
 - reading: `read`, `Read`, `read_integer`, `read_float`, `read_boolean`, `Kind` and its values (`KIND_STRING`, `KIND_INTEGER`, `KIND_FLOAT`, `KIND_BOOLEAN`, `KIND_ARRAY`, `KIND_TABLE`, `KIND_SECRET`), `Status` and its values (`READ_FOUND`, `READ_MISSING`, `READ_TOO_LARGE`, `READ_INVALID`, `READ_SECRET`, `READ_MISMATCH`)
 
 Of these records, a program reads the fields of `Read`. `Source` and `View` are hedge's.
@@ -334,9 +334,9 @@ if (secret.borrow(site, view.view("database", 8), connect, (?db)::ptr) != secret
 
 **Scope.** A `Source` names one registered application, and a borrow through it reaches that application's grants and no other's. A name that is not granted to it is `BORROW_MISSING`, whether or not another application holds one by that name, so two applications may use the same name for different secrets. `source` refuses a name the registry does not hold.
 
-**Borrowing.** `borrow(source, name, use, use_ctx)` copies the secret into secret-typed scratch storage, hands it to `use` as `contracts.SecretBytes` for that call only, and clears the storage once `use` returns. `use` answers whether it could use the secret, and a `false` is `BORROW_REFUSED`. A name that is not 1 to `MAX_NAME_BYTES` printable characters without spaces is `BORROW_INVALID`, and so is every borrow before the process has started or after it has stopped. Any thread may borrow, a handler, a lifecycle step or a task, and a borrow never waits on anything but a short lock, since the secret was resolved before its generation was published.
+**Borrowing.** `borrow(source, name, use, use_ctx)` copies the secret into secret-typed scratch storage, hands it to `use` as `contracts.SecretBytes` for that call only, and clears the storage once `use` returns. `use` answers whether it could use the secret, and a `false` is `BORROW_REFUSED`. A name that is empty, or not printable characters without spaces, is `BORROW_INVALID`, and so is every borrow before the process has started or after it has stopped. Any thread may borrow, a handler, a lifecycle step or a task, `BORROW_NO_MEMORY` says that there was none for the copy, and a borrow never waits on anything but a short lock, since the secret was resolved before its generation was published.
 
-**Secret-typed end to end.** A secret lives in secret-welded memory from the time it is resolved to the time it is cleared, and hosted code sees it only as `^u8`. A `file` secret is read straight into that memory. `os` and `application` secrets come from a `Provider`, whose `provide(ctx, provider, key, output, capacity)` writes the secret the configuration names by `provider` and `key` into secret `output` and returns its length, or -1 for none. A provider mentions a secret in its callback type, so it cannot be erased to `ptr`: the embedding program registers it with `register_provider` into a bounded table (`MAX_PROVIDERS`), and hands hedge the public `Providers` handle in `composition.Options.providers`. `unregister_provider` is refused while hedge is resolving through it. A secret leaves secret-typed memory only where its consumer declassifies it (`:>`) into its own sink, as `client.secret_header` does for a request header, and the consumer clears that sink.
+**Secret-typed end to end.** A secret lives in secret-welded memory from the time it is resolved to the time it is cleared, and hosted code sees it only as `^u8`. A `file` secret is read straight into that memory. `os` and `application` secrets come from a `Provider`, whose `provide(ctx, provider, key, output, capacity)` writes the secret the configuration names by `provider` and `key` into secret `output` and returns its length, or -1 for none. A secret of `capacity` bytes or more does not fit: the provider returns its length all the same, and is asked once more with room for it. A provider mentions a secret in its callback type, so it cannot be erased to `ptr`: the embedding program registers it with `register_provider`, keeps it where it is until it has unregistered it, and hands hedge the public `Providers` handle in `composition.Options.providers`. `unregister_provider` is refused while hedge is resolving through it. A secret leaves secret-typed memory only where its consumer declassifies it (`:>`) into its own sink, as `client.secret_header` does for a request header, and the consumer clears that sink.
 
 **Generations.** Every configuration generation resolves the secrets it grants before it is published, and a secret that cannot be resolved refuses the generation, at startup or at a reload. A borrow reads the generation the process has published. A reload resolves every grant again, beside the ones borrows read now, and the process switches to them when the reload is published, clearing the ones they replace. A secret rotated at its source therefore reaches hosted code with the next reload, and an application that keeps a copy of one, in a connection it opened with it for instance, renews it when its lifecycle or its own schedule says so.
 
@@ -410,6 +410,15 @@ Any thread may read. A read never waits on anything but a short lock, since a ge
 | `hedge.wake.Waker`, `Posted` | the same names in `std.io.wake` |
 | `wake.wake` and `wake.post`, which answer a `bool` | the same calls, which answer an `err` |
 | `clock.to_ns`, `clock.from_ns` | `time.instant_to_nsec`, `time.instant_from_nsec` from `std.chrono.time` |
+
+## Moving from version 3
+
+hedge no longer holds hosted code to numbers of its own, so the constants that stated them are gone.
+
+- `secret.MAX_SECRET_BYTES`, `secret.MAX_NAME_BYTES`, `secret.MAX_PROVIDERS` and `settings.MAX_KEY_BYTES` are gone. A secret, a grant's name and a setting's key are as long as they are, and any number of providers may be registered.
+- A `Provider` keeps a place in hedge's list while it is registered. Make it with `ctx` and `provide` alone, as before, and keep it where it is until it is unregistered. One that is registered already is refused.
+- A `provide` that finds a secret of `capacity` bytes or more returns its length, and is called again with room for it. It was refused before.
+- `secret.borrow` may answer `BORROW_NO_MEMORY`.
 
 ## Moving from version 2
 

@@ -1274,7 +1274,7 @@ key = "/run/secrets/db"
 database = "db-password"
 ```
 
-`[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, from 1 to 64 printable characters without spaces, and each value names a `[secret]` declaration. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
+`[application.<name>]` is the section of the application registered as `<name>`, and a section for a name the registry does not hold refuses the configuration, at startup or at a reload. Each key of its `secrets` table is the name the application borrows by, printable characters without spaces, and each value names a `[secret]` declaration. Two applications may borrow different secrets under the same name, and neither can borrow the other's.
 
 Every generation resolves the secrets it grants before it is published, into secret-welded memory, and a secret that cannot be resolved refuses the generation.
 
@@ -1304,7 +1304,7 @@ pool = 8
 password = "${SECRET:database}"
 ```
 
-hedge does not interpret the table. It checks that every key can be addressed, as one of up to 128 bytes of dotted segments that are each printable and hold no space or dot, and flattens it: an array's elements sit under their indices (`peers.0`), a table's members under its key (`database.pool`), and a value may be a string, an integer, a float, a boolean, an array or a table. `${ENV:...}` is not expanded inside it. A string that is exactly `${SECRET:name}` refers to the grant `name` in the same application's `secrets` table, and one that names no grant of that application refuses the configuration. A reload hands the application its new settings with its new generation.
+hedge does not interpret the table. It checks that every key can be addressed, as dotted segments that are each printable and hold no space or dot, and flattens it: an array's elements sit under their indices (`peers.0`), a table's members under its key (`database.pool`), and a value may be a string, an integer, a float, a boolean, an array or a table. `${ENV:...}` is not expanded inside it. A string that is exactly `${SECRET:name}` refers to the grant `name` in the same application's `secrets` table, and one that names no grant of that application refuses the configuration. A reload hands the application its new settings with its new generation.
 ## Lightweight behavior
 
 Disabled sections create no worker, timer, cache, or background task. Default configuration does not enable proxying, caching, ACME, admin networking, templates, or application sessions.
