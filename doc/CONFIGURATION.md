@@ -691,6 +691,20 @@ did not. A request with a transfer coding other than `chunked` is answered 501.
   remaining time has passed with no more of the body. That does not count
   against the upstream.
 
+### Proxied trailers
+
+What a client sends behind a request's body, and an upstream behind an answer's,
+is passed on, whichever versions the two speak. gRPC reports the outcome of a call
+that way.
+
+- Fields that concern one connection are left out. The client's `TE: trailers`
+  reaches the upstream, and so does `Trailer`.
+- HTTP/1.1 has a place for trailers only behind a chunked body, and HTTP/1.0 has
+  none. Where there is no place the message goes on without them.
+- A message may have 16 trailers of 8 KiB together. An answer with more breaks off
+  and is logged with `response_trailer_limit`.
+- An answer served from the cache has none.
+
 ### Upstream connections
 
 A `proxy` service keeps the connections it opens to its upstreams in a pool and
@@ -779,6 +793,7 @@ gave, where either said anything.
 | `connection_broken` | The connection broke off, for instance with `connection reset`. |
 | `response_invalid` | Its answer is not in the protocol hedge speaks to it, or can't be passed on. |
 | `response_head_limit` | The head of its answer is past a limit, which a `response_head_refused` record names. |
+| `response_trailer_limit` | What followed the body of its answer is past a limit, see [Proxied trailers](#proxied-trailers). |
 | `response_timed_out` | It had not answered in time, or stopped in the middle of its answer. |
 | `upgrade_invalid` | It agreed to a WebSocket with the wrong key. |
 | `out_of_resources` | hedge had no memory or no descriptor for it. It isn't held against the upstream. |

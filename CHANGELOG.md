@@ -7,6 +7,7 @@
 - **WebSockets open over HTTP/2 and HTTP/3 (#660).** A client may ask for one with an extended `CONNECT` (RFC 8441, RFC 9220), which hedge now says it takes. A `proxy` service asks its upstream for an ordinary HTTP/1.1 upgrade, so nothing changes for the upstream, and there is nothing to configure. Each WebSocket is one stream among the connection's others, and a slow one holds up no other. Timeouts, drains, metrics and memory limits hold as they do over HTTP/1.1. See [WebSockets](doc/CONFIGURATION.md#websockets).
 - Host contract 2.2: `call.tunnel` works for an extended `CONNECT` on HTTP/2 and HTTP/3, with the same `TunnelOwner` (#660). See [Upgrades](doc/HOSTING.md#upgrades).
 - **A `proxy` service can speak HTTP/2 to its upstreams, which gRPC servers need (#657).** Set `upstream_protocol = "h2"` on it. It is cleartext HTTP/2 with prior knowledge. Requests share a connection up to as many as the upstream takes at once, and one the upstream says it never looked at is sent again, a POST as well. See [HTTP/2 upstreams](doc/CONFIGURATION.md#http2-upstreams).
+- Trailers pass through a `proxy` service both ways, between any two versions (#658). They were dropped, and `TE: trailers` with them. See [Proxied trailers](doc/CONFIGURATION.md#proxied-trailers).
 
 ### Changed
 

@@ -92,11 +92,13 @@ pub rec Attempt {
     attempt_scope:    cancel.Scope;
     scope_live:       bool;
     outbound:         field.Fields;
-    forwarded:        [forward.MAX_FORWARDED_BYTES]u8;
-    via:              [64]u8;
-    authority:        [128]u8;
-    trace:            trace.Context;
-    traceparent:      [trace.TRACEPARENT_LENGTH + 1]u8;
+    # what follows the request's body, once that has been read
+    trailers:    field.Fields;
+    forwarded:   [forward.MAX_FORWARDED_BYTES]u8;
+    via:         [64]u8;
+    authority:   [128]u8;
+    trace:       trace.Context;
+    traceparent: [trace.TRACEPARENT_LENGTH + 1]u8;
     # the request body in flight: one piece at a time is read into the stage and
     # offered to the link, so the upstream's pace is the client's. a request with
     # no body never claims a stage. the token names a read the client has yet to
@@ -345,6 +347,32 @@ fun let_go(attempt: *Attempt, now: time.Instant) {
 
 # --- response body over the upstream link ---
 
+# take over what followed an answer's body
+# ---
+# source: the upstream's
+# output: the response's
+# ret:    why the answer cannot be passed on with them, NONE where it can
+fun keep_trailers(active: *call.Call, source: *field.Fields, output: *field.Fields) fault.Reason {
+    if (source.len == 0) { ret fault.NONE; }
+    val bytes: *u8 = service.arena_bytes(active, source.bytes + 1);
+    if (bytes == nil || !call.reserve_trailers(active, source.len)) { ret fault.OUT_OF_RESOURCES; }
+    if (!forward.copy_trailers(source, output))                     { ret fault.RESPONSE_TRAILER_LIMIT; }
+
+    var used: usize = 0;
+    var i:    usize = 0;
+    for (i < output.len) {
+        val item: *field.Field = ?output.items[i];
+        memory.raw_copy(?bytes[used], item.name.data, item.name.len);
+        item.name.data = ?bytes[used];
+        used           = used + item.name.len;
+        memory.raw_copy(?bytes[used], item.value.data, item.value.len);
+        item.value.data = ?bytes[used];
+        used            = used + item.value.len;
+        i               = i + 1;
+    }
+    ret fault.NONE;
+}
+
 # the bytes are the link's until they are read, and it goes once there are none left to
 # come. a head those bytes follow has been written by then
 fun upstream_read(context: ptr, output: *u8, capacity: usize, trailers: *field.Fields) body.Progress {
@@ -360,6 +388,12 @@ fun upstream_read(context: ptr, output: *u8, capacity: usize, trailers: *field.F
     if (produced != 0) { ret body.data(produced); }
 
     if (link.answer_taken(exchange)) {
+        # they are the link's, and leave it with the exchange
+        val refused: fault.Reason = keep_trailers(attempt.owner_call, ?exchange.trailers, trailers);
+        if (refused != fault.NONE) {
+            report_fault(attempt, attempt.owner_call, refused);
+            ret body.failed("the trailers of the answer could not be passed on", body.REUSE_FORBIDDEN);
+        }
         let_go(attempt, clock.instant());
         ret body.complete(body.REUSE_ALLOWED);
     }
@@ -579,11 +613,13 @@ fun compose(attempt: *Attempt, active: *call.Call, runtime: *Runtime, authority:
     if (!build_outbound(attempt, active, runtime)
         || !origin_target(active, asked.target, ?line)) { ret false; }
     @request = link.Request{
-        method:    websocket.method_of(?attempt.websocket, asked),
-        target:    line,
-        authority: view.view(authority, str_len(authority)),
-        fields:    attempt.outbound,
-        body:      link.BODY_NONE,
+        method:         websocket.method_of(?attempt.websocket, asked),
+        target:         line,
+        authority:      view.view(authority, str_len(authority)),
+        fields:         attempt.outbound,
+        body:           link.BODY_NONE,
+        trailers:       ?attempt.trailers,
+        takes_trailers: forward.takes_trailers(?asked.fields),
     };
     if (attempt.websocket.asked)                    { request.upgrade = websocket.PROTOCOL; }
     if (attempt.framing == forward.FRAMING_CHUNKED) { request.body = link.BODY_OPEN; }
@@ -733,13 +769,18 @@ fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatu
         || !call.reserve_fields(active, answer.fields.len + call.OWN_FIELDS)) {
         ret exchange.SERVICE_FAILED;
     }
+    # trailers have a place behind a body whose end is marked, which HTTP/1.1 only does for
+    # one of unstated length
+    val spoken:    message.Version = call.request(active).metadata.version;
+    val announced: bool            = spoken.wire != message.WIRE_H1
+        || (spoken.minor != 0 && !answer.has_length);
     var i: usize = 0;
     for (i < answer.fields.len) {
         val item: *field.Field = ?answer.fields.items[i];
         if (forward.forwardable(?answer.fields, item.name)
-            && websocket.passes(?attempt.websocket, item.name) && !call.add_field(active, @item)) {
-            ret exchange.SERVICE_FAILED;
-        }
+            && websocket.passes(?attempt.websocket, item.name)
+            && (announced || !forward.name_is(item.name, "trailer"))
+            && !call.add_field(active, @item)) { ret exchange.SERVICE_FAILED; }
         i = i + 1;
     }
     if (attempt.exchange.switched) {
@@ -754,7 +795,8 @@ fun commit_response(attempt: *Attempt, active: *call.Call) exchange.ServiceStatu
     if (!call.resolve_body(active, call.BODY_DRAIN)) { ret exchange.SERVICE_FAILED; }
     val asked: *message.Request = call.request(active);
     if (!status.permits_content(asked.method.kind, answer.status)
-        || (!answer.has_length && link.answer_taken(?attempt.exchange))) {
+        || (!answer.has_length && link.answer_taken(?attempt.exchange)
+        && attempt.exchange.trailers.len == 0)) {
         # an answer that ended with its head does so for the client as well, which HTTP/1.1
         # can only say with a length
         if (asked.metadata.version.wire == message.WIRE_H1 && !service.declare_empty(active)) {
@@ -884,6 +926,7 @@ pub fun serve(context: ptr, active: *call.Call) exchange.ServiceStatus {
         attempt.drained       = false;
         attempt.whole         = true;
         attempt.kept          = 0;
+        attempt.trailers      = field.Fields{valid: true};
         arm_deadline(attempt, active, now);
         attempt.owner_call        = active;
         attempt.owner_generation  = active.exchange.generation;
@@ -932,6 +975,18 @@ fun stage_of(attempt: *Attempt) *u8 {
     ret stage.at(stages, attempt.stage);
 }
 
+# note what the client sent behind the body it has ended
+# ---
+# ret: false where there is no memory for it
+fun note_trailers(attempt: *Attempt, active: *call.Call) bool {
+    val sent: *field.Fields = ?call.request(active).trailers;
+    if (sent.len == 0) { ret true; }
+    val items: *u8 = service.arena_bytes(active, sent.len * $size_of(field.Field));
+    if (items == nil) { ret false; }
+    attempt.trailers = field.init(items::*field.Field, sent.len, sent.limits);
+    ret forward.copy_trailers(sent, ?attempt.trailers);
+}
+
 # read the next piece of the request body into the stage. a read the client has
 # not answered keeps the stage until it completes
 fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
@@ -961,14 +1016,17 @@ fun gather(attempt: *Attempt, active: *call.Call, now: time.Instant) Feed {
     attempt.staged        = true;
     attempt.staged_length = 0;
     attempt.drained       = true;
+    if (progress.status == body.COMPLETE && !note_trailers(attempt, active)) { ret FEED_FAILED; }
     if (progress.status == body.DATA) {
         attempt.staged_at     = attempt.kept;
         attempt.staged_length = progress.count;
         if (attempt.whole) { attempt.kept = attempt.kept + progress.count; }
         # the last byte of a known length ends the message with it, so an answer
-        # to the whole of it never finds the request unfinished
+        # to the whole of it never finds the request unfinished. one that announces
+        # trailers has yet to bring them
         attempt.drained = reader.has_length
-            && reader.transferred == reader.declared_length;
+            && reader.transferred == reader.declared_length
+            && field.find_first(?call.request(active).fields, view.view("trailer", 7)) == nil;
     }
     arm_deadline(attempt, active, now);
     ret FEED_MOVED;
@@ -1001,7 +1059,7 @@ fun await_body(attempt: *Attempt, active: *call.Call, runtime: *Runtime,
     if (gathered == FEED_FAILED) {
         ret abandon_upload(attempt, active, status.BAD_REQUEST, now);
     }
-    if (attempt.kept == 0) {
+    if (attempt.kept == 0 && attempt.trailers.len == 0) {
         attempt.staged  = false;
         attempt.framing = forward.classify_framing(call.request(active), true);
         attempt.replay  = forward.classify_replay(call.request(active), true);
