@@ -1077,6 +1077,38 @@ PY
     echo "$before/$old/$after/$repeated/$((held_roots - ${workers:-0}))/$((retired_roots - ${workers:-0}))"
 }
 
+# the binary finds an included file from the one that names it, and reads it again at a
+# reload
+include_is_read_again() {
+    mkdir -p "$work/include/sites"
+    printf 'include = ["sites/site.toml"]\n[server]\nname = "hedge-include"\n' \
+        > "$work/include/hedge.toml"
+    sed '1,/^drain_ms/d' test/interop/reload.toml > "$work/include/sites/site.toml"
+    "$binary" "$work/include/hedge.toml" > "$work/include.log" 2>&1 &
+    local pid=$!
+    for _ in $(seq 60); do
+        grep -q '^hedge: ready' "$work/include.log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    local before after
+    before="$(curl -sS --max-time 5 -H 'Host: localhost' http://127.0.0.1:9086/hello 2>/dev/null)"
+    sed -i 's|reload-v1|reload-v2|' "$work/include/sites/site.toml"
+    kill -HUP "$pid" 2>/dev/null
+    for _ in $(seq 60); do
+        after="$(curl -sS --max-time 5 -H 'Host: localhost' http://127.0.0.1:9086/hello 2>/dev/null)"
+        [ "$after" != "$before" ] && break
+        sleep 0.1
+    done
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid"
+    echo "$before/$after/$?"
+}
+
+check "an included file is read at start and at a reload" \
+    "$(cat test/interop/reload-v1/hello)/$(cat test/interop/reload-v2/hello)/0" \
+    "$(include_is_read_again)"
+
 check "service reload pins the old generation and reclaims twelve replacements" \
     "404/served/reloaded/12/1/0" "$(reload_rebuilds_services)"
 

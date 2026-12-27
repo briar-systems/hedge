@@ -8,7 +8,9 @@ The primary document is TOML. A deployment may provide explicit environment subs
 
 Configuration accepts no arbitrary code. Application modules are build-time dependencies selected by the site artifact.
 
-Includes use a top-level `include = ["base.toml"]` array. Included documents are loaded before the including document and duplicate named objects are rejected. Missing sources and include cycles are configuration errors.
+Includes use a top-level `include = ["base.toml"]` array. A relative path starts at the directory of the file that names it. Included documents are loaded before the including document and duplicate named objects are rejected. Missing sources and include cycles are configuration errors. A reload reads every included file again.
+
+Other paths in a configuration, such as a certificate's or a `static` service's root, start at the directory hedge was started in, in an included file as well.
 
 General string fields may use an exact `${ENV:NAME}` reference. Resolution is explicit through the loader's environment resolver. A missing value fails validation. `${ENV:NAME:-default}` takes the text after the first `:-` when `NAME` is unset or empty, so `address = "${ENV:LISTEN:-127.0.0.1:8000}"` serves where the platform sets `LISTEN` and on a plain local run alike. The default is literal text, and it may itself hold `:`. Secret values use the typed secret provider model below and are never interpolated into the general graph.
 

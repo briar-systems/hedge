@@ -77,7 +77,7 @@ Of these records, a program writes the fields of `Label`. `Source`, `Metric` and
 
 - `hedge.composition`: `Options` (its `applications`, `tasks` and `providers`), `default_options`, `Runtime`, `start_process`, `close`, `StartReport`, `StartStatus`, `START_OK`, `START_CONFIG`, `START_RUNTIME`, `StopReport`, `Bound`, `bound_count`, `bound`
 - `hedge.supervisor`: `Supervisor`, `Loader`, `make`, `attach_reloads`, `start`, `run`, `stop`, `request_stop`, `request_reload`
-- `hedge.config.loader`: `Resolver`, `ResolveFun`, `Capabilities`, `build`
+- `hedge.config.loader`: `Resolver`, `IncludeFun`, `Included`, `ResolveFun`, `Capabilities`, `build`
 - `hedge.config.schema`: `Graph`, `Diagnostics`, `Diagnostic`, `reset_diagnostics`, `text`, `TRANSPORT_TCP`, `TRANSPORT_QUIC`, `TRANSPORT_LOCAL`, `PROTOCOL_HTTP1`, `PROTOCOL_HTTP2`, `PROTOCOL_HTTP3`
 - `hedge.generation`: `Generation`, `make_candidate`, `seal`, `ConstructFun`
 - `hedge.spread`: `count`
@@ -425,6 +425,7 @@ hedge no longer holds hosted code to numbers of its own, so the constants that s
 - `task.Report` no longer holds the text of the last failure, only its length. `task.report_error` takes the facility, the task's handle and a buffer, and copies it.
 - `observe.MAX_APPLICATION_SERIES`, `MAX_APPLICATION_CHECKS`, `MAX_LOG_FIELDS`, `MAX_METRIC_NAME_BYTES`, `MAX_LABELS` and `MAX_BUCKETS` are gone. `telemetry.metric_series` alone says how many series there may be, so one application can spend what its neighbours would need.
 - `secret.borrow` and `task.borrow` may answer `BORROW_NO_MEMORY`.
+- `loader.Resolver.include` is an `IncludeFun`. It is also told which source has the `include`, and answers the included one as an `Included`, or why there is none. It is called once for each.
 
 ## Moving from version 2
 
