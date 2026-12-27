@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: `telemetry.log_queue_bytes` replaces `log_queue_depth` (#699).** A queued log record takes its own length, where it took 8 KiB whatever its length. The default of 2 MiB loses no records where 4 MiB of slots lost up to 1%. A configuration that sets `log_queue_depth` has to change: 256 records of 8 KiB were 2 MiB.
+- `telemetry.log_record_bytes` may be as high as `log_queue_bytes` has room for (#699). It was limited to 8192.
+
+### Dependencies
+
+- mach-std `^11.16.0`.
+
 ## [0.37.0] - 2026-12-26
 
 ### Added
