@@ -77,6 +77,7 @@ Of these records, a program writes the fields of `Label`. `Source`, `Metric` and
 
 - `hedge.composition`: `Options` (its `applications`, `tasks` and `providers`), `default_options`, `Runtime`, `start_process`, `close`, `StartReport`, `StartStatus`, `START_OK`, `START_CONFIG`, `START_RUNTIME`, `StopReport`, `Bound`, `bound_count`, `bound`
 - `hedge.supervisor`: `Supervisor`, `Loader`, `make`, `attach_reloads`, `start`, `run`, `stop`, `request_stop`, `request_reload`
+- `hedge.config.file`: `read`, `resolver`, `Status` and its values (`OK`, `UNREADABLE`, `INVALID`, `UNSEALED`)
 - `hedge.config.loader`: `Resolver`, `IncludeFun`, `Included`, `ResolveFun`, `Capabilities`, `build`
 - `hedge.config.schema`: `Graph`, `Diagnostics`, `Diagnostic`, `reset_diagnostics`, `text`, `TRANSPORT_TCP`, `TRANSPORT_QUIC`, `TRANSPORT_LOCAL`, `PROTOCOL_HTTP1`, `PROTOCOL_HTTP2`, `PROTOCOL_HTTP3`
 - `hedge.generation`: `Generation`, `make_candidate`, `seal`, `ConstructFun`
@@ -216,7 +217,7 @@ A registry holds as many applications as the storage the program gives it, and e
 
 The program then assembles the process around the registry. This is the sequence hedge's own `src/bin/main.mach` runs, with the registry added:
 
-1. Load and seal the first configuration generation: `generation.make_candidate`, `loader.build` into its `graph`, then `generation.seal`.
+1. Load and seal the first configuration generation with `file.read`, which reads a file and what it includes as the `hedge` binary does. A program whose configuration is no file does its steps itself: `generation.make_candidate`, `loader.build` into its `graph`, then `generation.seal`.
 2. Set `Options.applications` on `composition.default_options()` and call `composition.start_process` with `spread.count(graph)` workers.
 3. `supervisor.make`, then `supervisor.attach_reloads` with a `Loader` that seals each reload's candidate into the generation slot the active one is not using.
 4. `supervisor.start`, which starts the hosted applications and then the workers. On `START_OK`, `supervisor.run`, which returns once the process has been asked to stop and every worker and every hosted drain has settled.
