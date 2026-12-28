@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-28
+
+### Fixed
+
+- The task thread releases its outbound loop on shutdown (#706). On Linux, each task thread left two file descriptors open, which added up when a process started and stopped supervisors repeatedly.
+- The ACME discovery and cache worker tests close their I/O runtimes before destroying them (#707).
+
+### Dependencies
+
+- mach-fetch `^0.9.1` (#706). Applications that pin mach-fetch must refresh their pin too.
+
 ## [0.38.0] - 2026-12-26
 
 ### Changed
