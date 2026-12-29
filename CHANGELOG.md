@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.38.2] - 2026-12-28
+
+### Dependencies
+
+- mach-tls `^0.21.5` (briar-systems/mach-tls#216). The checks of a client's and a server's Finished message, and of the binder a client sends to resume a session, now keep the expected value secret until it is compared. No leak was observed. Applications that pin mach-tls must refresh their pin too.
+
 ## [0.38.1] - 2026-12-28
 
 ### Fixed
