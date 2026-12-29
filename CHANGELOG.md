@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.38.3] - 2026-12-29
+
+### Fixed
+
+- A certificate authority with more than eight addresses is reached. It failed as if it had no address (briar-systems/mach-fetch#62).
+
+### Dependencies
+
+- mach-fetch `^0.9.5`. Applications that pin mach-fetch must refresh their pin too.
+
 ## [0.38.2] - 2026-12-28
 
 ### Dependencies
